@@ -1926,18 +1926,11 @@ impl State {
         } else {
             eye
         };
-        let selective_detail = std::env::var("SDF_SELECTIVE_DETAIL").as_deref() != Ok("0");
-        let detail_regions = if !selective_detail {
-            Vec::new()
-        } else if matches!(self.scene_id, SceneId::FbmWorld) {
-            // The 500 m world uses one world-anchored patch set as its floor.
-            vec![self.scene.aabb()]
-        } else if let Some(world) = world {
-            world.detail_regions.to_vec()
-        } else {
-            Vec::new()
-        };
-        let pinned_detail = if matches!(self.scene_id, SceneId::FbmWorld) && selective_detail {
+        let selective_detail = matches!(self.scene_id, SceneId::FbmWorld)
+            && std::env::var("SDF_SELECTIVE_DETAIL").as_deref() != Ok("0");
+        // The 500 m world uses one world-anchored patch set as its floor.
+        let detail_region = selective_detail.then(|| self.scene.aabb());
+        let pinned_detail = if selective_detail {
             Some(sdf_gpu::PinnedDetail::default())
         } else {
             None
@@ -1966,7 +1959,7 @@ impl State {
                 clipmap_levels,
                 clipmap_streaming: self.clipmap_streaming,
                 clipmap_coverage: clipmap_coverage(self.scene_id, self.clipmap_streaming),
-                detail_regions: &detail_regions,
+                detail_regions: detail_region.as_slice(),
                 pinned_detail,
                 edit_list: Some(&composed),
             },

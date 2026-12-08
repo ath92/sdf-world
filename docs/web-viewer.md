@@ -26,31 +26,30 @@ python3 -m http.server 8080 --directory web
 
 Open <http://127.0.0.1:8080/>. The page must be served over HTTP(S); `file://`
 will not load the wasm module. The viewer loads `cake_world` by default. Click
-**Start** over the rendered scene to begin walking. With desktop controls,
-**Start** also captures the pointer. The brush
+**Start** over the rendered scene to begin. With desktop controls,
+**Start** captures the pointer and begins in walking mode by default. The brush
 starts in **Smooth subtract** mode with a **0.5 m** radius and **80%** smoothness.
 
 `--dev` builds an unoptimized wasm binary (fast to compile, much slower to run).
 
 ## Controls
 
-Touch-capable devices and viewports up to **720 CSS pixels** wide use the same
-move-and-look controls with a finger or the left mouse button. Tap a point in the
-view to apply the selected brush once. Use **Brush / Shoot** at the bottom of the
-view to switch between stamping and firing a ball toward the tapped point.
-Use **Add / Subtract** to choose what the brush does, keeping its current radius
-and smoothness.
-Hold for **200 ms** in either mode to move and turn. The center
-keeps your heading steady, and the left and right edges turn fastest. Forward
-speed rises from zero at the bottom edge to full walking speed at the top of
-the bottom quarter. The upper three quarters all move at full speed. You can
-move the pointer while holding to adjust your speed and heading. Release to
-stop.
+Touch-capable devices and viewports up to **720 CSS pixels** wide start with
+walking disabled. Drag with one finger to swivel the view in place. Spread
+two fingers to fly forward or pinch them together to fly backward. Each
+gesture moves the camera along its view direction and can be repeated to keep
+traveling. With a mouse in this layout, left-drag to look, right-drag to pan,
+and use the wheel to zoom.
 
-Drag with two fingers to look left, right, up, or down in place. Lift both
-fingers before tapping or holding again to edit, shoot, or walk.
-In a desktop viewport up to **720 CSS pixels** wide, right-drag to test the
-same swivel with a mouse.
+Cake World starts at the same spot on the frosting in touch and desktop
+walking modes.
+
+Tap a point in the view to apply the selected brush once. Use **Brush / Shoot**
+at the bottom of the view to switch between stamping and firing a ball toward
+the tapped point. Use **Add / Subtract** to choose what the brush does, keeping
+its current radius and smoothness.
+
+### Desktop controls
 
 | Input | Action |
 |---|---|
@@ -107,14 +106,15 @@ Useful for sharing a view and for captures:
 &debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow
 &normals=atlas|field  normal reconstruction (default: atlas)
 &shadows=0|1
-&detail=0|1        near-field detail patches (off in the web build; see below)
 &stream=0|1        disable/enable camera-following updates
 &autopilot=8       fly forward at N m/s (demo/profiling)
 &stream_budget=512 planner work units per streaming step
 &perf=1            record browser performance samples and User Timing spans
 &perf_pacing=0     disable the default between-frame stream step for comparison
 &perf_batch_strokes=1  experiment with batching stamps during held strokes
+&perf_brush_region_priority=0  compare with ordinary fine-region ordering
 &perf_camera_probe=1   sample near-view fine coverage with perf=1
+&perf_camera_regions=1 compare Large World with only L0 streamed by region
 &perf_edit_worker=0    disable the default edit-planning worker for comparison
 &perf_edit_priority=1 try publishing edits on resident coverage before camera moves
 &perf_gpu=1        collect GPU trace-pass timestamps with perf=1 when supported
@@ -147,11 +147,6 @@ Use `&pose=courtyard`, `&pose=wall`, or `&pose=gallery` to open a specific landi
 - **Compact scenes**: presets, golden scenes, and examples use a fitted static
   clipmap on a 384³ atlas. These are a few thousand bricks and build in tens of
   milliseconds.
-
-The web build keeps the plain clipmap by default. The native viewer's selective
-detail patches (near-field fence resolution) add roughly 80k bricks at 0.25 m;
-on a browser's single thread their streaming rebakes cost one to two seconds per
-step, so they are opt-in with `?detail=1`.
 
 ## Cut pipe
 
@@ -338,6 +333,11 @@ camera move use the normal in-frame path. If the worker is unavailable,
 returns an invalid reply or times out, the viewer finishes with serial
 planning. Scenes and quality changes start a fresh worker.
 
+When a worker reply arrives with time before the next frame and the
+background GPU fence is clear, the viewer can bake the first prepared batch
+immediately using the existing between-frame budget. Publication still happens
+in the frame callback after every batch is ready.
+
 With `perf=1`, `edit-worker-warmup` records when the worker becomes ready,
 `edit-worker-submit` records request preparation and size, and
 `edit-worker-plan` records the wall time to apply the reply. Its `workerMs`
@@ -389,6 +389,51 @@ priority. Median time from enqueue to admission went from 430 ms to under
 1 ms. The priority runs each yielded one unfinished camera move. Median
 p95 frame interval during the strafe went from 20.5 to 21.3 ms.
 
+When a camera-only update publishes, the viewer can now admit the oldest
+covered edit against the new grids in the same frame and send its plan
+request to the worker. The existing camera turn still gets to finish, and
+the edit publishes after its own bake completes.
+
+Three matched headless Chrome runs per build used the 2 km world at 720p,
+the `hero_eye` pose, and a 2.8 s strafe with a held 0.5 m smooth cut.
+
+| Metric | Previous | Same-frame admission |
+|---|---:|---:|
+| Queue-to-admission p95 | 19.0 ms | 2.0 ms |
+| Stamp-to-canvas p95 | 46.9 ms | 45.6 ms |
+| Canvas submission gap p95 | 27.2 ms | 27.0 ms |
+| Stamps submitted | 55 | 58 |
+| Moving frames with all 27 near probes resolved | 27% | 27% |
+| Time to sustained probe recovery after stopping | 12.9 ms | 9.0 ms |
+
+Values are medians across runs. Recovery requires all probes to stay
+resolved for at least 125 ms. Each updated run still had one stamp above
+280 ms when it arrived during the coarse origin move reserved for the camera.
+Per-stamp undo passed in every run and in a separate worker-disabled capture.
+
+#### Fine detail under the brush
+
+After an appended brush edit publishes, the streamer prioritizes unresolved
+L0 bricks in its footprint. It takes up to 512 bricks around the stamp center
+and publishes the resulting patches together against the current edit
+revision. The batch can cross region boundaries, such as a cut that extends
+below a region edge on the ground plane. If the eye leaves the window,
+the camera can recenter and try the footprint again on the new window.
+
+The `pick` sample records `fineUnresolved` when the picked point lies in an
+unresolved L0 cell. Stream samples count priority publications as
+`editRegionPublications`. Compare those with the rendered change at the
+brush pixel, since an edit revision can reach the canvas while that pixel
+still uses a coarser field.
+
+In an exploratory 720p Chrome comparison on Large World, a 0.1 m smooth
+cut landed in confirmed unresolved L0 after moving into a new window.
+With a 64-unit streaming budget, the cut reached its settled rendered
+depth at the brush pixel after 82–83 ms in two runs with priority and
+138 ms in one run with ordinary ordering. Coarse coverage showed a
+partial depth change earlier. The GPU regression also covers a stamp
+that produces no measurable depth change until L0 arrives.
+
 ### Browser brush pacing
 
 The browser samples the live cursor after an active brush edit publishes,
@@ -436,6 +481,24 @@ respectively. On the same URL, run `--click 510,665 --drag-to 780,665
 A 3.2 s overlapping smooth union produced the same four stamps while the
 viewer reused 77 missed picks and reduced p95 canvas submission gaps from
 35 to 20 ms in an isolated baseline/updated pair with the same pacing policy.
+
+#### Earlier baking of prepared brush edits
+
+Matched headless Chrome runs on an M4 Pro used the 2 km world at 720p from
+`hero_eye`. Each stamp kept its own revision. The comparison used two
+captures per build for the 4 m cut and smooth union, and one per build for
+the other strokes.
+
+| Stroke | Stamp-to-canvas p95, previous → current | Canvas submission gap p95, previous → current |
+|---|---:|---:|
+| 4 m smooth cut drag | 61.5–77.1 ms → 61.1–61.2 ms | 27.1–27.2 ms → 27.4–27.6 ms |
+| 2 m smooth cut drag | 57.3 ms → 42.6 ms | 29.5 ms → 29.7 ms |
+| Overlapping 1.2 m smooth union | 111.4–112.0 ms → 91.5–93.9 ms | 20.7–21.4 ms → 19.6–20.9 ms |
+| 0.5 m smooth cut during strafe | 46.2 ms → 47.6 ms | 26.8 ms → 27.6 ms |
+
+The union used `--fly --edit-mode 3 --click 640,680 --brush 1.2
+--hold-ms 3200 --timed-stroke`. All four union captures submitted eight
+stamps and produced identical screenshots. Every run verified per-stamp undo.
 
 ### Mouse-look responsiveness
 
@@ -542,8 +605,6 @@ The flight values are single-run measurements at the same starting pose.
 - Changing the output resolution keeps the geometry but folds it into the new
   base, which clears the undo history (the HUD labels those edits as baked).
 - Teacher/brickmap debug backends and snapshot capture remain native-only.
-- `?detail=1` is functional but stalls while its patches rebake.
-- Touch has drag-orbit but no pinch zoom yet.
 
 ## Verification
 
@@ -585,6 +646,14 @@ simulates pointer capture and release for headless Chrome. It also checks that
 default world and brush settings. Use `--fly` to keep gravity from changing a
 camera pose for a capture.
 
+Use the default world with `--touch` to check one-finger swivel, right-drag
+pan, pinching, and both tap actions in an emulated portrait viewport.
+
+```bash
+node scripts/web_smoke.mjs --url "http://127.0.0.1:8080/?quality=540" \
+  --touch --out /tmp/sdf-touch.png
+```
+
 ## Camera streaming measurements
 
 Run a repeatable camera route with the browser's WebGPU timestamp queries and
@@ -598,17 +667,14 @@ node scripts/web_smoke.mjs \
 ```
 
 `cruise-stop` flies forward at the scene's ordinary speed for 3.2 seconds.
-Repeat with `sprint-return` and `sprint-turn` to test changes of direction, and
-with `detail=1` to measure the optional world-anchored fine patches. The
+Repeat with `sprint-return` and `sprint-turn` to test changes of direction. The
 summary reports movement p95s and the first period after stopping with all
 27 fine probes resolved for at least 125 ms. The probes sample the published
 L0 grid at three depths and distinguish known empty, resident surface,
 unresolved, and outside the fine grid. These are point samples of clipmap
-coverage. A point can use a coarser level or a separate fine patch during
-rendering.
+coverage. Rendering can use a coarser level at a probe location.
 
-Stream timings include CPU planning and upload time. `detailPrepareMs`
-and `detailSubmitMs` split selective detail work. Add
+Stream timings include CPU planning and upload time. Add
 `perf_plan_breakdown=1` for occupancy, active-edit list, and field-bound
 timings in the CPU planner. GPU trace and foreground bake samples are tagged
 with their submitted frame number. Timestamp support and asynchronous readback
@@ -626,39 +692,55 @@ reads occupancy summaries starting at L2.
 Caching the distance-bound check on each ordered edit reduced active-list
 CPU time in a profiled cruise from 358 ms for 18.4k baked bricks to 204 ms
 for 21.0k bricks, about 19.4 to 9.7 μs per brick. The 2 km build fell from
-about 4.7 s to 3.3 s without selective detail and from 7.2 s to 5.1 s in
-one pair with detail. The ordinary cruise still had a canvas-submission gap
-of about 23 ms at p95.
+about 4.7 s to 3.3 s on the regular clipmap. The ordinary cruise still had a
+canvas-submission gap of about 23 ms at p95.
 
 A 10% forward focus bias improved fine coverage on the cruise and made
 recovery much slower on some reversals and turns. Serving visible L0 regions
 before coarser regions also produced mixed recovery and coverage results.
 Both experiments were removed. At sprint speed, p95 reached 27 probes
 outside the finest window. That makes time to publish a usable new window
-the next sprint investigation. During camera-only routes with selective
-detail enabled, the fixed patches submitted zero rebake jobs.
+the next sprint investigation.
 
-A 1.2 m cut on the hero bridge with `detail=1` baked 249 fine bricks and
-was visible at canvas submission after 57 ms. Its main-thread fine-patch
-preparation took 20.3 ms. The four fine-patch GPU compute passes totalled
-5.6 ms, excluding copies. The click and per-stamp undo both passed.
+Before removal of the browser's selective-detail path, a 1.2 m bridge cut
+baked 249 fine bricks and reached canvas submission in 57 ms. Fine-patch
+preparation took 20.3 ms on the main thread, and the four GPU compute passes
+totalled 5.6 ms, excluding copies.
 
-```sh
-node scripts/web_smoke.mjs \
-  --url "http://127.0.0.1:8080/?scene=large_world&quality=720&pose=hero_eye&detail=1&perf=1&perf_gpu=1" \
-  --fly --edit-mode 2 --click "640,44" --brush 1.2 --undo-last \
-  --perf-out /tmp/sdf-bridge-edit.json --out /tmp/sdf-bridge-edit.png
-```
+### Smaller Large World recenters
+
+Large World streams both L0 and L1 in regions, with complete L2 fallback.
+A recenter keeps the current L1 grid if it still contains the new L0 grid.
+This keeps usable fallback data resident and lets L0 move without rebuilding
+the adjacent coarse levels. Once L0 outgrows that margin, L1 can move and
+fill its entering regions after publication. Add `perf_camera_regions=1`
+to the same route URL to compare against the previous browser configuration.
+
+Exploratory runs used headless Chrome with WebGPU on an M4 Pro at 720p,
+with atlas normals and the `hero_eye` pose. The ranges cover three runs
+with one regional level and two with the smaller recenter and two regional
+levels. Recovery starts when movement stops and ends at the first period
+with all 27 near probes resolved for at least 125 ms.
+
+| Route | Moving focus lag p95, previous → current | Recovery, previous → current | Canvas submission gap p95, previous → current |
+|---|---:|---:|---:|
+| Cruise | 3.3–3.6 m → 2.1–2.3 m | 10–22 ms → 10–13 ms | 23.0–23.3 ms → 22.8–24.4 ms |
+| Sprint and stop | 14.2–20.8 m → 14.4–14.5 m | 546–798 ms → 265–315 ms | 25.5–26.5 ms → 25.4–25.7 ms |
+| Sprint and turn | 17.1–20.6 m → 13.3–13.5 m | 106–248 ms → 95–444 ms | 23.1–23.6 ms → 23.3–23.7 ms |
+| Sprint and reverse | 14.2–18.7 m → 12.0–12.5 m | 109–755 ms → 168–657 ms | 22.8–23.4 ms → 22.7–24.7 ms |
+
+During the cruise, the p95 count of probes outside L0 went from 9 to 2.
+During each sprint it reached 27 in both configurations. The initial resident
+count increased from 100,731 to 103,118 bricks with the same atlas allocation.
+A smooth union during a sprint strafe reached canvas submission in 39 ms,
+and per-stamp undo reached a later submission.
 
 ## Next steps
 
 - Move scene generation and clipmap planning off the main thread (worker pool or
   a chunked async planner) to remove the multi-second first-build freeze.
-- Move camera planning into bounded jobs and measure time to visible fine
-  coverage on cruise, sprint and turn routes.
-- Profile selective detail startup and edit preparation separately. World-anchored
-  patches remain resident through camera movement. Measure edits that touch the
-  tagged features before changing their bake scheduling or default setting.
-- Adaptive output resolution from measured frame time, and a pinch gesture.
-- Profile costly held strokes after the default pacing change. The opt-in
-  batching experiment trades bake throughput against stamp latency.
+- Bound the coarse origin updates that still delay near coverage during sprints
+  and reversals. Track time to visible fine coverage as well as frame pacing.
+- Adaptive output resolution from measured frame time.
+- Reduce worker planning time for broad strokes and queue waits during
+  simultaneous camera motion.

@@ -50,6 +50,7 @@ impl BrowserEditWorker {
         scene: SceneId,
         generated_base_len: usize,
         perf: Option<&Perf>,
+        on_plan_ready: impl Fn() + 'static,
     ) -> Result<Self, JsValue> {
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);
@@ -77,6 +78,9 @@ impl BrowserEditWorker {
                     .map(|((elapsed, plan), memory)| (elapsed, plan, memory));
                 if inbox.reply.is_none() {
                     inbox.error = Some("malformed edit planner reply".into());
+                } else {
+                    drop(inbox);
+                    on_plan_ready();
                 }
             } else {
                 inbox.error = Some("unexpected edit planner reply".into());

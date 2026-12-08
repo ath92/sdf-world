@@ -297,6 +297,8 @@ pub struct StreamStats {
     pub camera_pauses: u64,
     /// Incomplete camera moves dropped to publish an edit on current coverage.
     pub camera_yields_for_edits: u64,
+    /// Fine-region batches published ahead of normal streaming for a fresh edit.
+    pub edit_region_publications: u64,
     /// Camera publications remapped after one or more compatible edits.
     pub camera_rebases: u64,
     /// Pending camera updates redirected or dropped as the eye moves away.
@@ -896,6 +898,7 @@ struct RegionBatch {
     level: usize,
     boxes: Vec<CellBox>,
     published_some: bool,
+    edit_priority: bool,
 }
 
 impl PendingUpdate {
@@ -1072,6 +1075,7 @@ pub struct ClipmapStream {
     max_focus_step: f64,
     /// Allow the two finest origins to publish before unrelated outer levels.
     split_recenter: bool,
+    prefer_small_regional_recenters: bool,
     latest_camera: bool,
     camera_work_budget: bool,
     missing_regions: Vec<Vec<CellBox>>,
@@ -1095,6 +1099,8 @@ pub struct ClipmapStream {
     edit_worker_threads: usize,
     external_edit_planning: bool,
     prefer_edits_on_published_stack: bool,
+    prioritize_edit_regions: bool,
+    edit_region_bounds: Option<Aabb>,
     camera_yielded_for_edit: bool,
     /// An edit deferred camera work; the next oversized combined request gives
     /// the camera its own transaction without consuming the queued edit.
@@ -1200,6 +1206,7 @@ impl ClipmapStream {
             force_after_skips: 30,
             max_focus_step: 2.0,
             split_recenter: false,
+            prefer_small_regional_recenters: false,
             latest_camera: false,
             camera_work_budget: false,
             missing_regions: vec![Vec::new(); plan.clipmap.region_levels()],
@@ -1213,6 +1220,8 @@ impl ClipmapStream {
             edit_worker_threads: 0,
             external_edit_planning: false,
             prefer_edits_on_published_stack: false,
+            prioritize_edit_regions: false,
+            edit_region_bounds: None,
             camera_yielded_for_edit: false,
             camera_deferred: false,
             skipped_run: 0,
@@ -1572,11 +1581,13 @@ impl ClipmapStream {
     pub fn ready_to_publish(&self) -> bool {
         self.pending.as_ref().is_some_and(|update| {
             if let Some(batch) = &update.regions {
+                let ready = |&region| update.region_ready(batch.level, region);
                 return update.outstanding.is_empty()
-                    && batch
-                        .boxes
-                        .iter()
-                        .any(|&region| update.region_ready(batch.level, region));
+                    && if batch.edit_priority {
+                        batch.boxes.iter().all(ready)
+                    } else {
+                        batch.boxes.iter().any(ready)
+                    };
             }
             update.edit_worker.is_none()
                 && update.prepared_edit.is_empty()
@@ -1615,6 +1626,11 @@ impl ClipmapStream {
     pub fn set_split_recenter(&mut self, enabled: bool) {
         self.split_recenter = enabled;
         self.prefer_outer_recenter = false;
+    }
+
+    /// Retain the L1 fallback when it can cover the new L0 window.
+    pub fn set_prefer_small_regional_recenters(&mut self, enabled: bool) {
+        self.prefer_small_regional_recenters = enabled;
     }
 
     /// Let obsolete camera-only work yield to the current eye.
@@ -1661,6 +1677,33 @@ impl ClipmapStream {
     /// Let a bounded edit update the resident stack before a camera move.
     pub fn set_prefer_edits_on_published_stack(&mut self, enabled: bool) {
         self.prefer_edits_on_published_stack = enabled;
+    }
+
+    /// Give a newly appended edit one turn to resolve its nearby fine bricks.
+    pub fn set_prioritize_edit_regions(&mut self, enabled: bool) {
+        self.prioritize_edit_regions = enabled;
+        if !enabled {
+            self.edit_region_bounds = None;
+        }
+    }
+
+    /// Begin the oldest covered edit after a camera publication has freed
+    /// the transaction slot, without admitting another camera move.
+    pub fn admit_queued_edit_on_published_stack(&mut self) -> Option<u64> {
+        if !self.prefer_edits_on_published_stack
+            || self.pending.is_some()
+            || self.parked_camera.is_some()
+            || self
+                .edit_region_bounds
+                .is_some_and(|bounds| self.edit_regions(bounds).is_some())
+            || !self.next_edit_fits_published_stack()
+        {
+            return None;
+        }
+        let mutation = self.take_mutation()?;
+        let revision = mutation.revision.number;
+        self.start_update(self.published.clone(), Some(mutation), false)?;
+        Some(revision)
     }
 
     /// Set how many edit cells one planning call may schedule.
@@ -1812,9 +1855,12 @@ impl ClipmapStream {
             if !near.recenter(focus) {
                 return None;
             }
-            // Aim both fine regional levels at the view. A coarser parent
-            // can stay put as long as it contains its child.
-            let fine_levels = self.region_levels().min(2);
+            // A coarser parent can stay put as long as it contains its child.
+            let fine_levels = if self.prefer_small_regional_recenters {
+                1
+            } else {
+                self.region_levels().min(2)
+            };
             let mixed = (fine_levels..near.config().levels as usize)
                 .find_map(|split| near.with_outer_levels(&self.published, split));
             return Some((mixed.unwrap_or(near), false));
@@ -2017,14 +2063,15 @@ impl ClipmapStream {
         let total_started = clock.map(Clock::now);
         let mut mark = total_started;
         // A region borrows only a published origin and scene revision. Yield
-        // if the eye has left its window or an edit is waiting for admission.
+        // if the eye leaves its window. Only one brush-priority batch may
+        // finish ahead of the next queued edit.
         if self
             .pending
             .as_ref()
             .and_then(|update| update.regions.as_ref())
             .is_some_and(|batch| {
                 !self.published.levels()[batch.level].aabb().contains(focus)
-                    || !self.queued.is_empty()
+                    || (!batch.edit_priority && !self.queued.is_empty())
                     || (batch.published_some
                         && (self
                             .camera_target(focus, self.prefer_outer_recenter)
@@ -2038,6 +2085,14 @@ impl ClipmapStream {
             self.retire_slots(&region.allocations);
         }
         if self.pending.is_some() {
+            if self
+                .pending
+                .as_ref()
+                .and_then(|update| update.regions.as_ref())
+                .is_some_and(|batch| batch.edit_priority)
+            {
+                return None;
+            }
             if self.prefer_edits_on_published_stack
                 && !self.camera_yielded_for_edit
                 && self.pending.as_ref().is_some_and(|update| {
@@ -2074,6 +2129,18 @@ impl ClipmapStream {
             camera.revision_number = self.revision_number();
             self.pending = Some(camera);
             return None;
+        }
+        if let Some(bounds) = self.edit_region_bounds {
+            let fine_window = self.published.levels()[0].aabb();
+            if fine_window.contains(focus) {
+                if let Some(regions) = self.edit_regions(bounds) {
+                    if let Some(stats) = self.start_region_batch(0, regions, true) {
+                        return Some(stats);
+                    }
+                } else if fine_window.contains(bounds.center()) {
+                    self.edit_region_bounds = None;
+                }
+            }
         }
         let has_mutation = !self.queued.is_empty();
         let target = self.camera_target(focus, self.prefer_outer_recenter);
@@ -2181,6 +2248,37 @@ impl ClipmapStream {
         started
     }
 
+    fn edit_regions(&self, bounds: Aabb) -> Option<Vec<CellBox>> {
+        let regions = self.missing_regions.first()?;
+        if regions.is_empty() {
+            return None;
+        }
+        let level = &self.published.levels()[0];
+        let (x, y, z) = level.brick_coords(bounds.center())?;
+        let center = [x, y, z];
+        let half = REGION_BRICKS as u32 / 2;
+        // Cover the brush center across region boundaries, without spending
+        // more work than a single ordinary region on a large brush.
+        let near_center = CellBox::new(
+            center.map(|coord| coord.saturating_sub(half)),
+            center.map(|coord| (coord + half - 1).min(level.grid() - 1)),
+        )?;
+        let domain = level.domain().ok()?;
+        let affected = project_dirty_regions(&domain, &[bounds]).ok()?;
+        let footprint = affected.first()?;
+        let footprint = CellBox::new(footprint.min, footprint.max)?.intersection(near_center)?;
+        let cells = &self.levels[0].published_cells;
+        let patches: Vec<_> = regions
+            .iter()
+            .filter_map(|region| region.intersection(footprint))
+            .filter(|&patch| {
+                region_rows(patch, level.grid() as usize)
+                    .any(|row| cells[row].contains(&UNRESOLVED_SLOT))
+            })
+            .collect();
+        (!patches.is_empty()).then_some(patches)
+    }
+
     fn start_regions(&mut self, view: StreamView) -> Option<RecenterStats> {
         // Start with the coarsest level affected by the move. Then descend
         // toward L0 and cycle back to fill the remaining fallback regions.
@@ -2216,7 +2314,6 @@ impl ClipmapStream {
         let frustum = Frustum::new(view);
         let origin = level.origin();
         let size = level.brick_size();
-        let grid = level.grid() as usize;
         let mut regions: Vec<_> = self.missing_regions[index]
             .iter()
             .copied()
@@ -2239,6 +2336,16 @@ impl ClipmapStream {
             .take(REGION_BATCH)
             .map(|(region, _, _)| region)
             .collect();
+        self.start_region_batch(index, regions, false)
+    }
+
+    fn start_region_batch(
+        &mut self,
+        index: usize,
+        regions: Vec<CellBox>,
+        edit_priority: bool,
+    ) -> Option<RecenterStats> {
+        let grid = self.published.levels()[index].grid() as usize;
         let (mut update, mut stats) = self.build_update(self.published.clone(), None).ok()?;
         let mut cells = self.levels[index].published_cells.clone();
         let mut planned = vec![true; cells.len()];
@@ -2264,8 +2371,11 @@ impl ClipmapStream {
             level: index,
             boxes: regions,
             published_some: false,
+            edit_priority,
         });
-        self.next_region_level = index.checked_sub(1).unwrap_or(self.region_levels() - 1);
+        if !edit_priority {
+            self.next_region_level = index.checked_sub(1).unwrap_or(self.region_levels() - 1);
+        }
         self.record_update(&stats);
         self.pending = Some(update);
         Some(stats)
@@ -4298,6 +4408,13 @@ impl ClipmapStream {
         }
         self.published = next_clipmap;
         if let Some(revision) = revision {
+            if self.prioritize_edit_regions && self.region_levels() > 0 {
+                self.edit_region_bounds = revision
+                    .changes
+                    .last()
+                    .filter(|change| edited && change.kind == ChangeKind::Add)
+                    .and_then(|change| change.new_aabb);
+            }
             self.revision = Some(revision);
         }
         stats.dirty_levels = dirty;
@@ -4406,11 +4523,25 @@ impl ClipmapStream {
             .allocations
             .retain(|slot| !baked_slots.contains(slot));
         let batch = update.regions.as_mut().expect("region batch is pending");
+        if batch.edit_priority && !completed.is_empty() {
+            self.edit_region_bounds = None;
+            self.stats.edit_region_publications += 1;
+        }
         batch.published_some = true;
         batch
             .boxes
             .retain(|candidate| !completed.contains(candidate));
-        self.missing_regions[index].retain(|candidate| !completed.contains(candidate));
+        self.missing_regions[index].retain(|candidate| {
+            if !batch.edit_priority {
+                return !completed.contains(candidate);
+            }
+            // A brush batch can fill only part of an ordinary region.
+            !completed
+                .iter()
+                .any(|patch| candidate.intersection(*patch).is_some())
+                || region_rows(*candidate, grid)
+                    .any(|row| state.published_cells[row].contains(&UNRESOLVED_SLOT))
+        });
         for (slot, lo, hi) in std::mem::take(&mut update.bound_updates) {
             if let Some(bound) = self.slot_bounds.get_mut(slot as usize) {
                 *bound = Some((lo, hi));
@@ -4472,6 +4603,13 @@ impl ClipmapStream {
         let Some(update) = self.pending.take() else {
             return 0;
         };
+        if update
+            .regions
+            .as_ref()
+            .is_some_and(|batch| batch.edit_priority)
+        {
+            self.edit_region_bounds = None;
+        }
         let mut reclaimed = 0;
         for slot in update.allocations {
             if self.allocator.is_in_use(slot) && self.allocator.retire(slot).is_ok() {

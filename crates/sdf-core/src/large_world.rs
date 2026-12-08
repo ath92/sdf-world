@@ -80,7 +80,7 @@ pub struct LargeWorld {
     pub params: LargeWorldParams,
     pub edits: EditList,
     pub counts: BandCounts,
-    /// Author-tagged bounds requiring near-field resolution at every distance.
+    /// Bounds of the thin-feature band for explicit refinement benchmarks.
     pub detail_regions: Vec<Aabb>,
     pub poses: Vec<CameraPose>,
     /// Cavern the `cave` camera pose sits inside.

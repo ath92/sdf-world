@@ -129,6 +129,8 @@ const FRAME_DELAY_MS: i32 = 16;
 const TURN_TRACE_HEIGHT: u32 = 540;
 const FAST_TURN_DEGREES_PER_SECOND: f64 = 35.0;
 const TURN_QUALITY_HOLD: Duration = Duration::from_millis(120);
+/// Camera distances traveled per viewport height of finger separation.
+const PINCH_TRAVEL_SCALE: f64 = 4.0;
 const EDIT_PLAN_MS: f64 = 2.0;
 const CAMERA_PLAN_MS: f64 = 4.0;
 const BACKGROUND_PLAN_CAP: Duration = Duration::from_millis(4);
@@ -200,21 +202,24 @@ pub async fn start() -> Result<(), JsValue> {
         });
     }
 
-    let app = Rc::new(RefCell::new(App::new(
-        gpu,
-        canvas,
-        document,
-        hud,
-        worker_enabled,
-        normals,
-    )?));
-    {
-        let app = app.borrow_mut();
-        app.hud.set_overlay(true, "Building the first clipmap…");
-    }
+    let app = App::new(gpu, canvas, document, hud, worker_enabled, normals)?;
+    let app = Rc::new_cyclic(|this| {
+        RefCell::new(App {
+            self_ref: this.clone(),
+            ..app
+        })
+    });
+    // Viewport controls determine the spawn pose for the first clipmap.
+    let resize = input::watch_viewport(canvas, app.borrow().input.clone());
+    Box::leak(Box::new(resize));
+    app.borrow()
+        .hud
+        .set_overlay(true, "Building the first clipmap…");
     next_frame().await;
     {
         let mut app = app.borrow_mut();
+        let walking = app.input.borrow().walking();
+        app.player = walking.then(PlayerPhysics::default);
         if let Err(error) = app.rebuild() {
             app.fail(&error);
             return Ok(());
@@ -223,11 +228,9 @@ pub async fn start() -> Result<(), JsValue> {
 
     let app_ref = app.borrow();
     let handlers = input::install(canvas, &app_ref.hud.start_button, app_ref.input.clone());
-    let resize = input::watch_viewport(canvas, app_ref.input.clone());
     drop(app_ref);
     // Event listeners live for the page.
     Box::leak(Box::new(handlers));
-    Box::leak(Box::new(resize));
 
     start_loop(app);
     Ok(())
@@ -349,6 +352,8 @@ struct BrushStamp {
 }
 
 struct App {
+    self_ref: std::rc::Weak<RefCell<App>>,
+    next_frame_at: Option<Instant>,
     gpu: Gpu,
     canvas: &'static HtmlCanvasElement,
     hud: Hud,
@@ -392,7 +397,6 @@ struct App {
     edit_worker: Option<BrowserEditWorker>,
     perf: Option<Perf>,
     stream_fence: Option<StreamFence>,
-    detail_enabled: bool,
     session: Option<EditSession>,
     edit_tool: EditTool,
     last_edit_tool: EditTool,
@@ -472,13 +476,15 @@ impl App {
             .then(|| StreamFence::new(&gpu.device));
         let batch_strokes = input::query_param("perf_batch_strokes").as_deref() == Some("1");
         Ok(Self {
+            self_ref: std::rc::Weak::new(),
+            next_frame_at: None,
             gpu,
             canvas,
             hud,
             input,
             renderer: None,
             camera: OrbitCamera::default(),
-            player: walking.then(PlayerPhysics::default),
+            player: None,
             scene_field: None,
             home: OrbitCamera::default(),
             bounds: Aabb::empty(),
@@ -518,10 +524,6 @@ impl App {
             edit_worker: None,
             perf,
             stream_fence,
-            // Selective detail patches are ~80k extra bricks at 0.25 m. Their
-            // streaming rebakes cost seconds on the browser's single thread,
-            // so the web shell keeps the plain clipmap unless asked.
-            detail_enabled: input::query_param("detail").as_deref() == Some("1"),
             session: None,
             edit_tool: EditTool::SmoothCut,
             last_edit_tool: EditTool::SmoothCut,
@@ -738,11 +740,9 @@ impl App {
             }
         }
 
-        let turn = frame.move_look.as_ref().map_or(0.0, |motion| motion.turn);
         let mut moved = output.aspect != self.last_output.aspect;
         let before_turn = (self.turn_quality_enabled
-            && (turn != 0.0
-                || frame.look.is_some()
+            && (frame.look.is_some()
                 || frame
                     .drag
                     .is_some_and(|(mode, _, _)| mode == input::DragMode::Orbit)))
@@ -755,11 +755,6 @@ impl App {
         }
         if frame.pointer_lock_error {
             self.status = "pointer lock was refused by the browser".into();
-        }
-        if turn != 0.0 {
-            self.camera
-                .look_radians(turn * 120.0_f64.to_radians() * dt, 0.0);
-            moved = true;
         }
         if let Some((dx, dy)) = frame.look {
             self.camera.look(dx, dy);
@@ -811,6 +806,13 @@ impl App {
             self.camera.zoom(frame.scroll);
             moved = true;
         }
+        if frame.pinch_pixels != 0.0 && frame.viewport_height > 0.0 {
+            let travel = frame.pinch_pixels / frame.viewport_height
+                * self.camera.distance
+                * PINCH_TRAVEL_SCALE;
+            self.camera.translate(travel, 0.0, 0.0);
+            moved = true;
+        }
         if self.autopilot > 0.0 && !frame.walking {
             self.camera.translate(self.autopilot * dt, 0.0, 0.0);
             moved = true;
@@ -830,10 +832,7 @@ impl App {
                 let translation = player.advance_with_pipe(
                     self.camera.eye(),
                     self.camera.yaw,
-                    frame
-                        .move_look
-                        .as_ref()
-                        .map_or([frame.forward, frame.right], |motion| [motion.forward, 0.0]),
+                    [frame.forward, frame.right],
                     frame.jump,
                     dt,
                     scene,
@@ -841,12 +840,6 @@ impl App {
                 );
                 self.camera.target += translation;
                 moved |= translation != Vec3::ZERO;
-            }
-        } else if let Some(motion) = &frame.move_look {
-            if motion.forward != 0.0 {
-                self.camera
-                    .translate(motion.forward * PlayerPhysics::WALK_SPEED * dt, 0.0, 0.0);
-                moved = true;
             }
         } else if frame.forward != 0.0 || frame.right != 0.0 || frame.up != 0.0 {
             let mut speed = self.fly_speed.unwrap_or(self.camera.distance * 1.5);
@@ -941,21 +934,25 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        if between_frames.is_none() {
-            if let (Some(worker), Some(stream)) = (&mut self.edit_worker, renderer.stream_mut()) {
-                worker.poll(stream, self.perf.as_ref());
-            }
+        let started = Instant::now();
+        if let (Some(worker), Some(stream)) = (&mut self.edit_worker, renderer.stream_mut()) {
+            worker.poll(stream, self.perf.as_ref());
         }
         let eye = self.camera.eye();
         let forward = self.camera.forward();
         let fov = self.camera.fov_y;
-        let started = Instant::now();
         let perf_start = self.perf.as_ref().map(Perf::now);
         let (budget, result) = if let Some(cap) = between_frames {
             let budget = self.stream_budget.min(DEFAULT_STREAM_BUDGET);
             (
                 budget,
-                renderer.stream_step_between_frames(eye, forward, fov, budget, cap),
+                renderer.stream_step_between_frames(
+                    eye,
+                    forward,
+                    fov,
+                    budget,
+                    cap.saturating_sub(started.elapsed()),
+                ),
             )
         } else {
             let budget = self.stream_budget;
@@ -965,14 +962,32 @@ impl App {
             )
         };
         if between_frames.is_none() {
-            self.stream_ms = started.elapsed().as_secs_f64() * 1000.0;
             self.camera_work_pending = result.as_ref().is_ok_and(|step| step.camera_pending);
-            if result.as_ref().is_ok_and(|step| step.failed.is_none()) {
-                if let (Some(worker), Some(stream)) = (&mut self.edit_worker, renderer.stream_mut())
-                {
-                    worker.submit(stream, self.perf.as_ref());
+            if let Ok(step) = &result {
+                if let Some(stream) = renderer.stream_mut().filter(|_| step.failed.is_none()) {
+                    if step.active_edit_revision.is_none()
+                        && step.published.is_some()
+                        && step.queued_revisions > 0
+                    {
+                        let start = self.perf.as_ref().map(Perf::now);
+                        let admitted = stream.admit_queued_edit_on_published_stack();
+                        if let (Some(perf), Some(start), Some(revision)) =
+                            (&self.perf, start, admitted)
+                        {
+                            perf.span(
+                                "edit-admit",
+                                start,
+                                perf.now(),
+                                &[("revision", revision as f64)],
+                            );
+                        }
+                    }
+                    if let Some(worker) = &mut self.edit_worker {
+                        worker.submit(stream, self.perf.as_ref());
+                    }
                 }
             }
+            self.stream_ms = started.elapsed().as_secs_f64() * 1000.0;
         }
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
             perf.stream_step(
@@ -1602,6 +1617,12 @@ impl App {
         });
         let pick_ms = started.elapsed().as_secs_f64() * 1000.0;
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+            let fine_slot = hit.and_then(|(_, point)| {
+                let stream = self.renderer.as_ref()?.stream()?;
+                let level = stream.clipmap().level(0)?;
+                let cell = level.brick_index(level.brick_coords(point)?) as usize;
+                stream.published_cells(0)?.get(cell).copied()
+            });
             perf.span(
                 "pick",
                 start,
@@ -1610,6 +1631,10 @@ impl App {
                     ("hit", f64::from(hit.is_some())),
                     ("traceMs", pick_ms),
                     ("fromPointer", f64::from(pointer_timestamp.is_some())),
+                    (
+                        "fineUnresolved",
+                        f64::from(fine_slot == Some(sdf_core::UNRESOLVED_SLOT)),
+                    ),
                 ],
             );
         }
@@ -1820,12 +1845,19 @@ impl App {
         let cake_world = example == CAKE_WORLD_NAME;
         let three_uprights = example == three_uprights::NAME;
         let streaming = self.stream_enabled && (world.is_some() || cake_world);
-        let pose = world
-            .as_ref()
-            .and_then(|world| pick_pose(&world.poses, self.pose_name.as_deref()).copied())
+        let walk_pose = example_walk_pose(example);
+        let compact_cake_spawn =
+            cake_world && self.autopilot == 0.0 && self.input.borrow().compact_controls();
+        let pose = walk_pose
+            .filter(|_| compact_cake_spawn)
+            .or_else(|| {
+                world
+                    .as_ref()
+                    .and_then(|world| pick_pose(&world.poses, self.pose_name.as_deref()).copied())
+            })
             .or_else(|| example_pose(example));
         let focus_eye = if scene_changed {
-            example_walk_pose(example)
+            walk_pose
                 .filter(|_| self.player.is_some())
                 .or(pose)
                 .map(|pose| pose.eye)
@@ -1838,7 +1870,14 @@ impl App {
                 ClipmapConfig {
                     base_extent: world.clipmap_base_extent,
                     levels: world.clipmap_levels,
-                    coverage: Coverage::RingRegions(world.stream_region_levels),
+                    coverage: Coverage::RingRegions(if streaming {
+                        input::query_param("perf_camera_regions")
+                            .and_then(|value| value.parse::<u32>().ok())
+                            .filter(|levels| matches!(levels, 1 | 2))
+                            .unwrap_or(world.stream_region_levels)
+                    } else {
+                        1
+                    }),
                     ..ClipmapConfig::default()
                 },
                 focus_eye,
@@ -1910,23 +1949,7 @@ impl App {
             normals,
         };
 
-        let renderer = if let Some(world) = world
-            .as_ref()
-            .filter(|w| self.detail_enabled && !w.detail_regions.is_empty())
-        {
-            ClipmapRenderer::new_refined_list_pinned_with_platform(
-                &self.gpu.device,
-                &self.gpu.queue,
-                &loaded.node,
-                &loaded.list,
-                plan,
-                render_config,
-                &world.detail_regions,
-                true,
-                None,
-                &sdf_platform_web::WEB,
-            )?
-        } else if streaming {
+        let renderer = if streaming {
             ClipmapRenderer::new_streaming_list_with_platform(
                 &self.gpu.device,
                 &self.gpu.queue,
@@ -1981,6 +2004,10 @@ impl App {
                 .map_or(CAMERA_PLAN_MS, |perf| perf.camera_plan_ms),
         ));
         if let Some(stream) = renderer.stream_mut() {
+            stream.set_prefer_small_regional_recenters(stream.clipmap().region_levels() > 1);
+            stream.set_prioritize_edit_regions(
+                input::query_param("perf_brush_region_priority").as_deref() != Some("0"),
+            );
             stream.set_prefer_edits_on_published_stack(
                 input::query_param("perf_edit_priority").as_deref() != Some("0"),
             );
@@ -2034,7 +2061,22 @@ impl App {
         self.camera_work_pending = false;
         self.edit_worker = None;
         if self.worker_enabled && streaming {
-            match BrowserEditWorker::new(scene, generated_base_len, self.perf.as_ref()) {
+            let app = self.self_ref.clone();
+            let on_plan_ready = move || {
+                let Some(app) = app.upgrade() else { return };
+                let Ok(mut app) = app.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(next_frame_at) = app.next_frame_at {
+                    app.run_background_stream(next_frame_at);
+                }
+            };
+            match BrowserEditWorker::new(
+                scene,
+                generated_base_len,
+                self.perf.as_ref(),
+                on_plan_ready,
+            ) {
                 Ok(worker) => self.edit_worker = Some(worker),
                 Err(error) => log::warn!("edit worker could not start: {error:?}"),
             }
@@ -2599,7 +2641,7 @@ fn start_loop(state: Rc<RefCell<App>>) {
     let frame_slot: Rc<RefCell<Option<Closure<dyn FnMut()>>>> = Rc::new(RefCell::new(None));
     let loop_slot = Rc::clone(&frame_slot);
     *frame_slot.borrow_mut() = Some(Closure::wrap(Box::new(move || {
-        let mut schedule_background = false;
+        let mut background_deadline = None;
         let keep_going = match state.try_borrow_mut() {
             Ok(mut app) => {
                 let prior_frame = app.frame_count;
@@ -2609,16 +2651,18 @@ fn start_loop(state: Rc<RefCell<App>>) {
                 if let (Some(perf), Some(start)) = (&mut app.perf, profile) {
                     perf.frame(start, frame, frame > prior_frame);
                 }
-                schedule_background = frame > prior_frame && app.can_schedule_background_stream();
+                app.next_frame_at = (keep_going && frame > prior_frame)
+                    .then(|| Instant::now() + Duration::from_millis(tick_ms as u64));
+                if app.can_schedule_background_stream() {
+                    background_deadline = app.next_frame_at;
+                }
                 keep_going
             }
             Err(_) => true,
         };
         if keep_going {
-            let next_frame_at =
-                schedule_background.then(|| Instant::now() + Duration::from_millis(tick_ms as u64));
             schedule(&loop_slot, tick_ms);
-            if let (Some(next_frame_at), Some(window)) = (next_frame_at, web_sys::window()) {
+            if let (Some(next_frame_at), Some(window)) = (background_deadline, web_sys::window()) {
                 let state = Rc::clone(&state);
                 let callback = Closure::once_into_js(move || {
                     if let Ok(mut app) = state.try_borrow_mut() {

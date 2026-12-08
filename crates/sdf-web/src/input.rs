@@ -16,7 +16,8 @@ use web_sys::{
 };
 
 const SHIFT_TAP_MS: f64 = 300.0;
-const MOVE_LOOK_HOLD_MS: f64 = 200.0;
+const TAP_MS: f64 = 200.0;
+const TAP_SLOP: f64 = 8.0;
 const COMPACT_MAX_WIDTH: u32 = 720;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,10 +43,18 @@ fn is_arrow_key(code: &str) -> bool {
 enum PointerGesture {
     Drag(DragMode),
     Paint,
-    MoveLook { starts_at: f64, touch: bool },
-    RightDragLook,
-    // Keep owning the remaining finger after a lift so it cannot move or tap.
-    Swivel { second: Option<TouchContact> },
+    TapOrSwivel {
+        touch: bool,
+        tap: Option<PendingTap>,
+    },
+    Pinch {
+        second: TouchContact,
+    },
+}
+
+struct PendingTap {
+    origin: (f64, f64),
+    deadline: f64,
 }
 
 struct TouchContact {
@@ -53,9 +62,8 @@ struct TouchContact {
     position: (f64, f64),
 }
 
-pub struct MoveLook {
-    pub forward: f64,
-    pub turn: f64,
+fn separation(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
 }
 
 pub struct BrushPress {
@@ -71,10 +79,9 @@ pub struct Input {
     pointer_id: Option<i32>,
     last_position: (f64, f64),
     cursor: Option<(f64, f64)>,
-    drag_dx: f64,
-    drag_dy: f64,
+    drag: Option<(DragMode, f64, f64)>,
     scroll: f64,
-    viewport_width: f64,
+    pinch_pixels: f64,
     viewport_height: f64,
     compact_controls: bool,
     pub tap_to_shoot: bool,
@@ -137,22 +144,18 @@ impl Input {
         }
         let id = pointer.pointer_id();
         let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
-        let pointer_type = pointer.pointer_type();
-        let touch = pointer_type == "touch";
+        let touch = pointer.pointer_type() == "touch";
         if self.pointer_id.is_some() {
             if self.compact_controls
                 && touch
                 && pointer.button() == 0
                 && matches!(
                     self.gesture,
-                    Some(
-                        PointerGesture::MoveLook { touch: true, .. }
-                            | PointerGesture::Swivel { second: None }
-                    )
+                    Some(PointerGesture::TapOrSwivel { touch: true, .. })
                 )
             {
-                self.gesture = Some(PointerGesture::Swivel {
-                    second: Some(TouchContact { id, position }),
+                self.gesture = Some(PointerGesture::Pinch {
+                    second: TouchContact { id, position },
                 });
                 return true;
             }
@@ -160,16 +163,14 @@ impl Input {
         }
         let shift = pointer.shift_key();
         let gesture = match pointer.button() {
-            0 if self.compact_controls => PointerGesture::MoveLook {
-                starts_at: pointer.time_stamp() + MOVE_LOOK_HOLD_MS,
+            0 if self.compact_controls => PointerGesture::TapOrSwivel {
                 touch,
+                tap: Some(PendingTap {
+                    origin: position,
+                    deadline: pointer.time_stamp() + TAP_MS,
+                }),
             },
-            2 if self.compact_controls
-                && pointer_type == "mouse"
-                && self.viewport_width <= f64::from(COMPACT_MAX_WIDTH) =>
-            {
-                PointerGesture::RightDragLook
-            }
+            2 => PointerGesture::Drag(DragMode::Pan),
             _ if self.compact_controls => return false,
             0 if !shift && self.brush_enabled => {
                 self.brush_presses.push_back(BrushPress {
@@ -179,38 +180,66 @@ impl Input {
                 PointerGesture::Paint
             }
             0 if !shift => PointerGesture::Drag(DragMode::Orbit),
-            0..=2 => PointerGesture::Drag(DragMode::Pan),
+            0 | 1 => PointerGesture::Drag(DragMode::Pan),
             _ => return false,
         };
         self.gesture = Some(gesture);
         self.pointer_id = Some(id);
         self.last_position = position;
         self.cursor = Some(position);
-        self.drag_dx = 0.0;
-        self.drag_dy = 0.0;
         true
     }
 
+    fn add_drag(&mut self, mode: DragMode, from: (f64, f64), to: (f64, f64)) {
+        let dx = to.0 - from.0;
+        let dy = to.1 - from.1;
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        match self.drag.as_mut() {
+            Some((current, total_x, total_y)) if *current == mode => {
+                *total_x += dx;
+                *total_y += dy;
+            }
+            _ => self.drag = Some((mode, dx, dy)),
+        }
+    }
+
+    fn swivel_pointer(&mut self, position: (f64, f64)) {
+        let Some(PointerGesture::TapOrSwivel { tap, .. }) = &mut self.gesture else {
+            return;
+        };
+        let mut from = self.last_position;
+        self.last_position = position;
+        if let Some(press) = tap {
+            if separation(press.origin, position) < TAP_SLOP {
+                return;
+            }
+            from = press.origin;
+            *tap = None;
+        }
+        self.look_dx += position.0 - from.0;
+        self.look_dy += position.1 - from.1;
+    }
+
     fn move_pointer(&mut self, id: i32, buttons: u16, x: f64, y: f64) {
+        let position = (x, y);
         if !self.pointer_locked {
             // Track hover as well as drags so shots can aim at the cursor.
-            self.cursor = Some((x, y));
+            self.cursor = Some(position);
         }
-        if let Some(PointerGesture::Swivel {
-            second: Some(second),
-        }) = self.gesture.as_mut()
-        {
-            let previous = if self.pointer_id == Some(id) {
-                &mut self.last_position
-            } else if second.id == id {
-                &mut second.position
+        if let Some(PointerGesture::Pinch { second }) = self.gesture.as_mut() {
+            let (moved, stationary) = if self.pointer_id == Some(id) {
+                (&mut self.last_position, second.position)
+            } else if id == second.id {
+                (&mut second.position, self.last_position)
             } else {
                 return;
             };
-            // Each finger contributes half its motion to the centroid.
-            self.look_dx += (x - previous.0) * 0.5;
-            self.look_dy += (y - previous.1) * 0.5;
-            *previous = (x, y);
+            let before = separation(*moved, stationary);
+            let after = separation(position, stationary);
+            self.pinch_pixels += after - before;
+            *moved = position;
             return;
         }
         if self.pointer_id != Some(id) {
@@ -218,22 +247,22 @@ impl Input {
         }
         // A chorded mouse release can arrive as pointermove.
         match self.gesture {
-            Some(PointerGesture::Paint | PointerGesture::MoveLook { .. }) if buttons & 1 == 0 => {
+            Some(PointerGesture::Paint | PointerGesture::TapOrSwivel { .. })
+                if buttons & 1 == 0 =>
+            {
                 self.end_pointer();
             }
-            Some(PointerGesture::RightDragLook) if buttons & 2 == 0 => self.end_pointer(),
-            Some(PointerGesture::Drag(_)) if !self.pointer_locked => {
-                self.drag_dx += x - self.last_position.0;
-                self.drag_dy += y - self.last_position.1;
+            Some(PointerGesture::TapOrSwivel { .. }) => {
+                self.swivel_pointer(position);
+                return;
             }
-            Some(PointerGesture::RightDragLook) if !self.pointer_locked => {
-                self.look_dx += x - self.last_position.0;
-                self.look_dy += y - self.last_position.1;
+            Some(PointerGesture::Drag(mode)) if !self.pointer_locked => {
+                self.add_drag(mode, self.last_position, position);
             }
             _ => {}
         }
         if !self.pointer_locked {
-            self.last_position = (x, y);
+            self.last_position = position;
         }
     }
 
@@ -261,10 +290,14 @@ impl Input {
     }
 
     fn release_pointer(&mut self, pointer: &PointerEvent) {
-        if let Some(PointerGesture::MoveLook { starts_at, .. }) = self.gesture {
+        if matches!(self.gesture, Some(PointerGesture::TapOrSwivel { .. })) && pointer.button() == 0
+        {
+            let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
+            self.swivel_pointer(position);
             let timestamp = pointer.time_stamp();
-            if pointer.button() == 0 && timestamp < starts_at {
-                let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
+            if matches!(&self.gesture, Some(PointerGesture::TapOrSwivel { tap: Some(tap), .. })
+                if timestamp < tap.deadline)
+            {
                 if self.tap_to_shoot {
                     self.tap_shots.push(position);
                 } else if self.brush_enabled {
@@ -280,19 +313,19 @@ impl Input {
 
     fn finish_pointer(&mut self, pointer: &PointerEvent, cancelled: bool) {
         let primary = self.pointer_id == Some(pointer.pointer_id());
-        if let Some(PointerGesture::Swivel {
-            second: Some(second),
-        }) = &self.gesture
-        {
+        if let Some(PointerGesture::Pinch { second }) = &self.gesture {
             if primary || second.id == pointer.pointer_id() {
                 if primary {
                     self.pointer_id = Some(second.id);
                     self.last_position = second.position;
                 }
-                self.gesture = Some(PointerGesture::Swivel { second: None });
+                // The remaining finger can swivel, but releasing it cannot tap.
+                self.gesture = Some(PointerGesture::TapOrSwivel {
+                    touch: true,
+                    tap: None,
+                });
                 if cancelled {
-                    self.look_dx = 0.0;
-                    self.look_dy = 0.0;
+                    self.pinch_pixels = 0.0;
                 }
             }
         } else if primary {
@@ -304,40 +337,14 @@ impl Input {
         }
     }
 
-    fn move_look(&self) -> Option<MoveLook> {
-        let Some(PointerGesture::MoveLook { starts_at, .. }) = self.gesture else {
-            return None;
-        };
-        let now = web_sys::window()?.performance()?.now();
-        if now < starts_at || self.viewport_width <= 0.0 || self.viewport_height <= 0.0 {
-            return None;
-        }
-        let (x, y) = self.last_position;
-        let x = (2.0 * x / self.viewport_width - 1.0).clamp(-1.0, 1.0);
-        let distance_from_bottom = self.viewport_height - y;
-        let dead_zone = 0.08;
-        Some(MoveLook {
-            forward: (distance_from_bottom / (self.viewport_height * 0.25)).clamp(0.0, 1.0),
-            turn: x.signum() * (x.abs() - dead_zone).max(0.0) / (1.0 - dead_zone),
-        })
-    }
-
     pub fn cancel_pointer(&mut self) {
         self.end_pointer();
+        self.drag = None;
+        self.pinch_pixels = 0.0;
         self.brush_presses.clear();
         self.shift_pressed_at = None;
         self.look_dx = 0.0;
         self.look_dy = 0.0;
-    }
-
-    pub fn take_drag(&mut self) -> Option<(DragMode, f64, f64)> {
-        let Some(PointerGesture::Drag(mode)) = self.gesture else {
-            return None;
-        };
-        let delta = (self.drag_dx, self.drag_dy);
-        self.drag_dx = 0.0;
-        self.drag_dy = 0.0;
-        Some((mode, delta.0, delta.1))
     }
 
     pub fn add_scroll(&mut self, delta: f64) {
@@ -354,6 +361,14 @@ impl Input {
         self.jump = false;
     }
 
+    pub fn walking(&self) -> bool {
+        self.walking && !self.compact_controls
+    }
+
+    pub fn compact_controls(&self) -> bool {
+        self.compact_controls
+    }
+
     pub fn key_down(&self, code: &str) -> bool {
         self.keys.contains(code)
     }
@@ -364,7 +379,7 @@ impl Input {
     }
 
     fn is_walk_key(&self, code: &str) -> bool {
-        self.walking
+        self.walking()
             && (is_arrow_key(code) || matches!(code, "KeyW" | "KeyA" | "KeyS" | "KeyD" | "Space"))
     }
 
@@ -381,11 +396,11 @@ impl Input {
             cycle_debug: std::mem::take(&mut self.cycle_debug),
             toggle_ui: std::mem::take(&mut self.toggle_ui),
             started: self.started,
-            walking: self.walking,
+            walking: self.walking(),
             jump: std::mem::take(&mut self.jump),
-            move_look: self.move_look(),
-            drag: self.take_drag(),
+            drag: self.drag.take(),
             scroll: self.take_scroll(),
+            pinch_pixels: std::mem::take(&mut self.pinch_pixels),
             forward: self.axis(&["KeyS", "ArrowDown"], &["KeyW", "ArrowUp"]),
             right: self.axis(&["KeyA", "ArrowLeft"], &["KeyD", "ArrowRight"]),
             up: self.axis(&["KeyQ"], &["KeyE"]),
@@ -438,9 +453,9 @@ pub struct FrameInput {
     pub started: bool,
     pub walking: bool,
     pub jump: bool,
-    pub move_look: Option<MoveLook>,
     pub drag: Option<(DragMode, f64, f64)>,
     pub scroll: f64,
+    pub pinch_pixels: f64,
     pub forward: f64,
     pub right: f64,
     pub up: f64,
@@ -661,7 +676,7 @@ pub fn install(
                             .then(|| key.time_stamp());
                     }
                     state.keys.insert(code.clone());
-                    if code == "Space" && state.walking {
+                    if code == "Space" && state.walking() {
                         key.prevent_default();
                     }
                     // One-shot actions ignore auto-repeat; holding F must not
@@ -675,11 +690,16 @@ pub fn install(
                             }
                             "KeyV" => state.cycle_debug = true,
                             "KeyH" => state.toggle_ui = true,
-                            "KeyC" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {
+                            "KeyC"
+                                if !state.compact_controls
+                                    && !key.ctrl_key()
+                                    && !key.meta_key()
+                                    && !key.alt_key() =>
+                            {
                                 state.walking = !state.walking;
                                 state.jump = false;
                             }
-                            "Space" if state.walking => state.jump = true,
+                            "Space" if state.walking() => state.jump = true,
                             "KeyT" => state.edit_toggle = true,
                             "KeyX" => state.edit_swap = true,
                             "KeyK"
@@ -816,14 +836,11 @@ pub fn watch_viewport(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> 
             let compact = watched_media.as_ref().is_some_and(|media| media.matches());
             {
                 let mut state = input.borrow_mut();
-                state.viewport_width = f64::from(canvas.client_width());
                 state.viewport_height = f64::from(canvas.client_height());
-                let right_drag_widened =
-                    matches!(state.gesture, Some(PointerGesture::RightDragLook))
-                        && state.viewport_width > f64::from(COMPACT_MAX_WIDTH);
-                if state.compact_controls != compact || right_drag_widened {
+                if state.compact_controls != compact {
                     state.cancel_pointer();
                     state.compact_controls = compact;
+                    state.jump = false;
                 }
             }
             let _ = canvas.toggle_attribute_with_force("data-compact-controls", compact);

@@ -50,7 +50,7 @@ cargo install wasm-bindgen-cli --version 0.2.100
 ./scripts/build_web.sh --serve
 ```
 
-Then open <http://127.0.0.1:8080/>. The browser opens `cake_world` in walking mode. Useful URL parameters:
+Then open <http://127.0.0.1:8080/>. The browser opens `cake_world` with walking on desktop and drag and pinch navigation on touch devices. Useful URL parameters:
 
 ```text
 ?scene=large_world&quality=720&pose=hero_eye
@@ -122,6 +122,8 @@ Backends are `cpu` (f64 reference), `gpu` (tape teacher), `dense` (grid), and `b
 | Quit / release pointer | `Esc` | `Esc` |
 
 The native viewer also has `M` for exact/lossy comparison on the single-cascade brickmap backend, `B` for a full clipmap rebuild, and `N` for the animation demo. The browser keeps its full control reference in [`docs/web-viewer.md`](docs/web-viewer.md#controls).
+
+On touch devices, drag with one finger to look around, pinch with two fingers to move along the camera axis, and tap to use the selected Brush or Shoot action.
 
 ## Scenes
 
@@ -222,7 +224,7 @@ WEB_PORTABILITY.md  Web-portability contract and decision log
 
 - **Performance** — On the reference M4 Pro, the browser build sustains about 57 fps static and 45–49 fps flying on the 2 km world at 720p, with a ~5 s first build. For native reference, a camera-only walk in the same world at 720p runs at ~8 ms p50 and 11 ms p95. See the [browser measurements](docs/web-viewer.md#measured).
 - **Lossy by design:** the product hit path has no exact per-pixel tape refinement. The teacher, dense grid, and exact brickmap are retained as oracles for bake and parity tests, not as the product image-quality gate.
-- **Browser constraints:** scene generation and initial clipmap planning are synchronous on the main thread. The comfortable tier is 720p, and selective near-field detail is opt-in (`?detail=1`) because its rebakes stall the page.
+- **Browser constraints:** scene generation and initial clipmap planning are synchronous on the main thread. The comfortable tier is 720p.
 - **Editing scope:** the brush is a sphere with flat or smooth union/subtract; the cut pipe is a fixed capsule cutter. There are no box brushes, mesh import, or rigid-body physics/collision meshes yet. Undo is per stamp.
 - **Verification scope:** Metal is the verified GPU backend. Vulkan/DX12 compile through wgpu but are not performance targets. CPU-only CI covers correctness and wasm compilation, not rendering parity.
 
@@ -238,7 +240,7 @@ WEB_PORTABILITY.md  Web-portability contract and decision log
 | Browser shell, URL parameters, profiling | [`docs/web-viewer.md`](docs/web-viewer.md) |
 | 2 km world content and capacity | [`docs/large-world-scene.md`](docs/large-world-scene.md) |
 | 500 m fBMSDF terrain world | [`docs/fbm-world-scene.md`](docs/fbm-world-scene.md) |
-| Native fine-detail patches | [`docs/selective-detail.md`](docs/selective-detail.md) |
+| Selective-detail design and historical measurements | [`docs/selective-detail.md`](docs/selective-detail.md) |
 | Sun-shadow implementation | [`docs/sun-shadows-plan.md`](docs/sun-shadows-plan.md) |
 | Brickmap design and bake-value oracles | [`docs/brickmap-design.md`](docs/brickmap-design.md) |
 | Web-portability contract | [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) |

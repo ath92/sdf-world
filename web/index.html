@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="dark" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
-    <link rel="stylesheet" href="./style.css?v=17" />
+    <link rel="stylesheet" href="./style.css?v=18" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -73,10 +73,9 @@
         <div><b>R</b> reset · <b>G</b> frame · <b>V</b> debug view</div>
         <div class="desktop-control"><b>T</b> edit · <b>X</b> add/cut · <b>Z</b> undo · <b>1-9</b> brush · click to stamp · hold left mouse to paint</div>
         <div><b>K</b> cut pipe · the rounded cutter follows your aim</div>
-        <div><b>C</b> toggle walking · <b>Space</b> jump</div>
+        <div class="desktop-control"><b>C</b> toggle walking · <b>Space</b> jump</div>
         <div class="desktop-control"><b>F</b> pointer-lock mouse look · <b>F</b>/<b>Esc</b> releases · aim the brush with the center of the view</div>
         <div class="dim">The world streams around the camera; the HUD shows recenters and pending edge bricks.
-          The web build runs the plain clipmap: add <b>?detail=1</b> for the near-field fence patches.
           Click-editing works on streaming world scenes; an output change keeps edits and clears undo history.</div>
       </aside>
     </div>
@@ -96,7 +95,7 @@
         <label><input id="brush-add" type="radio" name="brush-operation" />Add</label>
         <label><input id="brush-subtract" type="radio" name="brush-operation" checked />Subtract</label>
       </fieldset>
-      <span id="move-look-hint"><kbd>Hold</kbd> to move · <kbd>2-finger drag</kbd> to look</span>
+      <span id="touch-hint"><kbd>Drag</kbd> to look · <kbd>Pinch</kbd> to move</span>
       <span id="uprights-hint" class="desktop-control"><kbd>WASD</kbd> Walk · <kbd>Space</kbd> Jump · <kbd>C</kbd> Toggle flight</span>
       <span class="desktop-control edit-shortcut">click to edit</span>
       <span id="pointer-free" class="desktop-control"><kbd>F</kbd> Hide cursor</span>

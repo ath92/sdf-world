@@ -126,6 +126,90 @@ fn gpu_l0_resolves_while_l1_is_still_using_l2_fallback() {
 }
 
 #[test]
+fn gpu_missing_fine_region_reveals_a_brush_stamp_before_other_regions() {
+    let ctx = context();
+    let scene = Node::translate(-Vec3::Y * 0.5, Node::cuboid(Vec3::new(24.0, 0.5, 20.0)));
+    let cfg = ClipmapConfig {
+        levels: 3,
+        coverage: Coverage::RingRegions(2),
+        ..config()
+    };
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(cfg, Vec3::ZERO).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let mut renderer =
+        ClipmapRenderer::new_streaming(ctx.device(), ctx.queue(), &scene, plan, render_config(1.0))
+            .unwrap();
+    renderer
+        .stream_mut()
+        .unwrap()
+        .set_prioritize_edit_regions(true);
+
+    let focus = Vec3::X * 11.0;
+    let step = |renderer: &mut ClipmapRenderer| {
+        for _ in 0..100 {
+            let result = renderer
+                .stream_step(&scene, focus, -Vec3::X, 0.8, 8192)
+                .unwrap();
+            assert!(result.failed.is_none(), "{:?}", result.failed);
+            if let Some(publication) = result.published {
+                return publication;
+            }
+            if result.baked == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        panic!("no streaming publication");
+    };
+    assert_eq!(step(&mut renderer).dirty_levels, vec![0, 1]);
+
+    // Place a sphere between L2 samples. The ray initially hits the ground
+    // through L2, then hits the small sphere as soon as its L0 region arrives.
+    let center = Vec3::new(17.0 + 0.5 / 7.0, 0.3, 2.0 + 0.5 / 7.0);
+    let camera = Camera {
+        eye: center + Vec3::Y * 2.0,
+        target: center,
+        up: Vec3::Z,
+        fov_y: 0.35,
+    };
+    let sample = |renderer: &ClipmapRenderer| {
+        renderer
+            .render(&camera, &settings(), DebugView::Level)
+            .unwrap();
+        let depth = renderer.read_depth_at(80, 60).unwrap().unwrap();
+        let hit = renderer.trace_primary_hits(&camera, &settings()).unwrap()[80 + 60 * 160]
+            .expect("visible surface");
+        (hit.level, depth)
+    };
+    let (level, before) = sample(&renderer);
+    assert_eq!(level, 2);
+
+    let mut edits = sdf_core::revision::EditSession::new(scene.clone()).unwrap();
+    edits.add(
+        sdf_core::EditOp::Union,
+        Node::translate(center, Node::sphere(0.055)),
+    );
+    let revision = edits.freeze();
+    assert!(renderer.queue_revision(revision.clone()));
+    assert!(step(&mut renderer).edited);
+    let (level, coarse) = sample(&renderer);
+    assert_eq!(level, 2);
+    assert!((coarse - before).abs() < 0.04);
+
+    let publication = step(&mut renderer);
+    assert_eq!(publication.revision, revision.number);
+    let regions = publication.regions.unwrap();
+    assert_eq!(regions.level, 0);
+    let (level, fine) = sample(&renderer);
+    assert_eq!(level, 0);
+    assert!(fine < coarse - 0.2, "{fine} versus {coarse}");
+    renderer.validate_stream().unwrap();
+}
+
+#[test]
 fn gpu_lod_handoff_eases_compatible_depths_without_changing_coverage() {
     let ctx = context();
     let scene = Node::sphere(12.0);

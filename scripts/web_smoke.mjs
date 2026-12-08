@@ -35,8 +35,9 @@ const url = args.get('url') ?? 'http://127.0.0.1:8080/';
 const out = args.get('out') ?? 'artifacts/web_viewer.png';
 const port = Number(args.get('port') ?? 9222);
 const timeoutSeconds = Number(args.get('timeout') ?? 180);
-const width = Number(args.get('width') ?? 1280);
-const height = Number(args.get('height') ?? 800);
+const touch = args.has('touch');
+const width = Number(args.get('width') ?? (touch ? 390 : 1280));
+const height = Number(args.get('height') ?? (touch ? 844 : 800));
 const edit = args.has('edit') || args.has('edit-mode');
 const editMode = Number(args.get('edit-mode') ?? 1);
 const clicks = (args.get('click') ?? '')
@@ -265,8 +266,11 @@ await send('Emulation.setDeviceMetricsOverride', {
   width,
   height,
   deviceScaleFactor: 1,
-  mobile: false,
+  mobile: touch,
 });
+if (touch) {
+  await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 });
+}
 const navigation = await send('Page.navigate', { url });
 if (navigation.errorText) {
   throw new Error(`could not open the viewer: ${navigation.errorText}`);
@@ -274,6 +278,7 @@ if (navigation.errorText) {
 
 const probe = `
 (() => {
+  if (!document.getElementById('overlay')) return null;
   const text = (id) => {
     const el = document.getElementById(id);
     return el ? el.textContent : null;
@@ -309,8 +314,10 @@ while (Date.now() < deadline) {
     expression: probe,
     returnByValue: true,
   });
-  state = JSON.parse(result.result.value);
-  if (state.error || state.ready) {
+  if (result.result.value) {
+    state = JSON.parse(result.result.value);
+  }
+  if (state?.error || state?.ready) {
     break;
   }
   await sleep(500);
@@ -364,8 +371,13 @@ if (!await waitFor(`window.__sdfFrames > ${state.frames} &&
   throw new Error('expected rendering to continue behind Start with the camera and edits paused');
 }
 const query = new URL(url).searchParams;
+if (state.scene === 'cake_world' && !query.has('autopilot') &&
+    state.camera !== 'eye -10.00,5.65,34.00 target -8.00,5.50,10.00') {
+  throw new Error(`expected the Cake World walking spawn, got ${state.camera}`);
+}
 if (!query.has('scene') && query.get('stream') !== '0' && !query.has('autopilot')) {
-  if (state.scene !== 'cake_world' || !state.status.includes(' · walking · ') ||
+  const mode = touch ? 'flight' : 'walking';
+  if (state.scene !== 'cake_world' || !state.status.includes(` · ${mode} · `) ||
       state.editMode !== '4' || state.brush !== '0.50 m' || state.smoothness !== '80%') {
     throw new Error(`unexpected default viewer settings: ${JSON.stringify(state)}`);
   }
@@ -384,16 +396,18 @@ await send('Runtime.evaluate', {
     delete canvas.requestPointerLock;
   })()`,
 });
-if (!await waitFor(`window.__sdfPointerLocked === true &&
+if (!await waitFor(`window.__sdfPointerLocked === ${!touch} &&
     getComputedStyle(document.getElementById('overlay')).display === 'none'`)) {
   throw new Error('clicking Start did not activate the viewer');
 }
-await send('Runtime.evaluate', {
-  expression: `delete document.pointerLockElement;
-    document.dispatchEvent(new Event('pointerlockchange'));`,
-});
-if (!await waitFor('window.__sdfPointerLocked === false')) {
-  throw new Error('the viewer did not register pointer release');
+if (!touch) {
+  await send('Runtime.evaluate', {
+    expression: `delete document.pointerLockElement;
+      document.dispatchEvent(new Event('pointerlockchange'));`,
+  });
+  if (!await waitFor('window.__sdfPointerLocked === false')) {
+    throw new Error('the viewer did not register pointer release');
+  }
 }
 await pressKey('KeyH', 'h');
 if (!await waitFor("!document.getElementById('viewer-ui').hidden")) {
@@ -417,6 +431,108 @@ if (args.has('reset-camera') || actorSampleMs || moveEdit || cameraRoute) {
 // Let the first render compile its pipelines before scripting input; otherwise
 // a long first frame can swallow the toggle and the clicks.
 await sleep(1200);
+if (touch) {
+  const evaluate = async (expression) =>
+    (await send('Runtime.evaluate', { expression, returnByValue: true })).result.value;
+  const getCamera = () => evaluate('window.__sdfCamera');
+  const pose = (camera) => camera.match(/-?\d+\.\d+/g).map(Number);
+  const delta = (from, to) => to.map((value, i) => value - from[i]);
+  const axis = (camera) => {
+    const values = pose(camera);
+    return delta(values.slice(0, 3), values.slice(3));
+  };
+  const expectMoved = async (before) => {
+    if (!await waitFor(`window.__sdfCamera !== ${JSON.stringify(before)}`)) {
+      throw new Error('the gesture did not move the camera');
+    }
+    // The HUD samples the camera every 200 ms and may catch part of a pinch.
+    await sleep(250);
+    return getCamera();
+  };
+  const x = Math.round(width / 2);
+  const y = Math.round(height * 0.68);
+  const dispatch = (type, ...xs) => send('Input.dispatchTouchEvent', {
+    type,
+    touchPoints: xs.map((pointX, id) => ({ x: pointX, y, id })),
+  });
+  const pinch = async (from, to) => {
+    await dispatch('touchStart', x - from, x + from);
+    await dispatch('touchMove', x - to, x + to);
+    await dispatch('touchEnd');
+  };
+
+  const home = await getCamera();
+  await pressKey('KeyC', 'c');
+  await dispatch('touchStart', x);
+  await sleep(450);
+  await dispatch('touchEnd');
+  if (await getCamera() !== home || await evaluate('window.__sdfEdits') !== 0 ||
+      !await evaluate("document.getElementById('hud-status').textContent.includes(' · flight · ')")) {
+    throw new Error('compact controls moved or edited during a stationary hold');
+  }
+
+  await dispatch('touchStart', x);
+  await dispatch('touchMove', x + 45);
+  await dispatch('touchEnd');
+  const swiveled = await expectMoved(home);
+  if (Math.hypot(...delta(pose(home).slice(0, 3), pose(swiveled).slice(0, 3))) > 0.02 ||
+      Math.abs(Math.hypot(...axis(home)) - Math.hypot(...axis(swiveled))) > 0.04) {
+    throw new Error('the swipe did not swivel in place');
+  }
+
+  await pinch(30, 60);
+  const closer = await expectMoved(swiveled);
+  const heading = axis(swiveled);
+  const distance = Math.hypot(...heading);
+  const step = delta(pose(swiveled).slice(0, 3), pose(closer).slice(0, 3));
+  const stride = Math.hypot(...step);
+  if (stride === 0 || Math.hypot(...delta(heading, axis(closer))) > 0.04 ||
+      Math.hypot(...delta(step, heading.map((value) => value * stride / distance))) > 0.04) {
+    throw new Error('the pinch did not translate the camera forward along its view axis');
+  }
+
+  const count = Math.ceil(distance / stride) + 1;
+  for (let i = 1; i < count; i++) await pinch(30, 60);
+  const beyond = await expectMoved(closer);
+  const traveled = delta(pose(swiveled).slice(0, 3), pose(beyond).slice(0, 3));
+  if (Math.hypot(...traveled) <= distance ||
+      Math.hypot(...delta(step.map((value) => value * count), traveled)) > 0.02 * (count + 1)) {
+    throw new Error('repeated pinches did not keep traveling at the same rate past the original target');
+  }
+
+  for (let i = 0; i < count; i++) await pinch(60, 30);
+  const farther = await expectMoved(beyond);
+  if (Math.hypot(...delta(pose(swiveled), pose(farther))) > 0.04 ||
+      await evaluate('window.__sdfEdits') !== 0) {
+    throw new Error('reverse pinches did not return the camera to its previous position');
+  }
+
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'right', buttons: 2 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x + 45, y, buttons: 2 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x + 45, y, button: 'right' });
+  const panned = await expectMoved(farther);
+  if (Math.hypot(...delta(axis(farther), axis(panned))) > 0.04 ||
+      await evaluate('window.__sdfEdits') !== 0) {
+    throw new Error('right-drag did not pan without changing the view direction or zoom');
+  }
+
+  await pressKey('KeyR', 'r');
+  if (!await waitFor(`window.__sdfCamera === ${JSON.stringify(home)}`)) {
+    throw new Error('failed to reset the camera before testing tap actions');
+  }
+  await dispatch('touchStart', x);
+  await dispatch('touchEnd');
+  if (!await waitFor('window.__sdfEdits === 1')) {
+    throw new Error('a brush tap did not stamp exactly once');
+  }
+  await evaluate("document.getElementById('tap-shoot').click()");
+  await dispatch('touchStart', x);
+  await dispatch('touchEnd');
+  if (!await waitFor("document.getElementById('hud-status').textContent.includes('shot fired · 1 balls')") ||
+      await evaluate('window.__sdfEdits') !== 1) {
+    throw new Error('a shoot tap did not fire exactly one ball');
+  }
+}
 let actorWindow;
 if (actorSampleMs && !cameraRoute && !clicks.length) {
   const { result } = await send('Runtime.evaluate', {

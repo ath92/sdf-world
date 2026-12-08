@@ -11,7 +11,7 @@ use sdf_core::fbm_world::{
     CLIPMAP_BASE_EXTENT as FBM_BASE_EXTENT, CLIPMAP_LEVELS as FBM_LEVELS, FbmWorld, FbmWorldParams,
 };
 use sdf_core::large_world::{CameraPose, LargeWorld, LargeWorldParams};
-use sdf_core::{Aabb, EditList, Node, Preset, example_scenes, golden_scenes};
+use sdf_core::{EditList, Node, Preset, example_scenes, golden_scenes};
 
 static LARGE_WORLD: OnceLock<LargeWorld> = OnceLock::new();
 static FBM_WORLD: OnceLock<FbmWorld> = OnceLock::new();
@@ -36,7 +36,6 @@ pub struct SceneEntry {
 #[derive(Clone, Debug)]
 pub struct WorldInfo {
     pub poses: Vec<CameraPose>,
-    pub detail_regions: Vec<Aabb>,
     pub clipmap_base_extent: f64,
     pub clipmap_levels: u32,
     /// Near levels that stream as world-aligned regions.
@@ -170,10 +169,10 @@ pub fn load(id: SceneId) -> Result<LoadedScene, String> {
                 list: world.edits.clone(),
                 world: Some(WorldInfo {
                     poses: world.poses.clone(),
-                    detail_regions: world.detail_regions.clone(),
                     clipmap_base_extent: sdf_core::clipmap::DEFAULT_BASE_EXTENT,
                     clipmap_levels: sdf_core::clipmap::DEFAULT_LEVEL_COUNT,
-                    stream_region_levels: 1,
+                    // L0 and L1 can move while L2 supplies complete fallback coverage.
+                    stream_region_levels: 2,
                     fly_speed: 8.0,
                 }),
             })
@@ -188,7 +187,6 @@ pub fn load(id: SceneId) -> Result<LoadedScene, String> {
                     // The 500 m world's fine floor uses a pinned patch set that
                     // needs a 768³ atlas. The browser build keeps the plain
                     // clipmap instead: 16 m base with 0.25 m level-0 bricks.
-                    detail_regions: Vec::new(),
                     clipmap_base_extent: FBM_BASE_EXTENT,
                     clipmap_levels: FBM_LEVELS,
                     stream_region_levels: 1,

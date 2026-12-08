@@ -150,7 +150,6 @@ Add these early; they are cheap and catch drift before it becomes a port:
 
 - `sdf-gpu` uses `web_time::Instant` (a `std::time` re-export natively), because `std::time::Instant` panics on Wasm. The host clock lives in `sdf-platform-web`. The browser uses a dedicated worker for eligible edit planning. Scene builds and camera planning still run on the main thread.
 - The shell requests WebGPU default limits and picks the atlas side from them (512³ worlds, 384³ compact scenes).
-- Selective detail patches are opt-in (`?detail=1`): their streaming rebakes cost seconds on the browser's single thread.
 - `Device::poll(Wait)` is a no-op on WebGPU; the bake relies on submission ordering. Blocking readback helpers stay on native-only paths.
 - Click picking sphere-traces the authored field on the CPU (0–6 ms), avoiding the async G-buffer map. Live edits publish through the streaming clipmap; compact static scenes stay read-only. See [`docs/web-viewer.md`](docs/web-viewer.md).
 

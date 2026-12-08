@@ -9,7 +9,7 @@ use sdf_core::fbm_world::{
     FbmWorldParams,
 };
 use sdf_core::large_world::{CameraPose, LargeWorld, LargeWorldParams};
-use sdf_core::{Aabb, EditList, Node, Preset, example_scenes, golden_scenes};
+use sdf_core::{EditList, Node, Preset, example_scenes, golden_scenes};
 
 static WORLD: OnceLock<LargeWorld> = OnceLock::new();
 static FBM_WORLD: OnceLock<FbmWorld> = OnceLock::new();
@@ -36,7 +36,6 @@ pub fn fbm_world() -> &'static FbmWorld {
 pub struct WorldScene {
     pub edits: &'static EditList,
     pub poses: &'static [CameraPose],
-    pub detail_regions: &'static [Aabb],
     pub clipmap_base_extent: f64,
     pub clipmap_levels: u32,
     /// Finest levels that stream as independent world-aligned regions.
@@ -61,7 +60,6 @@ pub fn world(id: SceneId) -> Option<WorldScene> {
         SceneId::LargeWorld => Some(WorldScene {
             edits: &large_world().edits,
             poses: &large_world().poses,
-            detail_regions: &large_world().detail_regions,
             clipmap_base_extent: sdf_core::clipmap::DEFAULT_BASE_EXTENT,
             clipmap_levels: sdf_core::clipmap::DEFAULT_LEVEL_COUNT,
             stream_region_levels: 1,
@@ -70,7 +68,6 @@ pub fn world(id: SceneId) -> Option<WorldScene> {
         SceneId::FbmWorld => Some(WorldScene {
             edits: &fbm_world().edits,
             poses: &fbm_world().poses,
-            detail_regions: &[],
             clipmap_base_extent: FBM_CLIPMAP_BASE_EXTENT,
             clipmap_levels: FBM_CLIPMAP_LEVELS,
             stream_region_levels: 4,

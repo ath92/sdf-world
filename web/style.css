@@ -293,13 +293,13 @@ button:hover {
 }
 
 #shortcuts .shortcut-toggle,
-#move-look-hint,
+#touch-hint,
 #view[data-compact-controls] ~ #shortcuts .desktop-control,
 #view[data-compact-controls] ~ #viewer-ui .desktop-control {
   display: none;
 }
 
-#view[data-compact-controls] ~ #shortcuts #move-look-hint {
+#view[data-compact-controls] ~ #shortcuts #touch-hint {
   display: flex;
   align-items: center;
   column-gap: 1ch;

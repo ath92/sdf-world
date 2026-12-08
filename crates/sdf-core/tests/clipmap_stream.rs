@@ -51,6 +51,33 @@ fn regional_recenter_aims_both_fine_levels_and_retains_their_fallback() {
 }
 
 #[test]
+fn regional_recenter_can_keep_the_l1_fallback_until_l0_leaves_it() {
+    let regional = ClipmapConfig {
+        coverage: Coverage::RingRegions(2),
+        ..config(3)
+    };
+    let initial = Clipmap::around(regional, Vec3::ZERO).unwrap();
+    let plan = ClipmapPlan::plan(&scene(), initial.clone(), atlas_capacity(512)).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).unwrap();
+    stream.set_prefer_small_regional_recenters(true);
+
+    let near = Vec3::X * 2.5;
+    stream.maybe_recenter(near).unwrap();
+    assert!(stream.ready_to_publish());
+    assert_eq!(stream.publish().unwrap().dirty_levels, vec![0]);
+    assert_eq!(stream.clipmap().levels()[1..], initial.levels()[1..]);
+
+    let far = Vec3::X * 11.0;
+    let expected = Clipmap::around(regional, far).unwrap();
+    stream.maybe_recenter(far).unwrap();
+    assert!(stream.ready_to_publish());
+    assert_eq!(stream.publish().unwrap().dirty_levels, vec![0, 1]);
+    assert_eq!(stream.clipmap().levels()[..2], expected.levels()[..2]);
+    assert_eq!(stream.clipmap().level(2), initial.level(2));
+    stream.validate_published().unwrap();
+}
+
+#[test]
 fn world_pages_restore_slots_after_a_round_trip() {
     let scene = Node::sphere(3.0);
     let config = ClipmapConfig {
@@ -515,7 +542,7 @@ fn l0_regions_publish_before_the_rest_and_keep_world_overlap() {
 }
 
 #[test]
-fn an_edit_replaces_the_l1_fallback_before_missing_l0_is_filled() {
+fn an_edit_updates_coarse_coverage_and_prioritizes_its_missing_fine_region() {
     let base = scene();
     let config = ClipmapConfig {
         coverage: Coverage::RingRegions(1),
@@ -532,6 +559,8 @@ fn an_edit_replaces_the_l1_fallback_before_missing_l0_is_filled() {
     let mut stream = latest_camera_stream(&plan);
     stream.set_revision(session.freeze());
     stream.seed_bounds().unwrap();
+    stream.set_prefer_edits_on_published_stack(true);
+    stream.set_prioritize_edit_regions(true);
 
     let focus = Vec3::X * 2.0;
     stream.maybe_recenter(focus).unwrap();
@@ -555,15 +584,26 @@ fn an_edit_replaces_the_l1_fallback_before_missing_l0_is_filled() {
     let published = stream.publish().unwrap();
     assert!(published.edited);
     assert!(published.regions.is_none());
-    assert!(
-        stream
-            .published_cells(0)
-            .unwrap()
-            .contains(&UNRESOLVED_SLOT)
+    let fine = stream.clipmap().level(0).unwrap();
+    let target_cell = fine.brick_index(fine.brick_coords(centre).unwrap()) as usize;
+    assert_eq!(
+        stream.published_cells(0).unwrap()[target_cell],
+        UNRESOLVED_SLOT
     );
     assert_eq!(stream.revision_number(), revision.number);
 
-    stream.update_camera(look, focus).unwrap();
+    // A held stroke can have its next stamp waiting already. Give the
+    // committed stamp one fine batch before admitting that next revision.
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(9.0, 3.0, 0.0), Node::sphere(0.25)),
+    );
+    let next = session.freeze();
+    assert!(stream.queue_revision(next.clone()));
+    let away = StreamView::new(Vec3::new(8.0, 2.0, 4.0), Vec3::Z, 1.0, 1.0);
+    stream.update_camera(away, focus).unwrap();
+    assert!(stream.update_camera(away, focus).is_none());
+    assert_eq!(stream.queued_revisions(), 1);
     let jobs = drain(
         &mut stream,
         &revision.scene,
@@ -576,7 +616,28 @@ fn an_edit_replaces_the_l1_fallback_before_missing_l0_is_filled() {
         jobs.iter()
             .all(|job| job.level == 0 && job.revision == revision.number)
     );
-    assert!(stream.publish().unwrap().regions.is_some());
+    let regions = stream.publish().unwrap().regions.unwrap();
+    assert!(
+        regions.bounds.len() > 1,
+        "the stamp crosses region boundaries"
+    );
+    let bricks = regions
+        .bounds
+        .iter()
+        .map(|(min, max)| {
+            (0..3)
+                .map(|axis| max[axis] - min[axis] + 1)
+                .product::<u32>()
+        })
+        .sum::<u32>();
+    assert!(bricks <= 512);
+    assert_ne!(
+        stream.published_cells(0).unwrap()[target_cell],
+        UNRESOLVED_SLOT
+    );
+    assert_eq!(stream.stats().edit_region_publications, 1);
+    stream.update_camera(away, focus).unwrap();
+    assert_eq!(stream.pending_revision().unwrap().number, next.number);
     stream.validate_published().unwrap();
 }
 
@@ -620,10 +681,27 @@ fn a_moving_edit_can_publish_on_coarse_coverage_before_the_camera_move() {
 
     stream.maybe_recenter(focus).expect("camera catches up");
     assert!(session.undo());
-    assert!(stream.queue_revision(session.freeze()));
+    let undo = session.freeze();
+    assert!(stream.queue_revision(undo.clone()));
     assert!(stream.maybe_recenter(focus).is_none());
+    assert_eq!(stream.admit_queued_edit_on_published_stack(), None);
     assert_eq!(stream.stats().camera_yields_for_edits, 1);
     assert_eq!(stream.queued_revisions(), 1);
+
+    drain(&mut stream, &edit.scene, &edit.list, &edit.index, 4096);
+    assert!(!stream.publish().unwrap().edited);
+    let recentered = stream.clipmap().clone();
+    assert_ne!(recentered, published);
+    assert_eq!(
+        stream.admit_queued_edit_on_published_stack(),
+        Some(undo.number)
+    );
+    assert_eq!(stream.pending_clipmap().unwrap(), &recentered);
+    assert_eq!(stream.revision_number(), edit.number);
+    drain(&mut stream, &undo.scene, &undo.list, &undo.index, 4096);
+    assert!(stream.publish().unwrap().edited);
+    assert_eq!(stream.revision_number(), undo.number);
+    stream.validate_published().unwrap();
 }
 
 #[test]

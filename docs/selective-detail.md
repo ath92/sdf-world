@@ -1,13 +1,11 @@
-# Selective detail for the large world
+# Selective detail design and measurements
 
-The viewer now keeps the large world's tagged railing, bridge and thin-shell
-regions at 3.57 cm voxel spacing (25 cm bricks), independently of the moving
-clipmap. Enabled by default; `SDF_SELECTIVE_DETAIL=0` restores the baseline.
-
-```sh
-SDF_SCENE=large_world cargo run --release -p sdf-app
-SDF_SCENE=large_world SDF_SELECTIVE_DETAIL=0 cargo run --release -p sdf-app
-```
+Both viewers render Large World through the regular clipmap. This note
+records the earlier Large World refinement experiment, which kept railings,
+bridges, and thin shells at 3.57 cm voxel spacing (25 cm bricks).
+The tagged regions remain available to the standalone refinement benchmarks.
+The native FBM world uses its own pinned detail floor, which can be disabled
+with `SDF_SELECTIVE_DETAIL=0`.
 
 ## Representation and lifetime
 
@@ -119,6 +117,5 @@ sampled field exact. Near-field waviness and subpixel aliasing remain. There is
 no temporal antialiasing, general coarse/fine blending, adaptive error detector,
 or change to the existing CPU streaming budget. Patch boundaries are fixed in
 world space but may still show disagreement with neighbouring coarse fields.
-The viewer's HUD reports pinned patches and fine bricks separately from level
-occupancy. The A/B switch disables the feature entirely; it is not a gradual
-quality preset.
+The native viewer's HUD reports pinned patches and fine bricks separately
+from level occupancy when rendering the FBM detail floor.

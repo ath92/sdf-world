@@ -41,7 +41,10 @@ export function record(kind, start, end, detail) {
         });
         if (pendingEdits.size > 64) pendingEdits.delete(pendingEdits.keys().next().value);
     }
-    if (kind === 'stream') {
+    if (kind === 'edit-admit') {
+        const active = pendingEdits.get(detail.revision);
+        if (active) active.admitted ??= start;
+    } else if (kind === 'stream') {
         const active = pendingEdits.get(detail.activeEdit);
         if (active) active.admitted ??= start;
         const published = detail.publishedEdit && pendingEdits.get(detail.revision);
@@ -334,6 +337,10 @@ impl Perf {
                     step.stream.camera_retained_bricks as f64,
                 ),
                 ("regionPublications", step.stream.region_publications as f64),
+                (
+                    "editRegionPublications",
+                    step.stream.edit_region_publications as f64,
+                ),
                 ("focusLagM", step.focus_lag),
                 (
                     "requestedFocusLagM",
