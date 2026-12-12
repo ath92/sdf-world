@@ -8,9 +8,10 @@ use std::collections::HashMap;
 
 use crate::error::{CompileError, SceneError, TapeError};
 use crate::interval::Interval;
-use crate::math::{Mat4, Vec3};
+use crate::math::{Aabb, Mat4, Vec3};
 use crate::ops::{smooth_max, smooth_min};
 use crate::primitive::Primitive;
+use crate::sampled_field;
 use crate::scene::Node;
 
 pub type Reg = u16;
@@ -44,6 +45,8 @@ pub enum Op {
     /// inputs this way keeps the two-word GPU instruction format and avoids
     /// adding thousands of scalar instructions for one terrain octave stack.
     FbmTerrain,
+    /// Trilinear grid with a packed sample block and the same register layout as FbmTerrain.
+    SampledField,
 }
 
 /// Number of constants in an `Op::FbmTerrain` parameter block.
@@ -57,7 +60,7 @@ pub struct Instr {
     pub dst: Reg,
     pub a: Reg,
     pub b: Reg,
-    /// Constant-pool index for `Const`, `SmoothMin`, and `SmoothMax`.
+    /// Opcode-specific immediate, usually a constant-pool index.
     pub imm: u32,
 }
 
@@ -138,6 +141,12 @@ impl Tape {
                 }
                 Op::Copy => regs[dst] = regs[ins.a as usize],
                 Op::Floor => regs[dst] = regs[ins.a as usize].floor(),
+                Op::SampledField => {
+                    let base = (ins.imm & FBM_TERRAIN_BASE_MASK) as usize;
+                    let z = (ins.imm >> 16) as usize;
+                    let point = Vec3::new(regs[ins.a as usize], regs[ins.b as usize], regs[z]);
+                    regs[dst] = sampled_field::eval_packed(point, |i| self.constants[base + i]);
+                }
                 Op::FbmTerrain => {
                     let base = (ins.imm & FBM_TERRAIN_BASE_MASK) as usize;
                     let z = (ins.imm >> 16) as usize;
@@ -198,6 +207,26 @@ impl Tape {
                 }
                 Op::Copy => a(),
                 Op::Floor => Interval::new(a().lo.floor(), a().hi.floor()),
+                Op::SampledField => {
+                    let base = (ins.imm & FBM_TERRAIN_BASE_MASK) as usize;
+                    let coords = [
+                        regs[ins.a as usize],
+                        regs[ins.b as usize],
+                        regs[(ins.imm >> 16) as usize],
+                    ];
+                    if coords.iter().all(Interval::is_finite) {
+                        let [x, y, z] = coords;
+                        let bounds = Aabb {
+                            min: Vec3::new(x.lo, y.lo, z.lo),
+                            max: Vec3::new(x.hi, y.hi, z.hi),
+                        };
+                        sampled_field::grid_interval(&bounds, |p| {
+                            sampled_field::eval_packed(p, |i| self.constants[base + i])
+                        })
+                    } else {
+                        Interval::infinite()
+                    }
+                }
                 Op::FbmTerrain => {
                     let base = (ins.imm & FBM_TERRAIN_BASE_MASK) as usize;
                     let z = (ins.imm >> 16) as usize;
@@ -279,7 +308,7 @@ impl Tape {
                     check_reg(ins.a)?;
                     check_defined(ins.a)?;
                 }
-                Op::FbmTerrain => {
+                Op::FbmTerrain | Op::SampledField => {
                     let z = (ins.imm >> 16) as Reg;
                     check_reg(ins.a)?;
                     check_reg(ins.b)?;
@@ -288,7 +317,13 @@ impl Tape {
                     check_defined(ins.b)?;
                     check_defined(z)?;
                     let base = ins.imm & FBM_TERRAIN_BASE_MASK;
-                    if base + FBM_TERRAIN_PARAM_COUNT > self.constants.len() as u32 {
+                    let count = if ins.op == Op::SampledField {
+                        check_imm(base)?;
+                        sampled_field::packed_len(self.constants[base as usize] as usize) as u32
+                    } else {
+                        FBM_TERRAIN_PARAM_COUNT
+                    };
+                    if base + count > self.constants.len() as u32 {
                         return Err(TapeError::ConstantOutOfRange {
                             pc,
                             index: base,
@@ -433,8 +468,7 @@ impl TapeBuilder {
     ///
     /// Unlike [`Self::constant_index`] this never deduplicates: an instruction
     /// that reads `count` consecutive constants needs the block to stay
-    /// contiguous. Parameter blocks are rare (one per fBM terrain), so the few
-    /// duplicated values are not worth a second indirection.
+    /// contiguous.
     pub fn constant_block(&mut self, values: &[f64]) -> Result<u32, CompileError> {
         if values.len() > FBM_TERRAIN_BASE_MASK as usize {
             return Err(CompileError::TooManyConstants);
@@ -442,7 +476,7 @@ impl TapeBuilder {
         for value in values {
             if !value.is_finite() {
                 return Err(CompileError::Scene(SceneError::NonFinite(
-                    "fBM terrain constant",
+                    "tape parameter constant",
                 )));
             }
         }
@@ -846,24 +880,33 @@ impl Compiler {
                 self.sub_const(abs, half_width)
             }
             Primitive::FbmTerrain(terrain) => {
-                // The GPU packs the two-word instruction with 8-bit registers,
-                // and the z coordinate rides in the otherwise unused high half
-                // of the immediate.
-                if q[2] > 0xFF {
-                    return Err(CompileError::InvalidTape(
-                        "fBM terrain point register does not fit the 8-bit instruction packing"
-                            .to_string(),
-                    ));
-                }
-                let base = self.builder.constant_block(&terrain.constants())?;
-                let imm = base | (u32::from(q[2]) << 16);
-                let dst = self.builder.emit(Op::FbmTerrain, q[0], q[1], imm)?;
-                for reg in q {
-                    self.builder.free(reg);
-                }
-                Ok(dst)
+                self.sample_at(Op::FbmTerrain, q, &terrain.constants())
+            }
+            Primitive::SampledField(field) => {
+                self.sample_at(Op::SampledField, q, &field.constants())
             }
         }
+    }
+
+    fn sample_at(
+        &mut self,
+        op: Op,
+        point: [Reg; 3],
+        constants: &[f64],
+    ) -> Result<Reg, CompileError> {
+        // The z register rides in the high half of the two-word instruction's immediate.
+        if point[2] > 0xFF {
+            return Err(CompileError::InvalidTape(
+                "point register does not fit the 8-bit instruction packing".to_string(),
+            ));
+        }
+        let base = self.builder.constant_block(constants)?;
+        let imm = base | (u32::from(point[2]) << 16);
+        let dst = self.builder.emit(op, point[0], point[1], imm)?;
+        for reg in point {
+            self.builder.free(reg);
+        }
+        Ok(dst)
     }
 
     fn length2(&mut self, x: Reg, y: Reg) -> Result<Reg, CompileError> {

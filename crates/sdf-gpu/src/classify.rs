@@ -380,7 +380,9 @@ impl Classifier {
         );
         let block_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-classify"),
-            source: wgpu::ShaderSource::Wgsl(block_source.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::sampled_field_shader(&block_source, &["interval_consts"]).into(),
+            ),
         });
         let scan_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-classify-scan"),
@@ -1430,9 +1432,12 @@ fn cell_coords(cell: u32) -> (u32, u32, u32) {
 fn tape_supported(instrs: &[u32], first: u32, count: u32) -> bool {
     let start = first as usize * 2;
     let end = start + count as usize * 2;
-    instrs
-        .get(start..end)
-        .is_some_and(|window| window.iter().step_by(2).all(|word| (word & 0xFF) <= 18))
+    instrs.get(start..end).is_some_and(|window| {
+        window
+            .iter()
+            .step_by(2)
+            .all(|word| (word & 0xFF) <= sdf_core::Op::SampledField as u32)
+    })
 }
 
 /// Round an f64 down to f32 and then one f32 step further down, so the cast can
@@ -1787,6 +1792,10 @@ mod tests {
         let ctx = context();
         let mut scenes = sdf_core::golden_scenes();
         scenes.push(("terrain", terrain_scene()));
+        scenes.push((
+            "mesh_csg",
+            sdf_core::examples::mesh_csg::edits().unwrap().to_node(),
+        ));
         for (name, scene) in scenes {
             let Ok(list) = EditList::from_node(&scene) else {
                 continue;

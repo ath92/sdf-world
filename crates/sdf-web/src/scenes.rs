@@ -21,6 +21,7 @@ static CATALOG: OnceLock<Vec<SceneEntry>> = OnceLock::new();
 pub enum SceneId {
     LargeWorld,
     FbmWorld,
+    MeshCsg,
     Preset(Preset),
     Golden(&'static str),
     Example(&'static str),
@@ -60,6 +61,10 @@ pub fn catalog() -> &'static [SceneEntry] {
             SceneEntry {
                 id: SceneId::FbmWorld,
                 label: "fbm_world_500m",
+            },
+            SceneEntry {
+                id: SceneId::MeshCsg,
+                label: crate::mesh_csg::LABEL,
             },
         ];
         entries.extend(Preset::ALL.iter().map(|&preset| SceneEntry {
@@ -101,12 +106,16 @@ impl SceneId {
         match self {
             Self::LargeWorld => "large_world_2km",
             Self::FbmWorld => "fbm_world_500m",
+            Self::MeshCsg => crate::mesh_csg::NAME,
             Self::Preset(preset) => preset.label(),
             Self::Golden(name) | Self::Example(name) => name,
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
+        if name == crate::mesh_csg::NAME {
+            return Some(Self::MeshCsg);
+        }
         if matches!(name, "large_world" | "large_world_2km" | "world") {
             return Some(Self::LargeWorld);
         }
@@ -161,6 +170,7 @@ pub fn default_scene() -> SceneId {
 
 pub fn load(id: SceneId) -> Result<LoadedScene, String> {
     match id {
+        SceneId::MeshCsg => crate::mesh_csg::load(),
         SceneId::LargeWorld => {
             let world =
                 LARGE_WORLD.get_or_init(|| LargeWorld::generate(LargeWorldParams::default()));

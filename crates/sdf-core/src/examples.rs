@@ -13,6 +13,7 @@ use crate::math::Vec3;
 use crate::scene::Node;
 
 mod cake_world;
+pub mod mesh_csg;
 pub mod three_uprights;
 
 pub use cake_world::{

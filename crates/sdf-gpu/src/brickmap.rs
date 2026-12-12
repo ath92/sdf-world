@@ -348,11 +348,15 @@ impl BrickmapRenderer {
         );
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-brickmap-bake"),
-            source: wgpu::ShaderSource::Wgsl(bake_source.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::sampled_field_shader(&bake_source, &["constants", "pruned_consts"]).into(),
+            ),
         });
         let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-brickmap-trace"),
-            source: wgpu::ShaderSource::Wgsl(trace_source.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::sampled_field_shader(&trace_source, &["constants", "tape_consts"]).into(),
+            ),
         });
 
         let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

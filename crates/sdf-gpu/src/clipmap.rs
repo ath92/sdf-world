@@ -924,7 +924,9 @@ impl ClipmapRenderer {
         );
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-clipmap-bake"),
-            source: wgpu::ShaderSource::Wgsl(bake_source.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::sampled_field_shader(&bake_source, &["constants", "pruned_consts"]).into(),
+            ),
         });
         let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sdf-clipmap-bake-layout"),

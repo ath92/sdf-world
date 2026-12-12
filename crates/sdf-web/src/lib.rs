@@ -6,7 +6,7 @@
 //! product clipmap path; the teacher/brickmap debug backends stay native.
 //!
 //! Query parameters (also handy for captures):
-//!   `scene=large_world|fbm_world|csg|golden:menger|example:...`
+//!   `scene=large_world|fbm_world|mesh_csg|csg|golden:menger|example:...`
 //!   `quality=540|720|900|1080`
 //!   `pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave`
 //!   `debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow`
@@ -19,6 +19,7 @@ mod camera;
 mod edit_worker;
 mod gpu;
 mod input;
+mod mesh_csg;
 mod perf;
 mod scenes;
 mod shooter;
@@ -450,7 +451,7 @@ impl App {
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|speed| speed.is_finite() && *speed > 0.0)
             .unwrap_or(0.0);
-        let walking = autopilot == 0.0;
+        let walking = autopilot == 0.0 && scene != SceneId::MeshCsg;
         let input = Rc::new(RefCell::new(Input::new(walking)));
         web_sys::console::log_1(&JsValue::from_str("SDF World: press H to toggle the UI."));
 
@@ -1608,7 +1609,7 @@ impl App {
             return;
         }
         let started = Instant::now();
-        let hit = trace_scene(&ray, |point| {
+        let hit = trace_scene(&ray, revision.lipschitz.max(1.0), |point| {
             self.pending_stamps
                 .iter()
                 .fold(revision.scene.eval(point), |acc, stamp| {
@@ -1909,7 +1910,9 @@ impl App {
 
         // The generated terrain worlds need a 512³ atlas. Cake World fits in
         // the smaller atlas even with all six levels enabled.
-        let requested_atlas = if world.is_some() {
+        let requested_atlas = if scene == SceneId::MeshCsg {
+            mesh_csg::ATLAS_SIDE
+        } else if world.is_some() {
             WORLD_ATLAS_SIDE
         } else {
             384
@@ -1988,7 +1991,11 @@ impl App {
                 &JsValue::from_bool(renderer.gpu_timers_enabled()),
             );
         }
-        let materials = example_materials(example);
+        let materials = if scene == SceneId::MeshCsg {
+            mesh_csg::materials()
+        } else {
+            example_materials(example)
+        };
         if !materials.is_empty() {
             renderer.set_materials(materials)?;
         }
@@ -2299,18 +2306,24 @@ impl App {
 /// map round trip (seconds in headless Chrome). The authored scene is small
 /// enough to trace on the CPU, is exactly what an edit is applied to, and stays
 /// synchronous.
-fn trace_scene(ray: &sdf_core::Ray, field: impl Fn(Vec3) -> f64) -> Option<(f64, Vec3)> {
+fn trace_scene(
+    ray: &sdf_core::Ray,
+    lipschitz: f64,
+    field: impl Fn(Vec3) -> f64,
+) -> Option<(f64, Vec3)> {
     let mut t = 0.0;
     for _ in 0..256 {
         let point = ray.at(t);
-        let distance = field(point);
+        // Flight can put the eye inside a solid. Use the distance magnitude
+        // there so the ray advances to the first exit surface.
+        let distance = field(point).abs();
         if !distance.is_finite() {
             return None;
         }
-        if distance.abs() < 1e-3 {
+        if distance < 1e-3 {
             return Some((t, point));
         }
-        t += distance.max(1e-4);
+        t += (distance / lipschitz).max(1e-4);
         if t > 5000.0 {
             return None;
         }

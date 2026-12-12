@@ -233,6 +233,20 @@ fn terrain_interval(
     return iv_sanitise(iv(min(lo, hi), hi));
 }
 
+fn sampled_field_interval(x: vec2<f32>, y: vec2<f32>, z: vec2<f32>, base: u32) -> vec2<f32> {
+    if (iv_infinite(x) || iv_infinite(y) || iv_infinite(z)) {
+        return IV_WHOLE;
+    }
+    let low = vec3<f32>(x.x, y.x, z.x);
+    let high = vec3<f32>(x.y, y.y, z.y);
+    let centre = low * 0.5 + high * 0.5;
+    let value = sample_interval_consts(centre, base);
+    let radius = 2.0 * length(max(high - centre, centre - low));
+    // Cover interpolation and the distance extension's f32 roundoff.
+    let pad = 0.000002 * max(abs(value) + radius + interval_consts[base + 1u], 1.0);
+    return iv_sanitise(iv(iv_down(value - radius - pad), iv_up(value + radius + pad)));
+}
+
 /// One tape's interval over `box` (per-axis `[lo, hi]`).
 ///
 /// `const_offset` is added to every `Const` index, exactly like
@@ -326,6 +340,11 @@ fn eval_tape_interval(
                     base,
                 );
             }
+            case 19u: {
+                regs[dst] = sampled_field_interval(
+                    regs[a], regs[b], regs[imm >> 16u], const_offset + (imm & 0xFFFFu),
+                );
+            }
             default: {
                 regs[dst] = IV_WHOLE;
             }
@@ -416,6 +435,11 @@ fn eval_tape_interval_small(
                 let base = imm & 0xFFFFu;
                 let zreg = imm >> 16u;
                 regs[dst] = terrain_interval(regs[a], regs[b], regs[zreg], const_offset, base);
+            }
+            case 19u: {
+                regs[dst] = sampled_field_interval(
+                    regs[a], regs[b], regs[imm >> 16u], const_offset + (imm & 0xFFFFu),
+                );
             }
             default: {
                 regs[dst] = IV_WHOLE;

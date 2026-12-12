@@ -100,7 +100,7 @@ edits, and undo history.
 Useful for sharing a view and for captures:
 
 ```
-?scene=cake_world|three_uprights|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
+?scene=cake_world|three_uprights|mesh_csg|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
 &quality=540|720|900|1080                                     default: 720
 &pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave         world camera pose
 &debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow
@@ -139,12 +139,43 @@ atrium while walking returns you to the current landing.
 
 Use `&pose=courtyard`, `&pose=wall`, or `&pose=gallery` to open a specific landing.
 
+## Mesh CSG
+
+Open `?scene=mesh_csg` or choose **Mesh CSG** in the scene picker. The teal
+shell on the left is a closed mesh with a sealed cavity. The amber block on
+the right has a groove cut by a second placement of the same mesh. The groove
+surrounds an island that the cutter's cavity leaves in the block.
+
+Click **Start**, then press **Esc** to release the pointer and **H** to show
+the controls. Select **Cut sphere** with a radius of about **0.65 m** and
+click the front face of the teal shell to open the cavity. Press **Z** to undo.
+Use **C** to switch to flight if needed, then scroll away from the scene or
+hold **S** to move back. Press **V** until the HUD shows **Clipmap level**.
+Press **R** to return to the opening view with the edit still in place.
+
+For repeatable views, open `?scene=mesh_csg&pose=near&debug=level`, then replace
+`near` with `lod1`, `lod2`, `lod3`, or `lod4`. These URLs load a fresh scene.
+The five world clipmap levels range from about 2.2 cm to 35.7 cm between
+samples. The mesh asset uses one 33³ grid at 12.5 cm spacing. Each world level
+resamples that grid when baking the CSG result. In a 720p Chrome run, both
+cuts remained legible at L2. The rim rounded at L3 and the groove lost
+definition at L4. Returning to the starting pose recovered the close view
+with the brush cut intact.
+
+The included triangle mesh has an oppositely wound inner surface. To
+regenerate the 35,937-byte asset from the OBJ, run this from the repository root.
+
+```sh
+c++ -O2 -std=c++20 scripts/bake_mesh_csg.cpp -o /tmp/bake_mesh_csg
+/tmp/bake_mesh_csg
+```
+
 ## What it renders
 
 - **Worlds**: the generated 2 km and 500 m worlds use a camera-following
   streaming clipmap with ring-region coverage. The 2 km world runs nine levels
   on a 512³ R8 atlas.
-- **Compact scenes**: presets, golden scenes, and examples use a fitted static
+- **Compact scenes**: most presets, golden scenes, and examples use a fitted static
   clipmap on a 384³ atlas. These are a few thousand bricks and build in tens of
   milliseconds.
 

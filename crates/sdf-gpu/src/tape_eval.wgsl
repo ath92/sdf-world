@@ -108,6 +108,12 @@ fn eval_tape(p: vec3<f32>, output_reg: u32) -> f32 {
                     u32(constants[base + 4u] + 0.5),
                 );
             }
+            case 19u: {
+                regs[dst] = sample_constants(
+                    vec3<f32>(regs[a], regs[b], regs[imm >> 16u]),
+                    (imm & 0xFFFFu),
+                );
+            }
             default: {
             }
         }

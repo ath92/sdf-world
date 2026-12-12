@@ -203,6 +203,13 @@ impl EditBake {
                 ),
                 16 => regs[a],
                 17 => regs[a].floor(),
+                19 => {
+                    let base = info.const_offset as usize + (imm & 0xFFFF);
+                    let point =
+                        sdf_core::Vec3::new(regs[a] as f64, regs[b] as f64, regs[imm >> 16] as f64);
+                    sdf_core::sampled_field::eval_packed(point, |i| self.consts[base + i] as f64)
+                        as f32
+                }
                 _ => 0.0,
             };
         }

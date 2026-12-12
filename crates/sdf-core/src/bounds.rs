@@ -52,7 +52,7 @@ fn inradius(primitive: &Primitive) -> f64 {
         Primitive::Slab { .. } => 0.0,
         // The terrain has its own exact host-box interval plus the relief
         // margin; the generic inradius path would be looser.
-        Primitive::FbmTerrain(_) => 0.0,
+        Primitive::FbmTerrain(_) | Primitive::SampledField(_) => 0.0,
     }
 }
 
@@ -60,6 +60,7 @@ fn primitive_interval(primitive: &Primitive, domain: &Aabb, centre: Vec3) -> Int
     match primitive {
         Primitive::Plane { .. } | Primitive::Slab { .. } => Interval::infinite(),
         Primitive::FbmTerrain(terrain) => terrain.interval(domain),
+        Primitive::SampledField(field) => field.interval(domain),
         Primitive::Sphere { radius } => {
             // Exact: distance to the centre minus the radius.
             let low = box_distance(domain, &Aabb::from_center_half(centre, Vec3::ZERO)) - radius;

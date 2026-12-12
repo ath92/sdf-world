@@ -99,12 +99,15 @@ impl CutPipeField {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("sdf-cut-pipe-bake"),
                 source: wgpu::ShaderSource::Wgsl(
-                    concat!(
-                        include_str!("fbm_terrain.wgsl"),
-                        "\n",
-                        include_str!("tape_eval.wgsl"),
-                        "\n",
-                        include_str!("dense_bake.wgsl"),
+                    crate::sampled_field_shader(
+                        concat!(
+                            include_str!("fbm_terrain.wgsl"),
+                            "\n",
+                            include_str!("tape_eval.wgsl"),
+                            "\n",
+                            include_str!("dense_bake.wgsl"),
+                        ),
+                        &["constants"],
                     )
                     .into(),
                 ),
@@ -245,11 +248,15 @@ impl DenseRenderer {
         );
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-dense-bake"),
-            source: wgpu::ShaderSource::Wgsl(bake_source.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::sampled_field_shader(&bake_source, &["constants"]).into(),
+            ),
         });
         let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-dense-trace"),
-            source: wgpu::ShaderSource::Wgsl(trace_source.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::sampled_field_shader(&trace_source, &["constants"]).into(),
+            ),
         });
 
         let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

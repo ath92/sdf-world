@@ -31,6 +31,16 @@ pub use clipmap::{
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
 
+// WGSL storage arrays cannot be passed to ordinary functions in portable WebGPU.
+fn sampled_field_shader(source: &str, constant_buffers: &[&str]) -> String {
+    let mut result = String::from(source);
+    for buffer in constant_buffers {
+        result.push('\n');
+        result.push_str(&include_str!("sampled_field.wgsl").replace("FIELD_DATA", buffer));
+    }
+    result
+}
+
 const CAMERA_FILL_STRENGTH: f32 = 0.45;
 use material::MaterialBuffer;
 
@@ -223,7 +233,7 @@ impl GpuTeacher {
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-teacher"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
+            source: wgpu::ShaderSource::Wgsl(sampled_field_shader(source, &["constants"]).into()),
         });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

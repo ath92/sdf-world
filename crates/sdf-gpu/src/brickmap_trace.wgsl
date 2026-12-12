@@ -168,6 +168,12 @@ fn eval_pruned_tape(p: vec3<f32>, index: u32) -> f32 {
                     u32(tape_consts[info.const_offset + base + 4u] + 0.5),
                 );
             }
+            case 19u: {
+                regs[dst] = sample_tape_consts(
+                    vec3<f32>(regs[a], regs[b], regs[imm >> 16u]),
+                    info.const_offset + (imm & 0xFFFFu),
+                );
+            }
             default: {}
         }
     }
