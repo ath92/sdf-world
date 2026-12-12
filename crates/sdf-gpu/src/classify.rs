@@ -1796,6 +1796,11 @@ mod tests {
             "mesh_csg",
             sdf_core::examples::mesh_csg::edits().unwrap().to_node(),
         ));
+        let sparse = sdf_core::examples::mesh_csg::thin_sparse(0..3).unwrap();
+        scenes.push((
+            "mesh_sparse",
+            sdf_core::examples::mesh_csg::edits_with(sparse).to_node(),
+        ));
         for (name, scene) in scenes {
             let Ok(list) = EditList::from_node(&scene) else {
                 continue;

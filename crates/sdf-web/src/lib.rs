@@ -6,7 +6,7 @@
 //! product clipmap path; the teacher/brickmap debug backends stay native.
 //!
 //! Query parameters (also handy for captures):
-//!   `scene=large_world|fbm_world|mesh_csg|csg|golden:menger|example:...`
+//!   `scene=large_world|fbm_world|mesh_csg|cake_world_mesh|csg|golden:menger|example:...`
 //!   `quality=540|720|900|1080`
 //!   `pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave`
 //!   `debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow`
@@ -15,10 +15,12 @@
 #![cfg(target_arch = "wasm32")]
 
 mod actors;
+mod auto_detail;
 mod camera;
 mod edit_worker;
 mod gpu;
 mod input;
+mod live_detail;
 mod mesh_csg;
 mod perf;
 mod scenes;
@@ -217,6 +219,13 @@ pub async fn start() -> Result<(), JsValue> {
         .hud
         .set_overlay(true, "Building the first clipmap…");
     next_frame().await;
+    let detail_scene = app.borrow().detail_discovery_scene();
+    if let Some(scene) = detail_scene {
+        let started = app.borrow().perf.as_ref().map(Perf::now);
+        let result = auto_detail::discover(scene).await;
+        app.borrow_mut()
+            .finish_detail_discovery(scene, started, result);
+    }
     {
         let mut app = app.borrow_mut();
         let walking = app.input.borrow().walking();
@@ -261,6 +270,8 @@ fn init_logging() {
     let _ = log::set_logger(&LOGGER).map(|()| log::set_max_level(log::LevelFilter::Info));
 }
 
+const WALL_THICKNESS: f64 = 0.08;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditTool {
     Off,
@@ -269,16 +280,18 @@ enum EditTool {
     SmoothAdd,
     SmoothCut,
     CutPipe,
+    Wall,
 }
 
 impl EditTool {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Off,
         Self::Add,
         Self::Cut,
         Self::SmoothAdd,
         Self::SmoothCut,
         Self::CutPipe,
+        Self::Wall,
     ];
 
     fn label(self) -> &'static str {
@@ -289,6 +302,7 @@ impl EditTool {
             Self::SmoothAdd => "smooth union",
             Self::SmoothCut => "smooth subtract",
             Self::CutPipe => "cut pipe",
+            Self::Wall => "add thin wall",
         }
     }
 
@@ -300,6 +314,7 @@ impl EditTool {
             Self::SmoothAdd => 3,
             Self::SmoothCut => 4,
             Self::CutPipe => 5,
+            Self::Wall => 6,
         }
     }
 
@@ -313,7 +328,7 @@ impl EditTool {
 
     fn adds_material(self) -> Option<bool> {
         match self {
-            Self::Add | Self::SmoothAdd => Some(true),
+            Self::Add | Self::SmoothAdd | Self::Wall => Some(true),
             Self::Cut | Self::SmoothCut => Some(false),
             Self::Off | Self::CutPipe => None,
         }
@@ -325,7 +340,7 @@ impl EditTool {
         let blend = radius * smoothness;
         Some(match self {
             Self::Off | Self::CutPipe => return None,
-            Self::Add => EditOp::Union,
+            Self::Add | Self::Wall => EditOp::Union,
             Self::Cut => EditOp::Subtract,
             Self::SmoothAdd if blend > 0.0 => EditOp::SmoothUnion { k: blend },
             Self::SmoothAdd => EditOp::Union,
@@ -336,7 +351,7 @@ impl EditTool {
 
     fn swapped(self) -> Self {
         match self {
-            Self::Add => Self::Cut,
+            Self::Add | Self::Wall => Self::Cut,
             Self::Cut => Self::Add,
             Self::SmoothAdd => Self::SmoothCut,
             Self::SmoothCut => Self::SmoothAdd,
@@ -396,13 +411,17 @@ struct App {
     turn_quality_until: Option<Instant>,
     worker_enabled: bool,
     edit_worker: Option<BrowserEditWorker>,
+    detail_candidates: Vec<(SceneId, Vec<auto_detail::Candidate>)>,
+    detail_discovery_pending: bool,
+    live_detail: Option<live_detail::LiveDetail>,
     perf: Option<Perf>,
     stream_fence: Option<StreamFence>,
     session: Option<EditSession>,
     edit_tool: EditTool,
     last_edit_tool: EditTool,
+    last_sphere_tool: EditTool,
     tool_before_cut_pipe: EditTool,
-    tool_before_smooth_union: EditTool,
+    last_subtract_tool: EditTool,
     brush: f64,
     smoothness: f64,
     next_spray: Option<Instant>,
@@ -446,12 +465,17 @@ impl App {
             .and_then(|name| DebugView::from_name(&name))
             .unwrap_or(DebugView::Shaded);
         let shadows = input::query_param("shadows").as_deref() != Some("0");
+        let edit_tool = if input::query_param("tool").as_deref() == Some("wall") {
+            EditTool::Wall
+        } else {
+            EditTool::SmoothCut
+        };
         let pose_name = input::query_param("pose");
         let autopilot = input::query_param("autopilot")
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|speed| speed.is_finite() && *speed > 0.0)
             .unwrap_or(0.0);
-        let walking = autopilot == 0.0 && scene != SceneId::MeshCsg;
+        let walking = autopilot == 0.0 && !matches!(scene, SceneId::MeshCsg(_) | SceneId::CakeMesh);
         let input = Rc::new(RefCell::new(Input::new(walking)));
         web_sys::console::log_1(&JsValue::from_str("SDF World: press H to toggle the UI."));
 
@@ -523,13 +547,17 @@ impl App {
             turn_quality_until: None,
             worker_enabled,
             edit_worker: None,
+            detail_candidates: Vec::new(),
+            detail_discovery_pending: false,
+            live_detail: None,
             perf,
             stream_fence,
             session: None,
-            edit_tool: EditTool::SmoothCut,
-            last_edit_tool: EditTool::SmoothCut,
+            edit_tool,
+            last_edit_tool: edit_tool,
+            last_sphere_tool: EditTool::SmoothCut,
             tool_before_cut_pipe: EditTool::Off,
-            tool_before_smooth_union: EditTool::SmoothCut,
+            last_subtract_tool: EditTool::SmoothCut,
             brush: 0.5,
             smoothness: 0.8,
             next_spray: None,
@@ -653,9 +681,16 @@ impl App {
             }
         }
 
+        if self.detail_discovery_pending {
+            return true;
+        }
         if self.defer > 0 {
             self.defer -= 1;
             if self.defer == 0 {
+                if let Some(scene) = self.detail_discovery_scene() {
+                    self.start_detail_discovery(scene);
+                    return true;
+                }
                 self.hud.set_overlay(
                     true,
                     &format!(
@@ -692,6 +727,14 @@ impl App {
             let next = self.edit_tool.swapped();
             self.set_edit_tool(next);
         }
+        if frame.wall_toggle {
+            let next = if self.edit_tool == EditTool::Wall {
+                self.last_sphere_tool
+            } else {
+                EditTool::Wall
+            };
+            self.set_edit_tool(next);
+        }
         if frame.cut_pipe_toggle {
             let next = match self.edit_tool {
                 EditTool::CutPipe if self.session.is_some() => self.tool_before_cut_pipe,
@@ -701,12 +744,7 @@ impl App {
             self.set_edit_tool(next);
         }
         if frame.smooth_union_toggle {
-            let next = if self.edit_tool == EditTool::SmoothAdd {
-                self.tool_before_smooth_union
-            } else {
-                EditTool::SmoothAdd
-            };
-            self.set_edit_tool(next);
+            self.set_edit_tool(self.u_brush_target());
         }
         if frame.shoot {
             self.fire_shot(frame.cursor);
@@ -990,6 +1028,15 @@ impl App {
             }
             self.stream_ms = started.elapsed().as_secs_f64() * 1000.0;
         }
+        if let Some(live) = &mut self.live_detail {
+            if result.as_ref().is_ok_and(|step| {
+                step.published
+                    .as_ref()
+                    .is_some_and(|publication| publication.edited)
+            }) {
+                live.observe(renderer, self.perf.as_ref());
+            }
+        }
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
             perf.stream_step(
                 start,
@@ -1018,7 +1065,15 @@ impl App {
 
     fn can_schedule_background_stream(&self) -> bool {
         self.stream_fence.is_some()
-            && self.streaming
+            && (self.has_background_stream()
+                || self
+                    .live_detail
+                    .as_ref()
+                    .is_some_and(live_detail::LiveDetail::needs_background))
+    }
+
+    fn has_background_stream(&self) -> bool {
+        self.streaming
             && self
                 .renderer
                 .as_ref()
@@ -1042,8 +1097,15 @@ impl App {
         let too_late = slack < Duration::from_millis(1);
         let perf_start = self.perf.as_ref().map(Perf::now);
         if !busy && !too_late {
-            self.advance_stream(Some(slack.min(BACKGROUND_PLAN_CAP)));
-            self.sync_edit_failure();
+            if self.has_background_stream() {
+                self.advance_stream(Some(slack.min(BACKGROUND_PLAN_CAP)));
+                self.sync_edit_failure();
+            } else if let (Some(live), Some(renderer)) = (&mut self.live_detail, &mut self.renderer)
+            {
+                if live.step(renderer, self.perf.as_ref()) {
+                    fence.mark(&self.gpu);
+                }
+            }
         }
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
             let kind = if busy || too_late {
@@ -1216,8 +1278,12 @@ impl App {
             if self.frame_count == 1 || self.frame_count % 10 == 0 {
                 set_global("__sdfFrames", &JsValue::from_f64(self.frame_count as f64));
             }
+            if self.stream_fence.is_none() {
+                if let (Some(live), Some(renderer)) = (&mut self.live_detail, &mut self.renderer) {
+                    live.step(renderer, self.perf.as_ref());
+                }
+            }
         }
-
         let work_ms = frame_started.elapsed().as_secs_f64() * 1000.0;
         self.max_frame_ms = self.max_frame_ms.max(work_ms);
         if work_ms > 100.0 {
@@ -1269,13 +1335,16 @@ impl App {
         self.hud.pointer_captured.set_hidden(!locked);
     }
 
+    fn u_brush_target(&self) -> EditTool {
+        match self.edit_tool {
+            EditTool::Wall => EditTool::Cut,
+            EditTool::Add | EditTool::SmoothAdd => self.last_subtract_tool,
+            _ => EditTool::SmoothAdd,
+        }
+    }
+
     fn refresh_smooth_toggle(&self) {
-        let target = if self.edit_tool == EditTool::SmoothAdd {
-            self.tool_before_smooth_union
-        } else {
-            EditTool::SmoothAdd
-        };
-        let label = match target {
+        let label = match self.u_brush_target() {
             EditTool::Cut | EditTool::SmoothCut => "Toggle subtract",
             _ => "Toggle add",
         };
@@ -1323,17 +1392,15 @@ impl App {
                 return;
             }
             self.last_edit_tool = tool;
+            if tool != EditTool::Wall {
+                self.last_sphere_tool = tool;
+            }
         }
-        let previous_brush = if self.edit_tool == EditTool::CutPipe {
-            self.tool_before_cut_pipe
-        } else {
-            self.edit_tool
-        };
         if tool == EditTool::CutPipe && self.edit_tool != EditTool::CutPipe {
             self.tool_before_cut_pipe = self.edit_tool;
         }
-        if tool == EditTool::SmoothAdd && previous_brush != EditTool::SmoothAdd {
-            self.tool_before_smooth_union = previous_brush;
+        if matches!(tool, EditTool::Cut | EditTool::SmoothCut) {
+            self.last_subtract_tool = tool;
         }
         if tool != self.edit_tool {
             self.next_spray = None;
@@ -1342,10 +1409,10 @@ impl App {
         self.input
             .borrow_mut()
             .set_brush_enabled(!matches!(tool, EditTool::Off | EditTool::CutPipe));
-        self.status = if tool == EditTool::CutPipe {
-            "cut pipe active · K turns it off".into()
-        } else {
-            format!("edit: {}", tool.label())
+        self.status = match tool {
+            EditTool::CutPipe => "cut pipe active · K turns it off".into(),
+            EditTool::Wall => "click flat ground to place an 8 cm wall".into(),
+            _ => format!("edit: {}", tool.label()),
         };
         self.refresh_cursor();
         self.refresh_smooth_toggle();
@@ -1450,7 +1517,9 @@ impl App {
             self.flush_stamps();
             return;
         }
-        let held = frame.brush_held.filter(|_| !frame.fast);
+        let held = frame
+            .brush_held
+            .filter(|_| !frame.fast && self.edit_tool != EditTool::Wall);
         if let Some(press) = &frame.brush_press {
             self.next_spray = held.map(|_| now + SPRAY_INTERVAL);
             self.flush_stamps();
@@ -1661,7 +1730,7 @@ impl App {
             self.status = format!("edit: the brush ray missed ({pick_ms:.0} ms pick)");
             return;
         };
-        self.apply_sphere(
+        self.apply_brush(
             op,
             centre,
             self.brush,
@@ -1671,7 +1740,7 @@ impl App {
         );
     }
 
-    fn apply_sphere(
+    fn apply_brush(
         &mut self,
         op: EditOp,
         centre: Vec3,
@@ -1680,9 +1749,14 @@ impl App {
         pointer_timestamp: Option<f64>,
         perf_start: Option<f64>,
     ) {
+        let node = if self.edit_tool == EditTool::Wall {
+            self.wall_at(centre, radius)
+        } else {
+            Node::translate(centre, Node::sphere(radius))
+        };
         let stamp = BrushStamp {
             op,
-            node: Node::translate(centre, Node::sphere(radius)),
+            node,
             perf_start,
             pointer_timestamp,
         };
@@ -1697,6 +1771,29 @@ impl App {
         } else {
             self.status = "edit rejected: the stream queue is full".into();
         }
+    }
+
+    fn wall_at(&self, ground: Vec3, radius: f64) -> Node {
+        let half_side = radius.min(1.5);
+        let forward = self.last_camera.target - self.last_camera.eye;
+        let axis = if forward.x.abs() > forward.z.abs() {
+            0
+        } else {
+            2
+        };
+        let mut half = Vec3::splat(half_side);
+        half[axis] = WALL_THICKNESS * 0.5;
+        let mut centre = ground + Vec3::Y * (half_side - 0.02);
+        if let Some((origin, brick)) = self.renderer.as_ref().and_then(|r| r.level_frame(2)) {
+            let spacing = brick / f64::from(sdf_core::brickmap::BRICK_CELLS);
+            if (WALL_THICKNESS..=0.2).contains(&spacing) {
+                // Place the wall between coarse sample planes to make the
+                // thin-detail test repeatable. The L1 lattice has a sample here.
+                let cell = ((centre[axis] - origin[axis]) / spacing).floor();
+                centre[axis] = origin[axis] + (cell + 0.5) * spacing;
+            }
+        }
+        Node::translate(centre, Node::cuboid(half))
     }
 
     fn queue_stamps(&mut self, stamps: &[BrushStamp]) -> bool {
@@ -1762,6 +1859,13 @@ impl App {
                 centre.x, centre.y, centre.z
             )),
         );
+        if self.edit_tool == EditTool::Wall {
+            self.status = format!(
+                "added thin wall · {:.2} m wide and high · 8 cm thick",
+                2.0 * radius.min(1.5),
+            );
+            return;
+        }
         let smooth_note = if self.edit_tool.is_smooth() {
             format!(" · smooth {:.0}%", self.smoothness * 100.0)
         } else {
@@ -1810,6 +1914,72 @@ impl App {
         };
     }
 
+    fn detail_discovery_scene(&self) -> Option<SceneId> {
+        let scene = self.pending_scene.unwrap_or(self.scene);
+        (self.stream_enabled
+            && auto_detail::supports(scene)
+            && input::query_param("detail").as_deref() == Some("auto")
+            && !self
+                .detail_candidates
+                .iter()
+                .any(|(cached, _)| *cached == scene))
+        .then_some(scene)
+    }
+
+    fn start_detail_discovery(&mut self, scene: SceneId) {
+        self.detail_discovery_pending = true;
+        let app = self.self_ref.clone();
+        let started = self.perf.as_ref().map(Perf::now);
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = auto_detail::discover(scene).await;
+            if let Some(app) = app.upgrade() {
+                let mut app = app.borrow_mut();
+                app.finish_detail_discovery(scene, started, result);
+                app.detail_discovery_pending = false;
+                app.defer = 1;
+            }
+        });
+    }
+
+    fn finish_detail_discovery(
+        &mut self,
+        scene: SceneId,
+        started: Option<f64>,
+        result: Result<Vec<auto_detail::Candidate>, JsValue>,
+    ) {
+        let candidates = match result {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                log::warn!(
+                    "automatic detail discovery failed for {}: {error:?}",
+                    scene.label()
+                );
+                if scene == SceneId::CakeMesh {
+                    auto_detail::discover_housing().unwrap_or_else(|error| {
+                        log::warn!("housing detail fallback failed: {error:?}");
+                        Vec::new()
+                    })
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        log::info!(
+            "auto detail found {} candidates for {}",
+            candidates.len(),
+            scene.label()
+        );
+        if let (Some(perf), Some(started)) = (&self.perf, started) {
+            perf.span(
+                "detail-discover",
+                started,
+                perf.now(),
+                &[("candidates", candidates.len() as f64)],
+            );
+        }
+        self.detail_candidates.push((scene, candidates));
+    }
+
     fn rebuild(&mut self) -> Result<(), String> {
         let perf_start = self.perf.as_ref().map(Perf::now);
         self.input.borrow_mut().cancel_pointer();
@@ -1843,7 +2013,7 @@ impl App {
             SceneId::Example(name) => name,
             _ => "",
         };
-        let cake_world = example == CAKE_WORLD_NAME;
+        let cake_world = example == CAKE_WORLD_NAME || scene == SceneId::CakeMesh;
         let three_uprights = example == three_uprights::NAME;
         let streaming = self.stream_enabled && (world.is_some() || cake_world);
         let walk_pose = example_walk_pose(example);
@@ -1856,7 +2026,10 @@ impl App {
                     .as_ref()
                     .and_then(|world| pick_pose(&world.poses, self.pose_name.as_deref()).copied())
             })
-            .or_else(|| example_pose(example));
+            .or_else(|| match scene {
+                SceneId::CakeMesh => Some(mesh_csg::cake_mesh_pose(self.pose_name.as_deref())),
+                _ => example_pose(example),
+            });
         let focus_eye = if scene_changed {
             walk_pose
                 .filter(|_| self.player.is_some())
@@ -1910,8 +2083,8 @@ impl App {
 
         // The generated terrain worlds need a 512³ atlas. Cake World fits in
         // the smaller atlas even with all six levels enabled.
-        let requested_atlas = if scene == SceneId::MeshCsg {
-            mesh_csg::ATLAS_SIDE
+        let requested_atlas = if let SceneId::MeshCsg(fixture) = scene {
+            fixture.atlas_side()
         } else if world.is_some() {
             WORLD_ATLAS_SIDE
         } else {
@@ -1952,7 +2125,50 @@ impl App {
             normals,
         };
 
-        let renderer = if streaming {
+        let available = render_config.detail_capacity(plan.total_slots);
+        let grow_detail = scene == SceneId::CakeMesh
+            && streaming
+            && input::query_param("detail").as_deref() == Some("auto")
+            && input::query_param("detail_edits").as_deref() != Some("0");
+        let retained_live = if !scene_changed {
+            self.live_detail
+                .as_ref()
+                .map_or_else(Vec::new, |live| live.regions().to_vec())
+        } else {
+            Vec::new()
+        };
+        let mut detail_regions = self
+            .detail_candidates
+            .iter()
+            .find(|(cached, _)| *cached == scene)
+            .map_or_else(Vec::new, |(_, candidates)| {
+                auto_detail::select(candidates, focus, available)
+            });
+        detail_regions.extend_from_slice(&retained_live);
+        let renderer = if grow_detail {
+            ClipmapRenderer::new_growing_detail_with_platform(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &loaded.node,
+                &loaded.list,
+                plan,
+                render_config,
+                &detail_regions,
+                &sdf_platform_web::WEB,
+            )?
+        } else if !detail_regions.is_empty() {
+            ClipmapRenderer::new_refined_list_with_platform(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &loaded.node,
+                &loaded.list,
+                plan,
+                render_config,
+                &detail_regions,
+                streaming,
+                &sdf_platform_web::WEB,
+            )?
+        } else if streaming {
             ClipmapRenderer::new_streaming_list_with_platform(
                 &self.gpu.device,
                 &self.gpu.queue,
@@ -1979,6 +2195,9 @@ impl App {
         } else {
             renderer.with_camera_fill()
         };
+        if !detail_regions.is_empty() {
+            renderer.enable_lod_fade();
+        }
         renderer.set_plan_ms(plan_ms);
         renderer.set_plan_timing(
             self.perf.is_some()
@@ -1991,10 +2210,10 @@ impl App {
                 &JsValue::from_bool(renderer.gpu_timers_enabled()),
             );
         }
-        let materials = if scene == SceneId::MeshCsg {
-            mesh_csg::materials()
-        } else {
-            example_materials(example)
+        let materials = match scene {
+            SceneId::CakeMesh => mesh_csg::cake_mesh_materials(),
+            SceneId::MeshCsg(_) => mesh_csg::materials(),
+            _ => example_materials(example),
         };
         if !materials.is_empty() {
             renderer.set_materials(materials)?;
@@ -2060,9 +2279,19 @@ impl App {
             stats.persistent_bytes as f64 / (1024.0 * 1024.0),
         );
 
+        if stats.detail_slots > 0 {
+            self.details.push_str(&format!(
+                " · {} detail regions · {} pinned fine bricks",
+                detail_regions.len(),
+                stats.detail_slots
+            ));
+        }
+
         let view = renderer.texture_view();
         self.gpu.set_source(view);
         self.renderer = Some(renderer);
+        self.live_detail =
+            grow_detail.then(|| live_detail::LiveDetail::new(generated_base_len, retained_live));
         self.scene_field = Some(loaded.node);
         self.streaming = streaming;
         self.camera_work_pending = false;
@@ -2193,7 +2422,19 @@ impl App {
             self.max_frame_ms,
             self.build_ms
         ));
-        self.hud.stats.set_inner_text(&self.details);
+        if let Some(live) = self
+            .live_detail
+            .as_ref()
+            .filter(|live| !live.regions().is_empty())
+        {
+            self.hud.stats.set_inner_text(&format!(
+                "{} · {} edit detail regions",
+                self.details,
+                live.regions().len()
+            ));
+        } else {
+            self.hud.stats.set_inner_text(&self.details);
+        }
         let stream = self.renderer.as_ref().and_then(|renderer| {
             let stream = renderer.stream()?;
             let stats = stream.stats();

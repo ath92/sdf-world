@@ -609,3 +609,59 @@ fn a_multi_tile_reservation_failure_preserves_slots_and_allows_retry() {
     assert_eq!(retry.map, full.map);
     assert_eq!(retry.allocations, full.allocations);
 }
+
+#[test]
+fn live_extension_preserves_the_map_and_rebakes_overlapping_aliases() {
+    let scene = rail();
+    let left = Aabb::from_center_half(Vec3::new(-4.75, 0.5, -0.1), Vec3::new(1.25, 0.25, 0.25));
+    let right = Aabb::from_center_half(Vec3::new(-3.25, 0.5, -0.1), Vec3::new(1.25, 0.25, 0.25));
+    let left_plan = DetailPlan::plan(&scene, &[left], BRICK, 1024).unwrap();
+    let right_plan = DetailPlan::plan(&scene, &[right], BRICK, 1024).unwrap();
+    let mut allocator = SlotAllocator::new(CAPACITY);
+    let mut runtime = DetailRuntime::from_plan(&left_plan, &mut allocator).unwrap();
+    let original_map = runtime.map().to_vec();
+    let free = allocator.available();
+
+    let canceled = DetailRuntime::from_plan(&right_plan, &mut allocator).unwrap();
+    canceled.release_unpublished(&mut allocator);
+    assert_eq!(allocator.available(), free);
+
+    let mut extension = DetailRuntime::from_plan(&right_plan, &mut allocator).unwrap();
+    let list = EditList::from_node(&scene).unwrap();
+    let index = EditIndex::build(&list);
+    let jobs = extension
+        .startup_jobs(&list, &index, 0, scene.lipschitz())
+        .unwrap();
+    extension.record_bounds(&jobs);
+    runtime.append_baked(extension);
+    assert_eq!(&runtime.map()[..original_map.len()], original_map);
+    assert!(runtime.covers(left.union(&right)));
+
+    let cut_centre = Vec3::new(-4.0, 0.5, -0.1);
+    let shared = shared_cell(&runtime, cut_centre);
+    let entries = aliases(&runtime, shared);
+    assert_eq!(entries.len(), 2);
+    assert_ne!(runtime.map()[entries[0]], runtime.map()[entries[1]]);
+    let mut session = EditSession::new(scene).unwrap();
+    session.add(
+        EditOp::Subtract,
+        Node::translate(cut_centre, Node::sphere(0.6)),
+    );
+    let revision = session.freeze();
+    let pending = runtime
+        .plan_changes(
+            &revision.scene,
+            &revision.list,
+            &revision.index,
+            &revision.changes,
+            revision.scope,
+            revision.lipschitz,
+            revision.number,
+            &[],
+            &mut allocator,
+        )
+        .unwrap();
+    assert!(!pending.jobs.is_empty());
+    runtime.commit(pending);
+    assert_eq!(runtime.map()[entries[0]], runtime.map()[entries[1]]);
+}

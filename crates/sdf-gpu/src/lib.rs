@@ -24,9 +24,9 @@ pub use brickmap::{
 };
 pub use clipmap::{
     ClassifierCompletion, ClassifierSubmission, ClassifyMode, ClipmapCounters, ClipmapNormalSource,
-    ClipmapRenderConfig, ClipmapRenderer, ClipmapStats, ClipmapTraceWork, LevelBakeStats,
-    MAX_SPHERE_ACTORS, PinnedDetail, PrimaryHit, ShadowSettings, SphereActor, StreamStep,
-    atlas_side_for_limits,
+    ClipmapRenderConfig, ClipmapRenderer, ClipmapStats, ClipmapTraceWork, DetailGrowthStep,
+    LevelBakeStats, MAX_SPHERE_ACTORS, PinnedDetail, PrimaryHit, ShadowSettings, SphereActor,
+    StreamStep, atlas_side_for_limits,
 };
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
@@ -34,6 +34,9 @@ pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
 // WGSL storage arrays cannot be passed to ordinary functions in portable WebGPU.
 fn sampled_field_shader(source: &str, constant_buffers: &[&str]) -> String {
     let mut result = String::from(source);
+    // Clipmap entry points set this to their world voxel spacing. The other
+    // interpreters evaluate the finest available asset level.
+    result.push_str("\nvar<private> asset_sample_spacing: f32;\n");
     for buffer in constant_buffers {
         result.push('\n');
         result.push_str(&include_str!("sampled_field.wgsl").replace("FIELD_DATA", buffer));

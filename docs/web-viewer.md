@@ -73,6 +73,7 @@ its current radius and smoothness.
 | Left press / hold with a sphere brush | Stamp one sphere / paint repeated stamps |
 | K | Toggle the live Cut pipe, which extends 8 m ahead of the camera. |
 | X | Swap add ↔ cut (or smooth union ↔ smooth subtract) |
+| J | Switch between Add thin wall and the last sphere brush |
 | Z | Undo the last authored edit |
 | 1–9 | Brush radius presets: 0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00, 4.00 m |
 | `[` / `]` | Shrink / grow the brush radius (0.05–8 m) |
@@ -100,7 +101,7 @@ edits, and undo history.
 Useful for sharing a view and for captures:
 
 ```
-?scene=cake_world|three_uprights|mesh_csg|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
+?scene=cake_world|cake_world_mesh|three_uprights|mesh_csg|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
 &quality=540|720|900|1080                                     default: 720
 &pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave         world camera pose
 &debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow
@@ -170,6 +171,138 @@ c++ -O2 -std=c++20 scripts/bake_mesh_csg.cpp -o /tmp/bake_mesh_csg
 /tmp/bake_mesh_csg
 ```
 
+### Fixed-fine mesh in Cake World
+
+Open `?scene=cake_world_mesh` or choose **Cake World (Mesh)** in the scene
+picker. The teal housing beside the front stepping stones is an editable
+solid. Select **Cut sphere** with a radius of around **0.55 m** and click
+its front wall to open it.
+
+The housing enters Cake World's edit list as a union and uses one 6.25 cm
+sparse asset grid. The six-level world clipmap samples that grid when baking
+each level, with world spacing from 3.6 cm near the camera to 1.14 m in the
+outer level. Scroll back in flight to see the housing's detail change and
+press **R** to return with the edit intact. Add `&debug=level&pose=lod1`,
+`lod2`, or `lod3` for bookmarked coarse views of a fresh scene.
+
+### Automatic detail in Cake World
+
+Add `&detail=auto` to either `cake_world` or `cake_world_mesh` with streaming
+enabled. A Web Worker groups nearby compact features from the authored edit
+list and compares the full scene in those regions at L2 and L3. The housing
+gets the L1/L2 comparison to preserve its thinner walls. Overlapping candidate
+regions share scratch bakes.
+
+The viewer ranks regions by unmatched surface crossings and distance from
+the opening camera. It selects up to 12 regions within 16,384 L0 atlas
+slots, with separate stream headroom. It keeps the chosen regions pinned as
+the camera moves and publishes their edits with the ordinary clipmap.
+Camera-only clipmap promotions can fade where the two levels match a
+surface. The discovery results are cached for each Cake World variant
+during the browser session.
+
+In `cake_world_mesh`, an edit outside the pinned regions first publishes to
+the regular clipmap. A worker then compares L1/L2 and L2/L3 around the edit.
+When it finds unmatched crossings, the viewer bakes the patch at L0 in
+32-brick batches and publishes it together with its map. Queued edits take
+priority, and superseded patch work is checked again against the new
+revision. Further edits and undo rebake patches already published.
+Live promotion allows up to 2,048 new atlas slots and 512 per patch, and
+checks edit bounds up to 4 m across. Add `&detail_edits=0` for the
+startup-patch-only control.
+
+In headless Chrome 159 at 720p, discovery took 670 ms in Cake World and
+743 ms in Cake World Mesh in matched sample runs. The viewer selected
+regions around the gingerbread houses in both scenes and pinned 10,737 and
+14,591 bricks respectively. On the plain Cake World overview, GPU trace
+p95 rose from 12.0 to 13.0 ms and canvas submission p95 stayed at 18.2 ms.
+For the mesh close-up, canvas submission p95 rose from 18.6 to 33.0 ms in
+the matched pair. Camera sweeps stayed around 18–19 ms. The 0.55 m housing cut
+took 37 ms to submit with automatic detail and 33 ms in the baseline. The
+pinned view kept the back wall visible through the cut on the far view.
+Returning and undoing the cut passed in both modes.
+
+A 0.15 m cut in the frosting triggered a 49-brick live patch. In four matched
+Chrome 159 trials at 720p, median stamp-to-canvas submission was 45 ms with
+startup patches alone and 43 ms with live discovery. The median of the
+submission-gap p95 values around the cut was 67 ms and 58 ms respectively.
+The live patch reached a canvas submission 190–224 ms after the original
+edit. At 540p, three matched trials gave a 36 ms submission-gap p95 in both
+modes when rounded to the nearest millisecond. In a separate run, a second
+cut in the new patch rebaked 18 fine bricks, and undo reached the canvas.
+The measurements are local Chrome runs. Frame pacing varied at 720p.
+
+### Thin-wall and sparse-asset comparison
+
+These scenes share the same triangulated housing, block, camera route, and five
+world clipmap levels. The source front wall varies from roughly 8 to 14 cm.
+
+| Scene | Asset samples | World bake |
+| --- | --- | --- |
+| `mesh_thin_dense` | 33³ at 12.5 cm | Fixed asset grid |
+| `mesh_thin_coarse` | 17³ at 25 cm | Fixed asset grid |
+| `mesh_thin_sparse_ab` | 33³ and 17³ | Select an asset level from the world voxel spacing |
+| `mesh_thin_sparse` | 65³, 33³, and 17³ | Select an asset level from the world voxel spacing |
+| `mesh_thin_sparse_fine` | 65³ at 6.25 cm | Hold the finest asset level fixed |
+
+The automatic modes pick the coarsest asset grid whose cells are at most as
+wide as the world voxels, defaulting to the finest grid. CPU picking uses the
+finest grid for the scene. The planner encloses all selectable asset levels
+before it discards a brick or reuses one across an edit.
+
+The sparse file loads as a unit. Each level has a directory of 4³-cell tiles.
+Entries represent saturated interior, saturated exterior, or a page of 5³
+samples. Adjacent pages share sample planes, and identical pages share a
+directory target. The two coarser levels take 31,918 bytes as a standalone
+file, compared with 40,850 bytes for their dense grids. The full three-level
+file takes 91,614 bytes, compared with 315,475 dense bytes.
+
+In Chrome at 720p, the matched dense and sparse scenes produced pixel-identical
+near views before and after the sphere cut. The 25 cm grid lost much of the
+housing even in the near clipmap. Starting at 6.25 cm restored the wall, and
+the mesh cutter left a continuous groove. At L3 the wall developed gaps.
+At L4 it mostly disappeared even with the asset held at 6.25 cm, where the
+world spacing was 35.7 cm. All four routes restored the edited close view on
+return and accepted undo. A separate smooth cut and undo both reached canvas
+submission.
+
+These are medians of three runs per mode on the same local Chrome WebGPU
+session. Each run used one 0.55 m hard cut followed by zoom stops at 8, 15, 29,
+and 56 m along the camera's Z axis. Build covers the viewer's scene build.
+Stamp and frame-gap values end at canvas submission. All 27 near-view probes
+recovered fine coverage within 98 ms of the first frame at each zoom stop.
+
+| Mode | Build | Stamp to submit | Present gap p95 | Renderer allocation |
+| --- | ---: | ---: | ---: | ---: |
+| Dense 33³ | 50.4 ms | 38.5 ms | 19.6 ms | 88.0 MiB |
+| Sparse starting at 33³ | 46.5 ms | 34.1 ms | 19.4 ms | 87.9 MiB |
+| Sparse starting at 65³ | 58.6 ms | 60.1 ms | 19.6 ms | 118.9 MiB |
+| Sparse fixed at 65³ | 68.4 ms | 32.9 ms | 19.7 ms | 118.8 MiB |
+
+The 65³ modes use a 256³ atlas to leave room for close-up edits. The other
+modes use a 224³ atlas. The auto 65³ scene reached 24,440 slots during a
+separate test with cuts just inside and just outside the block.
+
+To reproduce the dense grids and pack the sparse fixture from its OBJ:
+
+```sh
+c++ -O2 -std=c++20 scripts/bake_mesh_csg.cpp -o /tmp/bake_mesh_csg
+mesh_fixture_dir=crates/sdf-core/src/examples/mesh_csg
+for side in 17 33; do
+  /tmp/bake_mesh_csg "$mesh_fixture_dir/thin_housing.obj" "$mesh_fixture_dir/thin_housing_$side.sdf8" "$side"
+done
+/tmp/bake_mesh_csg "$mesh_fixture_dir/thin_housing.obj" /tmp/thin_housing_65.sdf8 65
+python3 scripts/pack_mesh_lods.py "$mesh_fixture_dir/thin_housing.sdfb" \
+  65:/tmp/thin_housing_65.sdf8 \
+  "33:$mesh_fixture_dir/thin_housing_33.sdf8" \
+  "17:$mesh_fixture_dir/thin_housing_17.sdf8"
+```
+
+The offline OBJ baker accepts triangulated position indices with optional
+texture and normal indices. It checks triangle degeneracy and oriented edge
+pairing. The asset must fit with room for its saturated exterior in the 4 m
+cube.
+
 ## What it renders
 
 - **Worlds**: the generated 2 km and 500 m worlds use a camera-following
@@ -192,7 +325,18 @@ Streaming world scenes support the same click-to-edit loop as the native viewer:
 pick a mode (hard add/cut or a smooth union/subtract), set the brush radius and
 smoothness, click or hold on a surface to stamp, and undo it. Edits go through the ordered
 `EditSession`, freeze a revision, and publish through the clipmap stream, so they
-bake only the bricks the sphere can touch.
+bake only the bricks the edit can touch.
+
+For a repeatable LOD test in Cake World Mesh, choose **Edit → Add thin wall**
+or open the viewer with `?scene=cake_world_mesh&detail=auto&tool=wall`.
+Click flat ground away from the housing to place one upright panel. The
+default brush makes a 1 m by 1 m wall, 8 cm thick. The Brush control changes
+its width and height together, up to 3 m, and the panel faces along the
+nearest world axis. When L2 has roughly 14 cm spacing, placement snaps the
+wall between two L2 sample planes. Zoom away from the panel to see whether
+it stays visible. Press **J** to switch between the wall and your last sphere
+brush, or **U** to go straight from the wall to **Cut sphere**. Use `&detail_edits=0` for the startup-patch-only control and **Z**
+to undo.
 
 ![Smooth union stamp with the edit-mode panel](../artifacts/web_edit.png)
 

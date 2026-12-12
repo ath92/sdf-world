@@ -23,6 +23,8 @@ use crate::revision::{EditChange, EditProof, PublishedBounds, RevisionScope};
 use crate::scene::Node;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+pub mod detection;
+
 /// Bricks per axis in one fine patch tile.
 pub const DETAIL_TILE_CELLS: u32 = 64;
 
@@ -175,6 +177,14 @@ pub struct DetailPatchState {
 }
 
 impl DetailPatchState {
+    pub fn bounds(&self, brick: f64) -> Aabb {
+        let min = Vec3::from_array(self.origin_cell.map(|cell| cell as f64)) * brick;
+        Aabb::new(
+            min,
+            min + Vec3::from_array(self.dims.map(f64::from)) * brick,
+        )
+    }
+
     /// Flat-map index of a patch entry, including entries that are empty.
     pub fn local_entry(&self, world: [i64; 3]) -> Option<usize> {
         self.contains(world)
@@ -295,9 +305,8 @@ pub struct DetailRuntime {
 impl DetailRuntime {
     /// Adopt a planned layout and reserve its fine slots from the shared pool.
     ///
-    /// Call this immediately after the clipmap stream has allocated its dense
-    /// slots: the allocator then hands out the fine slots as one contiguous
-    /// prefix, which is what keeps the startup map dense.
+    /// At startup the clipmap allocates its dense slots first, so the fine
+    /// slots form a contiguous prefix. Later patches may use arbitrary slots.
     pub fn from_plan(plan: &DetailPlan, allocator: &mut SlotAllocator) -> Result<Self, String> {
         let base = allocator
             .allocate_many(plan.slots)
@@ -453,6 +462,37 @@ impl DetailRuntime {
         &self.patches
     }
 
+    /// Whether the union of the published patch layouts covers the box.
+    pub fn covers(&self, region: Aabb) -> bool {
+        if !region.is_finite() || region.is_empty() {
+            return false;
+        }
+        if self.patches.iter().any(|patch| {
+            let bounds = patch.bounds(self.brick_size);
+            bounds.contains(region.min) && bounds.contains(region.max)
+        }) {
+            return true;
+        }
+        let lo = (region.min / self.brick_size).floor().as_i64vec3();
+        let hi = ((region.max / self.brick_size).ceil().as_i64vec3() - glam::I64Vec3::ONE).max(lo);
+        let tile_cells = i64::from(DETAIL_TILE_CELLS);
+        for z in lo.z..=hi.z {
+            for y in lo.y..=hi.y {
+                for x in lo.x..=hi.x {
+                    let tile = [x, y, z].map(|cell| cell.div_euclid(tile_cells));
+                    if self.tiles.get(&tile).is_none_or(|patches| {
+                        patches
+                            .iter()
+                            .all(|&patch| self.patches[patch].entry([x, y, z]).is_none())
+                    }) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Startup bake jobs, one per distinct fine brick.
     pub fn startup_jobs(
         &self,
@@ -461,8 +501,22 @@ impl DetailRuntime {
         revision: u64,
         lipschitz: f64,
     ) -> Result<Vec<DetailBakeJob>, String> {
-        let mut jobs = Vec::with_capacity(self.initial.len());
-        for &(tile, cell, slot) in &self.initial {
+        self.initial_jobs(list, index, revision, lipschitz, 0, self.initial.len())
+    }
+
+    /// Build a bounded slice of the startup work in its original tile order.
+    pub fn initial_jobs(
+        &self,
+        list: &EditList,
+        index: &EditIndex,
+        revision: u64,
+        lipschitz: f64,
+        start: usize,
+        count: usize,
+    ) -> Result<Vec<DetailBakeJob>, String> {
+        let end = start.saturating_add(count).min(self.initial.len());
+        let mut jobs = Vec::with_capacity(end.saturating_sub(start));
+        for &(tile, cell, slot) in self.initial.get(start..end).unwrap_or_default() {
             let domain = self.tile_domain(tile)?;
             let active = active_edits_with(list, index, &domain, cell, ActivePolicy::Interval);
             let bounds = field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz);
@@ -476,6 +530,55 @@ impl DetailRuntime {
             });
         }
         Ok(jobs)
+    }
+
+    /// The new slots have never appeared in a published map.
+    pub fn release_unpublished(&self, allocator: &mut SlotAllocator) {
+        for &(_, _, slot) in &self.initial {
+            debug_assert!(allocator.is_in_use(slot));
+            let _ = allocator.free(slot);
+        }
+    }
+
+    /// Publish an independently prepared set of patches from the same
+    /// revision and lattice. Overlaps agree in world space; future edits
+    /// replace all aliases together.
+    pub fn append_baked(&mut self, other: Self) {
+        assert_eq!(self.brick_size, other.brick_size);
+        let patch_base = self.patches.len();
+        let map_base = self.map.len();
+        self.patches
+            .extend(other.patches.into_iter().map(|mut patch| {
+                patch.map_offset += map_base;
+                patch
+            }));
+        self.map.extend(other.map);
+        self.slots += other.slots;
+        self.slot_bounds.extend(other.slot_bounds);
+        for (tile, patches) in other.tiles {
+            self.tiles
+                .entry(tile)
+                .or_default()
+                .extend(patches.into_iter().map(|patch| patch_base + patch));
+        }
+        for (tile, added) in other.cells_by_tile {
+            let state = self
+                .cells_by_tile
+                .entry(tile)
+                .or_insert_with(|| DetailTile {
+                    cells: Vec::new(),
+                    bounds: PublishedBounds::Unknown,
+                });
+            state.cells.extend(
+                added
+                    .cells
+                    .into_iter()
+                    .map(|(world, entry)| (world, entry + map_base)),
+            );
+            state.cells.sort_by_key(|&(world, _)| world);
+            state.cells.dedup_by_key(|(world, _)| *world);
+            state.refresh_bounds(&self.map, &self.slot_bounds);
+        }
     }
 
     /// Record the intervals of baked fine slots so later revisions can prove a

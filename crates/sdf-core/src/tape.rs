@@ -220,9 +220,7 @@ impl Tape {
                             min: Vec3::new(x.lo, y.lo, z.lo),
                             max: Vec3::new(x.hi, y.hi, z.hi),
                         };
-                        sampled_field::grid_interval(&bounds, |p| {
-                            sampled_field::eval_packed(p, |i| self.constants[base + i])
-                        })
+                        sampled_field::packed_interval(&bounds, |i| self.constants[base + i])
                     } else {
                         Interval::infinite()
                     }
@@ -319,7 +317,11 @@ impl Tape {
                     let base = ins.imm & FBM_TERRAIN_BASE_MASK;
                     let count = if ins.op == Op::SampledField {
                         check_imm(base)?;
-                        sampled_field::packed_len(self.constants[base as usize] as usize) as u32
+                        if self.constants[base as usize] == 0.0 {
+                            check_imm(base + 2)?;
+                        }
+                        sampled_field::packed_block_len(|i| self.constants[base as usize + i])
+                            as u32
                     } else {
                         FBM_TERRAIN_PARAM_COUNT
                     };
@@ -511,6 +513,7 @@ pub fn compile(scene: &Node) -> Result<Tape, CompileError> {
     scene.validate()?;
     let mut compiler = Compiler {
         builder: TapeBuilder::new()?,
+        field_offsets: HashMap::new(),
     };
     let point = compiler.builder.inputs();
     let output = compiler.node(scene, Mat4::IDENTITY, point)?;
@@ -519,6 +522,7 @@ pub fn compile(scene: &Node) -> Result<Tape, CompileError> {
 
 struct Compiler {
     builder: TapeBuilder,
+    field_offsets: HashMap<[u64; 4], u32>,
 }
 
 impl Compiler {
@@ -880,27 +884,30 @@ impl Compiler {
                 self.sub_const(abs, half_width)
             }
             Primitive::FbmTerrain(terrain) => {
-                self.sample_at(Op::FbmTerrain, q, &terrain.constants())
+                let base = self.builder.constant_block(&terrain.constants())?;
+                self.sample_at(Op::FbmTerrain, q, base)
             }
             Primitive::SampledField(field) => {
-                self.sample_at(Op::SampledField, q, &field.constants())
+                let identity = field.identity();
+                let base = if let Some(&base) = self.field_offsets.get(&identity) {
+                    base
+                } else {
+                    let base = self.builder.constant_block(&field.constants())?;
+                    self.field_offsets.insert(identity, base);
+                    base
+                };
+                self.sample_at(Op::SampledField, q, base)
             }
         }
     }
 
-    fn sample_at(
-        &mut self,
-        op: Op,
-        point: [Reg; 3],
-        constants: &[f64],
-    ) -> Result<Reg, CompileError> {
+    fn sample_at(&mut self, op: Op, point: [Reg; 3], base: u32) -> Result<Reg, CompileError> {
         // The z register rides in the high half of the two-word instruction's immediate.
         if point[2] > 0xFF {
             return Err(CompileError::InvalidTape(
                 "point register does not fit the 8-bit instruction packing".to_string(),
             ));
         }
-        let base = self.builder.constant_block(constants)?;
         let imm = base | (u32::from(point[2]) << 16);
         let dst = self.builder.emit(op, point[0], point[1], imm)?;
         for reg in point {

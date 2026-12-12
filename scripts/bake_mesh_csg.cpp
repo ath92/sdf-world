@@ -2,6 +2,7 @@
 // Run from the repository root. See docs/web-viewer.md for the command.
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -58,9 +59,9 @@ struct Triangle {
     }
 };
 
-static std::vector<Triangle> load_fixture() {
-    std::ifstream input("crates/sdf-core/src/examples/mesh_csg/hollow_shell.obj");
-    if (!input) throw std::runtime_error("cannot open the OBJ fixture");
+static std::vector<Triangle> load_mesh(const char *path) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open the input OBJ");
     std::vector<Vec> vertices;
     std::vector<Triangle> triangles;
     std::map<std::array<unsigned, 2>, std::array<int, 2>> edges;
@@ -70,16 +71,28 @@ static std::vector<Triangle> load_fixture() {
         row >> kind;
         if (kind == "v") {
             Vec vertex{};
-            if (!(row >> vertex.x >> vertex.y >> vertex.z)) throw std::runtime_error("invalid vertex");
+            if (!(row >> vertex.x >> vertex.y >> vertex.z) ||
+                !std::isfinite(vertex.x) || !std::isfinite(vertex.y) || !std::isfinite(vertex.z)) {
+                throw std::runtime_error("invalid vertex");
+            }
             vertices.push_back(vertex);
         } else if (kind == "f") {
             std::array<unsigned, 3> face{};
-            std::string extra;
-            if (!(row >> face[0] >> face[1] >> face[2]) || row >> extra) {
-                throw std::runtime_error("expected a triangle with three position indices");
+            for (auto &index : face) {
+                std::string corner;
+                if (!(row >> corner)) throw std::runtime_error("expected a triangulated OBJ face");
+                const auto slash = corner.find('/');
+                const auto end = corner.data() + std::min(slash, corner.size());
+                const auto result = std::from_chars(corner.data(), end, index);
+                if (result.ec != std::errc{} || result.ptr != end || index == 0 || index > vertices.size()) {
+                    throw std::runtime_error("face needs a positive index into the OBJ positions");
+                }
             }
-            triangles.emplace_back(vertices.at(face[0] - 1), vertices.at(face[1] - 1),
-                                   vertices.at(face[2] - 1));
+            std::string extra;
+            if (row >> extra && !extra.starts_with('#')) {
+                throw std::runtime_error("expected a triangulated OBJ face");
+            }
+            triangles.emplace_back(vertices[face[0] - 1], vertices[face[1] - 1], vertices[face[2] - 1]);
             for (size_t i = 0; i < face.size(); ++i) {
                 const auto a = face[i], b = face[(i + 1) % face.size()];
                 ++edges[{std::min(a, b), std::max(a, b)}][a < b];
@@ -94,11 +107,10 @@ static std::vector<Triangle> load_fixture() {
     return triangles;
 }
 
-int main() try {
-    constexpr int side = 33;
-    constexpr double cell = 0.125;
-    constexpr double quantum = cell / 32.0;
-    const auto triangles = load_fixture();
+static std::vector<unsigned char> bake(const std::vector<Triangle> &triangles, int side) {
+    if (side < 5 || side > 129 || side % 2 == 0) throw std::runtime_error("expected an odd grid side from 5 to 129");
+    const double cell = 4.0 / (side - 1);
+    const double quantum = cell / 32.0;
     std::vector<unsigned char> samples;
     for (int z = 0; z < side; ++z) {
         for (int y = 0; y < side; ++y) {
@@ -122,7 +134,15 @@ int main() try {
             }
         }
     }
-    std::ofstream output("crates/sdf-core/src/examples/mesh_csg/hollow_shell.sdf8", std::ios::binary);
+    return samples;
+}
+
+int main(int argc, char **argv) try {
+    if (argc != 1 && argc != 4) throw std::runtime_error("usage: bake_mesh_csg [input.obj output.sdf8 side]");
+    const char *input = argc == 1 ? "crates/sdf-core/src/examples/mesh_csg/hollow_shell.obj" : argv[1];
+    const char *path = argc == 1 ? "crates/sdf-core/src/examples/mesh_csg/hollow_shell.sdf8" : argv[2];
+    const auto samples = bake(load_mesh(input), argc == 1 ? 33 : std::stoi(argv[3]));
+    std::ofstream output(path, std::ios::binary);
     output.write(reinterpret_cast<const char *>(samples.data()), samples.size());
     if (!output) throw std::runtime_error("cannot write the baked field");
 } catch (const std::exception &error) {

@@ -101,6 +101,7 @@ pub struct Input {
     pub smoothness_request: Option<f64>,
     pub edit_toggle: bool,
     pub edit_swap: bool,
+    pub wall_toggle: bool,
     pub shoot: bool,
     tap_shots: Vec<(f64, f64)>,
     pub cut_pipe_toggle: bool,
@@ -427,6 +428,7 @@ impl Input {
             smoothness_request: self.smoothness_request.take(),
             edit_toggle: std::mem::take(&mut self.edit_toggle),
             edit_swap: std::mem::take(&mut self.edit_swap),
+            wall_toggle: std::mem::take(&mut self.wall_toggle),
             shoot: std::mem::take(&mut self.shoot),
             tap_shots: std::mem::take(&mut self.tap_shots),
             cursor: self.cursor,
@@ -474,6 +476,7 @@ pub struct FrameInput {
     pub smoothness_request: Option<f64>,
     pub edit_toggle: bool,
     pub edit_swap: bool,
+    pub wall_toggle: bool,
     pub shoot: bool,
     pub tap_shots: Vec<(f64, f64)>,
     pub cursor: Option<(f64, f64)>,
@@ -702,6 +705,9 @@ pub fn install(
                             "Space" if state.walking() => state.jump = true,
                             "KeyT" => state.edit_toggle = true,
                             "KeyX" => state.edit_swap = true,
+                            "KeyJ" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {
+                                state.wall_toggle ^= true;
+                            }
                             "KeyK"
                                 if !key.ctrl_key()
                                     && !key.meta_key()

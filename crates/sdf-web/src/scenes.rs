@@ -11,7 +11,7 @@ use sdf_core::fbm_world::{
     CLIPMAP_BASE_EXTENT as FBM_BASE_EXTENT, CLIPMAP_LEVELS as FBM_LEVELS, FbmWorld, FbmWorldParams,
 };
 use sdf_core::large_world::{CameraPose, LargeWorld, LargeWorldParams};
-use sdf_core::{EditList, Node, Preset, example_scenes, golden_scenes};
+use sdf_core::{EditList, EditOp, Node, Preset, example_scenes, golden_scenes};
 
 static LARGE_WORLD: OnceLock<LargeWorld> = OnceLock::new();
 static FBM_WORLD: OnceLock<FbmWorld> = OnceLock::new();
@@ -21,7 +21,8 @@ static CATALOG: OnceLock<Vec<SceneEntry>> = OnceLock::new();
 pub enum SceneId {
     LargeWorld,
     FbmWorld,
-    MeshCsg,
+    CakeMesh,
+    MeshCsg(crate::mesh_csg::Fixture),
     Preset(Preset),
     Golden(&'static str),
     Example(&'static str),
@@ -63,8 +64,28 @@ pub fn catalog() -> &'static [SceneEntry] {
                 label: "fbm_world_500m",
             },
             SceneEntry {
-                id: SceneId::MeshCsg,
-                label: crate::mesh_csg::LABEL,
+                id: SceneId::CakeMesh,
+                label: "Cake World (Mesh)",
+            },
+            SceneEntry {
+                id: SceneId::MeshCsg(crate::mesh_csg::Fixture::HollowShell),
+                label: "Mesh CSG",
+            },
+            SceneEntry {
+                id: SceneId::MeshCsg(crate::mesh_csg::Fixture::ThinDense),
+                label: "Thin Mesh (Dense)",
+            },
+            SceneEntry {
+                id: SceneId::MeshCsg(crate::mesh_csg::Fixture::ThinCoarse),
+                label: "Thin Mesh (Coarse Dense)",
+            },
+            SceneEntry {
+                id: SceneId::MeshCsg(crate::mesh_csg::Fixture::ThinSparse),
+                label: "Thin Mesh (Sparse)",
+            },
+            SceneEntry {
+                id: SceneId::MeshCsg(crate::mesh_csg::Fixture::ThinSparseMatch),
+                label: "Thin Mesh (Sparse A/B)",
             },
         ];
         entries.extend(Preset::ALL.iter().map(|&preset| SceneEntry {
@@ -106,15 +127,19 @@ impl SceneId {
         match self {
             Self::LargeWorld => "large_world_2km",
             Self::FbmWorld => "fbm_world_500m",
-            Self::MeshCsg => crate::mesh_csg::NAME,
+            Self::CakeMesh => crate::mesh_csg::CAKE_MESH_NAME,
+            Self::MeshCsg(fixture) => fixture.name(),
             Self::Preset(preset) => preset.label(),
             Self::Golden(name) | Self::Example(name) => name,
         }
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        if name == crate::mesh_csg::NAME {
-            return Some(Self::MeshCsg);
+        if name == crate::mesh_csg::CAKE_MESH_NAME {
+            return Some(Self::CakeMesh);
+        }
+        if let Some(fixture) = crate::mesh_csg::Fixture::from_name(name) {
+            return Some(Self::MeshCsg(fixture));
         }
         if matches!(name, "large_world" | "large_world_2km" | "world") {
             return Some(Self::LargeWorld);
@@ -170,7 +195,14 @@ pub fn default_scene() -> SceneId {
 
 pub fn load(id: SceneId) -> Result<LoadedScene, String> {
     match id {
-        SceneId::MeshCsg => crate::mesh_csg::load(),
+        SceneId::CakeMesh => {
+            let mut cake = load(SceneId::Example(CAKE_WORLD_NAME))?;
+            let mesh = crate::mesh_csg::cake_mesh().map_err(|error| error.to_string())?;
+            cake.list.push(EditOp::Union, mesh);
+            cake.node = cake.list.to_node();
+            Ok(cake)
+        }
+        SceneId::MeshCsg(fixture) => crate::mesh_csg::load(fixture),
         SceneId::LargeWorld => {
             let world =
                 LARGE_WORLD.get_or_init(|| LargeWorld::generate(LargeWorldParams::default()));

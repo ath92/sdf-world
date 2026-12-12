@@ -240,8 +240,22 @@ fn sampled_field_interval(x: vec2<f32>, y: vec2<f32>, z: vec2<f32>, base: u32) -
     let low = vec3<f32>(x.x, y.x, z.x);
     let high = vec3<f32>(x.y, y.y, z.y);
     let centre = low * 0.5 + high * 0.5;
-    let value = sample_interval_consts(centre, base);
     let radius = 2.0 * length(max(high - centre, centre - low));
+    if (interval_consts[base] != 0.0) {
+        return sampled_grid_interval(centre, radius, base, false);
+    }
+    let count = u32(interval_consts[base + 1u]);
+    var bound = sampled_grid_interval(centre, radius, base + u32(interval_consts[base + 3u]), true);
+    for (var i = 1u; i < count; i++) {
+        let level = base + u32(interval_consts[base + 3u + i]);
+        let next = sampled_grid_interval(centre, radius, level, true);
+        bound = vec2<f32>(min(bound.x, next.x), max(bound.y, next.y));
+    }
+    return bound;
+}
+
+fn sampled_grid_interval(centre: vec3<f32>, radius: f32, base: u32, sparse: bool) -> vec2<f32> {
+    let value = sample_grid_interval_consts(centre, base, sparse);
     // Cover interpolation and the distance extension's f32 roundoff.
     let pad = 0.000002 * max(abs(value) + radius + interval_consts[base + 1u], 1.0);
     return iv_sanitise(iv(iv_down(value - radius - pad), iv_up(value + radius + pad)));

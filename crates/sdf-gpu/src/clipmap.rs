@@ -287,6 +287,10 @@ fn detail_buffers(
             .collect(),
     };
     debug_assert_eq!(maps.len(), offset);
+    (detail_nodes(&mut leaves), maps)
+}
+
+fn detail_nodes(leaves: &mut [DetailNode]) -> Vec<DetailNode> {
     fn emit(leaves: &mut [DetailNode], nodes: &mut Vec<DetailNode>) {
         if leaves.is_empty() {
             return;
@@ -318,8 +322,8 @@ fn detail_buffers(
         nodes[at].escape = nodes.len() as u32;
     }
     let mut nodes = Vec::new();
-    emit(&mut leaves, &mut nodes);
-    (nodes, maps)
+    emit(leaves, &mut nodes);
+    nodes
 }
 
 /// Render configuration for the clipmap backend.
@@ -436,6 +440,13 @@ fn atlas_row_pitch(side: u32) -> u32 {
 }
 
 impl ClipmapRenderConfig {
+    /// Slots available for initial fine patches after reserving streaming headroom.
+    pub fn detail_capacity(&self, base_slots: usize) -> usize {
+        self.atlas_capacity()
+            .saturating_sub(base_slots.saturating_add(32_768))
+            .min(131_072)
+    }
+
     /// Slots the configured atlas holds.
     pub fn atlas_capacity(&self) -> usize {
         let per_axis = (self.atlas_side / 8) as usize;
@@ -707,6 +718,24 @@ impl ClassifyMode {
     }
 }
 
+const LIVE_DETAIL_SLOTS: usize = 2_048;
+const LIVE_DETAIL_PATCHES: usize = 32;
+const LIVE_DETAIL_MAP_WORDS: usize = 65_536;
+
+struct DetailGrowth {
+    runtime: DetailRuntime,
+    revision: RevisionRef,
+    cursor: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailGrowthStep {
+    Waiting,
+    Baked(usize),
+    Published(usize),
+    Stale,
+}
+
 pub struct ClipmapRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -804,6 +833,10 @@ pub struct ClipmapRenderer {
     detail: Option<DetailRuntime>,
     /// Retained fine-patch map buffer, grown in place by edits.
     detail_map_buffer: wgpu::Buffer,
+    detail_tree_buffer: wgpu::Buffer,
+    grow_detail: bool,
+    live_detail_slots: usize,
+    detail_growth: Option<DetailGrowth>,
     detail_cells: wgpu::Buffer,
     detail_params: wgpu::Buffer,
     /// Fine-patch work staged for the in-flight transaction.
@@ -851,6 +884,7 @@ impl ClipmapRenderer {
             &DetailPlan::default(),
             None,
             None,
+            false,
         )
     }
 
@@ -865,6 +899,7 @@ impl ClipmapRenderer {
         detail: &DetailPlan,
         detail_map: Option<&[u32]>,
         pinned: Option<PinnedDetail>,
+        grow_detail: bool,
     ) -> Result<Self, String> {
         if config.width == 0 || config.height == 0 {
             return Err("clipmap output size must be non-zero".to_string());
@@ -1345,16 +1380,28 @@ impl ClipmapRenderer {
         if detail_maps.is_empty() {
             detail_maps.push(EMPTY_SLOT);
         }
-        let detail_bytes = detail_tree.len() * size_of::<DetailNode>() + detail_maps.len() * 4;
+        let tree_capacity = detail_tree.len()
+            + if grow_detail {
+                LIVE_DETAIL_PATCHES * 2
+            } else {
+                0
+            };
+        let map_capacity = detail_maps.len()
+            + if grow_detail {
+                LIVE_DETAIL_MAP_WORDS
+            } else {
+                0
+            };
+        let detail_bytes = tree_capacity * size_of::<DetailNode>() + map_capacity * 4;
         let detail_tree_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("detail-bvh"),
-            size: (detail_tree.len() * size_of::<DetailNode>()) as u64,
+            size: (tree_capacity * size_of::<DetailNode>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let detail_map_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("detail-maps"),
-            size: (detail_maps.len() * 4) as u64,
+            size: (map_capacity * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1575,6 +1622,10 @@ impl ClipmapRenderer {
             revision: None,
             detail: None,
             detail_map_buffer,
+            detail_tree_buffer,
+            grow_detail,
+            live_detail_slots: 0,
+            detail_growth: None,
             detail_cells,
             detail_params,
             pending_detail: None,
@@ -1801,14 +1852,47 @@ impl ClipmapRenderer {
         pinned: Option<PinnedDetail>,
         platform: &'static dyn Platform,
     ) -> Result<Self, String> {
+        Self::new_refined_inner(
+            device, queue, scene, list, plan, config, regions, streaming, pinned, false, platform,
+        )
+    }
+
+    /// Streaming clipmap with space for bounded, independently baked patches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_growing_detail_with_platform(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Node,
+        list: &EditList,
+        plan: ClipmapPlan,
+        config: ClipmapRenderConfig,
+        regions: &[Aabb],
+        platform: &'static dyn Platform,
+    ) -> Result<Self, String> {
+        Self::new_refined_inner(
+            device, queue, scene, list, plan, config, regions, true, None, true, platform,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_refined_inner(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Node,
+        list: &EditList,
+        plan: ClipmapPlan,
+        config: ClipmapRenderConfig,
+        regions: &[Aabb],
+        streaming: bool,
+        pinned: Option<PinnedDetail>,
+        grow_detail: bool,
+        platform: &'static dyn Platform,
+    ) -> Result<Self, String> {
         let index = EditIndex::build(list);
         // Leave at least 32k slots for entering bands, replacement, and
         // retirement in addition to the current clipmap. No silent partial
         // refinement on overflow.
-        let budget = config
-            .atlas_capacity()
-            .saturating_sub(plan.total_slots + 32768)
-            .min(131072);
+        let budget = config.detail_capacity(plan.total_slots);
         let brick = pinned.map_or_else(
             || {
                 plan.clipmap
@@ -1839,6 +1923,7 @@ impl ClipmapRenderer {
                 &detail_plan,
                 Some(detail.map()),
                 pinned,
+                grow_detail,
             )?;
             renderer.build()?;
             renderer.install_stream(stream, revision.clone())?;
@@ -1859,6 +1944,7 @@ impl ClipmapRenderer {
             &detail_plan,
             None,
             pinned,
+            false,
         )?;
         renderer.build()?;
         for batch in &detail_plan.batches {
@@ -1892,6 +1978,158 @@ impl ClipmapRenderer {
         renderer.wait()?;
         renderer.stats.bake_ms = bake_started.elapsed().as_secs_f64() * 1000.0;
         Ok(renderer)
+    }
+
+    pub fn detail_covers(&self, bounds: Aabb) -> bool {
+        self.detail
+            .as_ref()
+            .is_some_and(|detail| detail.covers(bounds))
+    }
+
+    /// Admit optional work only when it cannot compete with edit publication.
+    pub fn can_grow_detail(&self) -> bool {
+        self.grow_detail
+            && self.stream.as_ref().is_some_and(|stream| {
+                stream.queued_revisions() == 0 && stream.pending_revision().is_none()
+            })
+    }
+
+    pub fn start_detail_growth(
+        &mut self,
+        region: Aabb,
+        revision: RevisionRef,
+    ) -> Result<bool, String> {
+        if !self.can_grow_detail()
+            || self.detail_growth.is_some()
+            || self.detail_covers(region)
+            || self
+                .published_revision()
+                .is_none_or(|current| !Arc::ptr_eq(current, &revision))
+        {
+            return Ok(false);
+        }
+        let stream = self.stream.as_mut().expect("growth requires streaming");
+        let allocator = stream.allocator_mut();
+        let budget = LIVE_DETAIL_SLOTS
+            .saturating_sub(self.live_detail_slots)
+            .min(allocator.available().saturating_sub(32_768))
+            .min(512);
+        if budget == 0 {
+            return Ok(false);
+        }
+        let detail = self.detail.as_ref().expect("growth requires detail layout");
+        let plan = DetailPlan::plan(&revision.scene, &[region], detail.brick_size(), budget)?;
+        let words = plan
+            .patches
+            .iter()
+            .map(|patch| patch.cells.len())
+            .sum::<usize>();
+        let nodes = 2 * (detail.patch_count() + plan.patches.len()) - 1;
+        if plan.patches.is_empty()
+            || nodes * size_of::<DetailNode>() > self.detail_tree_buffer.size() as usize
+            || (detail.map_len() + words) * size_of::<u32>()
+                > self.detail_map_buffer.size() as usize
+        {
+            return Ok(false);
+        }
+        let runtime = DetailRuntime::from_plan(&plan, allocator)?.with_clock(stream.clock());
+        self.detail_growth = Some(DetailGrowth {
+            runtime,
+            revision,
+            cursor: 0,
+        });
+        Ok(true)
+    }
+
+    /// Bake one small batch, then publish the tree and map together. A patch
+    /// from a superseded revision is discarded before exposing any slots.
+    pub fn step_detail_growth(&mut self, budget: usize) -> Result<DetailGrowthStep, String> {
+        let Some(mut pending) = self.detail_growth.take() else {
+            return Ok(DetailGrowthStep::Waiting);
+        };
+        if self
+            .published_revision()
+            .is_none_or(|current| !Arc::ptr_eq(current, &pending.revision))
+        {
+            pending
+                .runtime
+                .release_unpublished(self.stream.as_mut().unwrap().allocator_mut());
+            return Ok(DetailGrowthStep::Stale);
+        }
+        if budget == 0 || !self.can_grow_detail() {
+            self.detail_growth = Some(pending);
+            return Ok(DetailGrowthStep::Waiting);
+        }
+        let jobs = pending.runtime.initial_jobs(
+            &pending.revision.list,
+            &pending.revision.index,
+            pending.revision.number,
+            pending.revision.lipschitz,
+            pending.cursor,
+            budget,
+        );
+        let result = jobs.and_then(|jobs| {
+            let mut start = 0;
+            while start < jobs.len() {
+                let tile = jobs[start].tile;
+                let end = start
+                    + jobs[start..]
+                        .iter()
+                        .take_while(|job| job.tile == tile)
+                        .count();
+                self.bake_detail_batch(tile, pending.runtime.tile_side(), &jobs[start..end])?;
+                start = end;
+            }
+            pending.runtime.record_bounds(&jobs);
+            Ok(jobs.len())
+        });
+        let baked = match result {
+            Ok(baked) => baked,
+            Err(error) => {
+                pending
+                    .runtime
+                    .release_unpublished(self.stream.as_mut().unwrap().allocator_mut());
+                return Err(error);
+            }
+        };
+        if baked > 0 {
+            pending.cursor += baked;
+            self.detail_growth = Some(pending);
+            return Ok(DetailGrowthStep::Baked(baked));
+        }
+        let detail = self.detail.as_mut().expect("growth requires detail layout");
+        let offset = detail.map_len();
+        let slots = pending.runtime.slots();
+        detail.append_baked(pending.runtime);
+        let mut leaves: Vec<_> = detail
+            .patch_layout()
+            .iter()
+            .map(|patch| {
+                let bounds = patch.bounds(detail.brick_size());
+                DetailNode {
+                    min: bounds.min.as_vec3().to_array(),
+                    max: bounds.max.as_vec3().to_array(),
+                    escape: 0,
+                    map: patch.map_offset as u32,
+                    dims: [patch.dims[0], patch.dims[1], patch.dims[2], 0],
+                }
+            })
+            .collect();
+        let tree = detail_nodes(&mut leaves);
+        self.queue.write_buffer(
+            &self.detail_map_buffer,
+            (offset * size_of::<u32>()) as u64,
+            bytemuck::cast_slice(&detail.map()[offset..]),
+        );
+        self.queue
+            .write_buffer(&self.detail_tree_buffer, 0, bytemuck::cast_slice(&tree));
+        self.detail_nodes = tree.len();
+        self.live_detail_slots += slots;
+        self.detail_slots += slots;
+        self.stats.detail_slots = self.detail_slots;
+        self.stats.detail_patches = detail.patch_count();
+        self.refresh_stream_stats();
+        Ok(DetailGrowthStep::Published(slots))
     }
 
     /// Bake the retained fine-patch layout with the revision's active lists.
