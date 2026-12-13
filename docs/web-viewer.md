@@ -61,7 +61,7 @@ its current radius and smoothness.
 | Shift / Ctrl | 4× / 0.25× fly speed |
 | Tap Shift / press B | Shoot a ball |
 | R / G | Reset camera / frame the scene |
-| V | Cycle debug views (shaded, depth, normal, steps, hit, SDF, level, updates, shadow) |
+| V | Cycle debug views (shaded, depth, normal, steps, hit, SDF, level, updates, shadow, brick residency) |
 | H | Show or hide the HUD, controls, and help |
 | F | Capture the pointer for first-person look (press F again or Esc to release) |
 | C | Toggle walking with gravity and distance-field footing |
@@ -103,7 +103,7 @@ Useful for sharing a view and for captures:
 ?scene=cake_world|cake_world_mesh|three_uprights|mesh_csg|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
 &quality=540|720|900|1080                                     default: 720
 &pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave         world camera pose
-&debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow
+&debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow|bricks
 &normals=atlas|field  normal reconstruction (default: atlas)
 &shadows=0|1
 &stream=0|1        disable/enable camera-following updates

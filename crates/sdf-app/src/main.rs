@@ -2381,6 +2381,11 @@ impl State {
                                     "Streaming clipmap: new bricks change hue on each publication. Older updates dim to gray.",
                                 );
                             }
+                            if debug == DebugView::BrickResidency {
+                                response = response.on_hover_text(
+                                    "Teal shows pinned detail. Amber shows streamed bricks. Gray shows fixed or analytic geometry.",
+                                );
+                            }
                             if response.clicked() {
                                 self.render_needed = true;
                             }

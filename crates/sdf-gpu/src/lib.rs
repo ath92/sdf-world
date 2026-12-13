@@ -138,10 +138,13 @@ pub enum DebugView {
     BrickUpdates = 7,
     /// Clipmap-only: sun visibility from the single shadow ray.
     Shadow = 8,
+    /// Clipmap-only: draw brick boundaries and distinguish pinned detail,
+    /// camera-streamed levels, and fixed geometry.
+    BrickResidency = 9,
 }
 
 impl DebugView {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Shaded,
         Self::Depth,
         Self::Normal,
@@ -151,6 +154,7 @@ impl DebugView {
         Self::Level,
         Self::BrickUpdates,
         Self::Shadow,
+        Self::BrickResidency,
     ];
 
     pub fn as_u32(self) -> u32 {
@@ -168,6 +172,7 @@ impl DebugView {
             "level" | "levels" => Some(Self::Level),
             "updates" | "brick-updates" => Some(Self::BrickUpdates),
             "shadow" | "shadows" => Some(Self::Shadow),
+            "bricks" => Some(Self::BrickResidency),
             _ => None,
         }
     }
@@ -183,6 +188,7 @@ impl DebugView {
             Self::Level => "Clipmap level",
             Self::BrickUpdates => "Brick updates",
             Self::Shadow => "Sun shadow",
+            Self::BrickResidency => "Brick residency",
         }
     }
 }

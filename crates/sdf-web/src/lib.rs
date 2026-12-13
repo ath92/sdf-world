@@ -9,7 +9,7 @@
 //!   `scene=large_world|fbm_world|mesh_csg|cake_world_mesh|csg|golden:menger|example:...`
 //!   `quality=540|720|900|1080`
 //!   `pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave`
-//!   `debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow`
+//!   `debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow|bricks`
 //!   `shadows=0|1`
 
 #![cfg(target_arch = "wasm32")]
@@ -2214,6 +2214,9 @@ impl App {
         }
         self.refresh_smooth_toggle();
         self.refresh_pointer_hint();
+        self.hud
+            .brick_legend
+            .set_hidden(self.debug != DebugView::BrickResidency);
         let pipe_mode = self.edit_tool == EditTool::CutPipe;
         let brush_note = if pipe_mode {
             String::new()
@@ -2554,6 +2557,7 @@ struct Hud {
     smoothness: HtmlInputElement,
     smooth_value: HtmlElement,
     smooth_toggle: HtmlElement,
+    brick_legend: HtmlElement,
     pointer_free: HtmlElement,
     pointer_captured: HtmlElement,
     undo: HtmlElement,
@@ -2595,6 +2599,7 @@ impl Hud {
             smoothness: element(document, "smoothness")?,
             smooth_value: element(document, "smooth-value")?,
             smooth_toggle: element(document, "smooth-toggle-text")?,
+            brick_legend: element(document, "brick-legend")?,
             pointer_free: element(document, "pointer-free")?,
             pointer_captured: element(document, "pointer-captured")?,
             undo: element(document, "undo")?,

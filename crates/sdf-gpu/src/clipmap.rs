@@ -191,7 +191,7 @@ struct ClipTraceParams {
     step_scale: [f32; 4],
     focus: [f32; 4],
     detail: [f32; 4],
-    /// Latest brick publication, fade table offset and duration, then padding.
+    /// Latest brick publication, fade table offset and duration, moving level count.
     debug_info: [u32; 4],
     /// `[shadows enabled, max distance, bias scale, coarse fade voxel]`.
     shadow: [f32; 4],
@@ -5402,7 +5402,9 @@ impl ClipmapRenderer {
                 self.brick_update_number,
                 self.stats.atlas_capacity as u32,
                 fade_frames,
-                0,
+                self.stream
+                    .as_ref()
+                    .map_or(0, |stream| stream.clipmap().config().levels),
             ],
             shadow: [
                 if self.shadows.enabled { 1.0 } else { 0.0 },

@@ -201,3 +201,64 @@ fn gpu_an_eye_outside_the_fine_cube_hits_the_near_coarse_occluder_first() {
         "near box must occlude distant fine sphere"
     );
 }
+
+#[test]
+fn gpu_residency_view_distinguishes_pinned_and_moving_bricks_at_the_same_resolution() {
+    let ctx = GpuContext::new().unwrap();
+    let left = Node::translate(-Vec3::X, Node::cuboid(Vec3::splat(0.45)));
+    let right = Node::translate(Vec3::X, Node::cuboid(Vec3::splat(0.45)));
+    let bounds = left.aabb();
+    let scene = Node::union([left, right]);
+    let camera = Camera::new(
+        Vec3::new(0.0, 0.0, 6.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        40_f64.to_radians(),
+    );
+    let settings = RenderSettings {
+        width: 128,
+        height: 64,
+        max_steps: 128,
+        epsilon: 0.001,
+        max_distance: 30.0,
+    };
+    let config = ClipmapRenderConfig {
+        width: 128,
+        height: 64,
+        atlas_side: 320,
+        ..Default::default()
+    };
+    let coverage = ClipmapConfig {
+        levels: 2,
+        coverage: Coverage::Ring,
+        ..Default::default()
+    };
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(coverage, Vec3::ZERO).unwrap(),
+        config.atlas_capacity(),
+    )
+    .unwrap();
+    let renderer = ClipmapRenderer::new_refined(
+        ctx.device(),
+        ctx.queue(),
+        &scene,
+        plan,
+        config,
+        &[bounds],
+        true,
+    )
+    .unwrap();
+    renderer
+        .render(&camera, &settings, DebugView::BrickResidency)
+        .unwrap();
+    let frame = renderer.read_frame().unwrap();
+    let [rp, gp, bp] = frame.image.pixel(48, 32);
+    let [rs, gs, bs] = frame.image.pixel(80, 32);
+    assert!(gp > rp && bp > rp, "pinned surface should render in teal");
+    assert!(
+        rs > gs && gs > bs,
+        "streamed surface should render in amber"
+    );
+    assert_eq!(frame.image.pixel(64, 32), [0, 0, 0]);
+}

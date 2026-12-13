@@ -25,7 +25,7 @@ struct TraceParams {
     step_scale: vec4<f32>,
     focus: vec4<f32>,
     detail: vec4<f32>,
-    // Latest brick publication, fade table offset and duration, 0.
+    // Latest brick publication, fade table offset and duration, moving level count.
     debug_info: vec4<u32>,
     // x = shadows enabled, y = max distance, z = bias scale, w = coarse fade voxel.
     shadow: vec4<f32>,
@@ -62,6 +62,7 @@ struct Hit {
     /// Owning level's voxel size (desc.cell.y), for shadow bias and LOD policy.
     voxel: f32,
     actor_weight: f32,
+    pinned_detail: bool,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -373,11 +374,11 @@ fn lossy_hit(
     let p = ro + rd * t;
     let field = sample_normal_brick(p, desc, cell, slot, m.scale);
     let level = select(desc.info.y, ACTOR_LEVEL_BASE, field.actor_weight == 1.0);
-    return Hit(true, t, p, field.normal, steps, field.d, level, slot, desc.cell.y, field.actor_weight);
+    return Hit(true, t, p, field.normal, steps, field.d, level, slot, desc.cell.y, field.actor_weight, false);
 }
 
 fn miss(steps: u32) -> Hit {
-    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u, EMPTY, 0.0, 0.0);
+    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u, EMPTY, 0.0, 0.0, false);
 }
 
 fn march_brick(
@@ -648,6 +649,7 @@ fn trace_detail(ro: vec3<f32>, rd: vec3<f32>, node: DetailNode, lo: f32, hi: f32
             (*counters).x++;
             var hit = march_brick(ro, rd, desc, vec3<u32>(cell), slot, brick_meta[slot], t, end, &steps, counters);
             if (hit.hit) {
+                hit.pinned_detail = true;
                 if (PINNED_FLOOR || PINNED_MID_START > 0.0) { hit.level = 31u; }
                 return hit;
             }
@@ -979,7 +981,7 @@ fn trace_terrain_bounded(
         if (!cut || exit >= limit) { return miss(0u); }
         let p = ro + rd * exit;
         if (pipe_scene_distance(p) <= 0.0) {
-            return Hit(true, exit, p, pipe_normal(p), 1u, 0.0, 0u, EMPTY, 0.0, 0.0);
+            return Hit(true, exit, p, pipe_normal(p), 1u, 0.0, 0u, EMPTY, 0.0, 0.0, false);
         }
         begin = exit;
         end = limit;
@@ -1020,7 +1022,7 @@ fn trace_actors(ro: vec3<f32>, rd: vec3<f32>, limit: f32) -> Hit {
             nearest = t;
             let p = ro + rd * t;
             result = Hit(true, t, p, normalize(p - sphere.xyz), 1u, 0.0,
-                ACTOR_LEVEL_BASE + index, EMPTY, 0.0, 1.0);
+                ACTOR_LEVEL_BASE + index, EMPTY, 0.0, 1.0, false);
         }
     }
     return result;
@@ -1264,6 +1266,40 @@ fn brick_update_color(hit: Hit) -> vec3<f32> {
     return color * (0.55 + 0.45 * max(dot(hit.normal, params.light.xyz), 0.0));
 }
 
+fn brick_residency_color(hit: Hit) -> vec3<f32> {
+    let fixed_color = vec3<f32>(0.18, 0.26, 0.34);
+    let light = 0.72 + 0.28 * max(dot(hit.normal, params.light.xyz), 0.0);
+    if (hit.slot == EMPTY) {
+        return fixed_color * light;
+    }
+    var color = fixed_color;
+    var origin = -params.focus.xyz;
+    var size = params.detail.x;
+    if (hit.pinned_detail) {
+        color = vec3<f32>(0.04, 0.74, 0.60);
+    } else if (hit.level < params.atlas_info.z) {
+        origin = levels[hit.level].origin_extent.xyz;
+        size = levels[hit.level].cell.x;
+        if (hit.level < params.debug_info.w) {
+            color = vec3<f32>(1.0, 0.45, 0.065);
+        }
+    } else {
+        return fixed_color * light;
+    }
+
+    // Draw the owning lattice at the hit. Ignore the grid plane parallel to
+    // a flat surface and fade the pattern before bricks become subpixel.
+    let g = (hit.p - origin) / size;
+    let f = fract(g);
+    let edge = select(vec3<f32>(1.0), min(f, 1.0 - f), abs(hit.normal) < vec3<f32>(0.95));
+    let pixel = 2.0 * hit.t * params.misc.x / (f32(params.resolution.y) * size);
+    let width = clamp(pixel, 0.008, 0.15);
+    let grid = 1.0 - smoothstep(0.35 * width, 1.25 * width, min(edge.x, min(edge.y, edge.z)));
+    let checker = fract(dot(floor(g), vec3<f32>(0.5))) * 2.0;
+    let pattern = (0.32 * grid + 0.14 * checker) * (1.0 - smoothstep(0.12, 0.5, pixel));
+    return color * light * (1.0 - pattern);
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = params.resolution.xy;
@@ -1312,12 +1348,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         } else if (debug == 8u) {
             color = vec3<f32>(sun_visibility(hit));
+        } else if (debug == 9u) {
+            color = brick_residency_color(hit);
         } else {
             color = level_color(hit.level) * (0.35 + 0.65 * max(hit.normal.y, 0.0));
         }
     } else if (debug == 0u) {
         color = daylight_sky(dir);
-    } else if (debug == 4u || debug == 6u || debug == 7u || debug == 8u) {
+    } else if (debug == 4u || debug == 6u || debug == 7u || debug == 8u || debug == 9u) {
         color = vec3<f32>(0.0);
     } else {
         color = debug_background(dir);
