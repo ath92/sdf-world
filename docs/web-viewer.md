@@ -73,6 +73,7 @@ its current radius and smoothness.
 | Left press / hold with a sphere brush | Stamp one sphere / paint repeated stamps |
 | K | Toggle the live Cut pipe, which extends 8 m ahead of the camera. |
 | X | Swap add ↔ cut (or smooth union ↔ smooth subtract) |
+| U | Toggle between Smooth union and Smooth subtract |
 | Z | Undo the last authored edit |
 | 1–9 | Brush radius presets: 0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00, 4.00 m |
 | `[` / `]` | Shrink / grow the brush radius (0.05–8 m) |

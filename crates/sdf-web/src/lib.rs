@@ -343,6 +343,13 @@ impl EditTool {
             Self::Off | Self::CutPipe => Self::Cut,
         }
     }
+
+    fn smooth_toggle_target(self) -> Self {
+        match self {
+            Self::Add | Self::SmoothAdd => Self::SmoothCut,
+            _ => Self::SmoothAdd,
+        }
+    }
 }
 
 struct BrushStamp {
@@ -402,7 +409,6 @@ struct App {
     edit_tool: EditTool,
     last_edit_tool: EditTool,
     tool_before_cut_pipe: EditTool,
-    tool_before_smooth_union: EditTool,
     brush: f64,
     smoothness: f64,
     next_spray: Option<Instant>,
@@ -529,7 +535,6 @@ impl App {
             edit_tool: EditTool::SmoothCut,
             last_edit_tool: EditTool::SmoothCut,
             tool_before_cut_pipe: EditTool::Off,
-            tool_before_smooth_union: EditTool::SmoothCut,
             brush: 0.5,
             smoothness: 0.8,
             next_spray: None,
@@ -700,13 +705,8 @@ impl App {
             };
             self.set_edit_tool(next);
         }
-        if frame.smooth_union_toggle {
-            let next = if self.edit_tool == EditTool::SmoothAdd {
-                self.tool_before_smooth_union
-            } else {
-                EditTool::SmoothAdd
-            };
-            self.set_edit_tool(next);
+        if frame.smooth_brush_toggle {
+            self.set_edit_tool(self.edit_tool.smooth_toggle_target());
         }
         if frame.shoot {
             self.fire_shot(frame.cursor);
@@ -1270,16 +1270,9 @@ impl App {
     }
 
     fn refresh_smooth_toggle(&self) {
-        let target = if self.edit_tool == EditTool::SmoothAdd {
-            self.tool_before_smooth_union
-        } else {
-            EditTool::SmoothAdd
-        };
-        let label = match target {
-            EditTool::Cut | EditTool::SmoothCut => "Toggle subtract",
-            _ => "Toggle add",
-        };
-        self.hud.smooth_toggle.set_inner_text(label);
+        self.hud
+            .smooth_toggle
+            .set_inner_text(self.edit_tool.smooth_toggle_target().label());
     }
 
     fn fire_shot(&mut self, cursor: Option<(f64, f64)>) {
@@ -1324,16 +1317,8 @@ impl App {
             }
             self.last_edit_tool = tool;
         }
-        let previous_brush = if self.edit_tool == EditTool::CutPipe {
-            self.tool_before_cut_pipe
-        } else {
-            self.edit_tool
-        };
         if tool == EditTool::CutPipe && self.edit_tool != EditTool::CutPipe {
             self.tool_before_cut_pipe = self.edit_tool;
-        }
-        if tool == EditTool::SmoothAdd && previous_brush != EditTool::SmoothAdd {
-            self.tool_before_smooth_union = previous_brush;
         }
         if tool != self.edit_tool {
             self.next_spray = None;
