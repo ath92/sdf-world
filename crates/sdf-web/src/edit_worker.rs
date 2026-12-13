@@ -267,13 +267,30 @@ fn encode_request(request: EditPlanRequest, generated: usize) -> Result<Vec<f64>
     if revision.number > MAX_SAFE_REVISION {
         return Err("revision exceeds wire range");
     }
+    let suffix = revision
+        .list
+        .edits()
+        .get(generated..)
+        .ok_or("invalid generated scene prefix")?;
     let mut data = vec![
         revision.number as f64,
         generated as f64,
         revision.base_len as f64,
         f64::from(request.alias_duplicates),
+        suffix.len() as f64,
     ];
-    encode_brush_suffix(&revision.list, generated, &mut data)?;
+    for edit in suffix {
+        let (center, radius) =
+            sphere(&edit.node).ok_or("edit worker supports translated spheres")?;
+        data.extend([
+            f64::from(edit.op.kind()),
+            edit.op.blend(),
+            center.x,
+            center.y,
+            center.z,
+            radius,
+        ]);
+    }
     data.push(request.targets.len() as f64);
     for (level, domain, cells) in request.targets {
         let origin = domain.origin();
@@ -290,88 +307,21 @@ fn encode_request(request: EditPlanRequest, generated: usize) -> Result<Vec<f64>
     Ok(data)
 }
 
-/// Shared wire representation used by the edit planner and detail checker.
-pub fn encode_brush_suffix(
-    list: &EditList,
-    generated: usize,
-    data: &mut Vec<f64>,
-) -> Result<(), &'static str> {
-    let suffix = list
-        .edits()
-        .get(generated..)
-        .ok_or("invalid generated scene prefix")?;
-    data.push(suffix.len() as f64);
-    for edit in suffix {
-        let (center, primitive) = brush_primitive(&edit.node)
-            .ok_or("edit worker supports translated spheres and boxes")?;
-        data.extend([
-            f64::from(edit.op.kind()),
-            edit.op.blend(),
-            center.x,
-            center.y,
-            center.z,
-        ]);
-        match primitive {
-            Primitive::Sphere { radius } => data.extend([0.0, *radius]),
-            Primitive::RoundedBox {
-                half_extents,
-                rounding,
-            } if *rounding == 0.0 => {
-                data.push(1.0);
-                data.extend(half_extents.to_array());
-            }
-            _ => return Err("unsupported brush primitive"),
-        }
-    }
-    Ok(())
-}
-
-pub fn replay_brush_suffix(base: &EditList, words: &[f64]) -> Result<EditList, &'static str> {
-    let mut words = Words(words);
-    let list = decode_brush_suffix(&mut words, base)?;
-    if !words.0.is_empty() {
-        return Err("extra brush edit data");
-    }
-    Ok(list)
-}
-
-fn brush_primitive(node: &Node) -> Option<(Vec3, &Primitive)> {
+fn sphere(node: &Node) -> Option<(Vec3, f64)> {
     match node {
-        Node::Primitive(primitive) => Some((Vec3::ZERO, primitive)),
+        Node::Primitive(Primitive::Sphere { radius }) => Some((Vec3::ZERO, *radius)),
         Node::Transform { transform, child }
             if *transform == Transform::from_translation(transform.translation) =>
         {
             match child.as_ref() {
-                Node::Primitive(primitive) => Some((transform.translation, primitive)),
+                Node::Primitive(Primitive::Sphere { radius }) => {
+                    Some((transform.translation, *radius))
+                }
                 _ => None,
             }
         }
         _ => None,
     }
-}
-
-fn decode_brush_suffix(values: &mut Words<'_>, base: &EditList) -> Result<EditList, &'static str> {
-    let count = values.count()?;
-    let mut list = base.clone();
-    for _ in 0..count {
-        let kind = values.count()?;
-        let k = values.number()?;
-        let center = values.vec3()?;
-        let node = match values.count()? {
-            0 => Node::sphere(values.number()?),
-            1 => Node::cuboid(values.vec3()?),
-            _ => return Err("unsupported brush primitive"),
-        };
-        let op = match kind {
-            0 => EditOp::Union,
-            1 => EditOp::Subtract,
-            3 => EditOp::SmoothUnion { k },
-            4 => EditOp::SmoothSubtract { k },
-            _ => return Err("unsupported brush operator"),
-        };
-        list.push(op, Node::translate(center, node));
-    }
-    Ok(list)
 }
 
 fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'static str> {
@@ -380,12 +330,25 @@ fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'
     let generated = values.count()?;
     let base_len = values.count()?;
     let alias_duplicates = values.number()? != 0.0;
-    if generated != base.len() {
+    let count = values.count()?;
+    if generated != base.len() || !(generated..=generated.saturating_add(count)).contains(&base_len)
+    {
         return Err("worker scene prefix differs from the viewer");
     }
-    let list = decode_brush_suffix(&mut values, base)?;
-    if !(generated..=list.len()).contains(&base_len) {
-        return Err("worker scene prefix differs from the viewer");
+    let mut list = base.clone();
+    for _ in 0..count {
+        let kind = values.count()?;
+        let k = values.number()?;
+        let center = values.vec3()?;
+        let radius = values.number()?;
+        let op = match kind {
+            0 => EditOp::Union,
+            1 => EditOp::Subtract,
+            3 => EditOp::SmoothUnion { k },
+            4 => EditOp::SmoothSubtract { k },
+            _ => return Err("unsupported brush operator"),
+        };
+        list.push(op, Node::translate(center, Node::sphere(radius)));
     }
     let count = values.count()?;
     let targets = (0..count)

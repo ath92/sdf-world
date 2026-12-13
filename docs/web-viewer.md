@@ -73,7 +73,6 @@ its current radius and smoothness.
 | Left press / hold with a sphere brush | Stamp one sphere / paint repeated stamps |
 | K | Toggle the live Cut pipe, which extends 8 m ahead of the camera. |
 | X | Swap add ↔ cut (or smooth union ↔ smooth subtract) |
-| J | Switch between Add thin wall and the last sphere brush |
 | Z | Undo the last authored edit |
 | 1–9 | Brush radius presets: 0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00, 4.00 m |
 | `[` / `]` | Shrink / grow the brush radius (0.05–8 m) |
@@ -185,53 +184,6 @@ outer level. Scroll back in flight to see the housing's detail change and
 press **R** to return with the edit intact. Add `&debug=level&pose=lod1`,
 `lod2`, or `lod3` for bookmarked coarse views of a fresh scene.
 
-### Automatic detail in Cake World
-
-Add `&detail=auto` to either `cake_world` or `cake_world_mesh` with streaming
-enabled. A Web Worker groups nearby compact features from the authored edit
-list and compares the full scene in those regions at L2 and L3. The housing
-gets the L1/L2 comparison to preserve its thinner walls. Overlapping candidate
-regions share scratch bakes.
-
-The viewer ranks regions by unmatched surface crossings and distance from
-the opening camera. It selects up to 12 regions within 16,384 L0 atlas
-slots, with separate stream headroom. It keeps the chosen regions pinned as
-the camera moves and publishes their edits with the ordinary clipmap.
-Camera-only clipmap promotions can fade where the two levels match a
-surface. The discovery results are cached for each Cake World variant
-during the browser session.
-
-In `cake_world_mesh`, an edit outside the pinned regions first publishes to
-the regular clipmap. A worker then compares L1/L2 and L2/L3 around the edit.
-When it finds unmatched crossings, the viewer bakes the patch at L0 in
-32-brick batches and publishes it together with its map. Queued edits take
-priority, and superseded patch work is checked again against the new
-revision. Further edits and undo rebake patches already published.
-Live promotion allows up to 2,048 new atlas slots and 512 per patch, and
-checks edit bounds up to 4 m across. Add `&detail_edits=0` for the
-startup-patch-only control.
-
-In headless Chrome 159 at 720p, discovery took 670 ms in Cake World and
-743 ms in Cake World Mesh in matched sample runs. The viewer selected
-regions around the gingerbread houses in both scenes and pinned 10,737 and
-14,591 bricks respectively. On the plain Cake World overview, GPU trace
-p95 rose from 12.0 to 13.0 ms and canvas submission p95 stayed at 18.2 ms.
-For the mesh close-up, canvas submission p95 rose from 18.6 to 33.0 ms in
-the matched pair. Camera sweeps stayed around 18–19 ms. The 0.55 m housing cut
-took 37 ms to submit with automatic detail and 33 ms in the baseline. The
-pinned view kept the back wall visible through the cut on the far view.
-Returning and undoing the cut passed in both modes.
-
-A 0.15 m cut in the frosting triggered a 49-brick live patch. In four matched
-Chrome 159 trials at 720p, median stamp-to-canvas submission was 45 ms with
-startup patches alone and 43 ms with live discovery. The median of the
-submission-gap p95 values around the cut was 67 ms and 58 ms respectively.
-The live patch reached a canvas submission 190–224 ms after the original
-edit. At 540p, three matched trials gave a 36 ms submission-gap p95 in both
-modes when rounded to the nearest millisecond. In a separate run, a second
-cut in the new patch rebaked 18 fine bricks, and undo reached the canvas.
-The measurements are local Chrome runs. Frame pacing varied at 720p.
-
 ### Thin-wall and sparse-asset comparison
 
 These scenes share the same triangulated housing, block, camera route, and five
@@ -326,17 +278,6 @@ pick a mode (hard add/cut or a smooth union/subtract), set the brush radius and
 smoothness, click or hold on a surface to stamp, and undo it. Edits go through the ordered
 `EditSession`, freeze a revision, and publish through the clipmap stream, so they
 bake only the bricks the edit can touch.
-
-For a repeatable LOD test in Cake World Mesh, choose **Edit → Add thin wall**
-or open the viewer with `?scene=cake_world_mesh&detail=auto&tool=wall`.
-Click flat ground away from the housing to place one upright panel. The
-default brush makes a 1 m by 1 m wall, 8 cm thick. The Brush control changes
-its width and height together, up to 3 m, and the panel faces along the
-nearest world axis. When L2 has roughly 14 cm spacing, placement snaps the
-wall between two L2 sample planes. Zoom away from the panel to see whether
-it stays visible. Press **J** to switch between the wall and your last sphere
-brush, or **U** to go straight from the wall to **Cut sphere**. Use `&detail_edits=0` for the startup-patch-only control and **Z**
-to undo.
 
 ![Smooth union stamp with the edit-mode panel](../artifacts/web_edit.png)
 
