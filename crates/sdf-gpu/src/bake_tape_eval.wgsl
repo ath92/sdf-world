@@ -61,6 +61,12 @@ fn eval_tape_range(
                     u32(pruned_consts[const_offset + base + 4u] + 0.5),
                 );
             }
+            case 19u: {
+                regs[dst] = sample_pruned_consts(
+                    vec3<f32>(regs[a], regs[b], regs[imm >> 16u]),
+                    const_offset + (imm & 0xFFFFu),
+                );
+            }
             default: {}
         }
     }
@@ -118,6 +124,12 @@ fn eval_tape_range_small(
                     pruned_consts[const_offset + base + 2u],
                     u32(pruned_consts[const_offset + base + 3u] + 0.5),
                     u32(pruned_consts[const_offset + base + 4u] + 0.5),
+                );
+            }
+            case 19u: {
+                regs[dst] = sample_pruned_consts(
+                    vec3<f32>(regs[a], regs[b], regs[imm >> 16u]),
+                    const_offset + (imm & 0xFFFFu),
                 );
             }
             default: {}

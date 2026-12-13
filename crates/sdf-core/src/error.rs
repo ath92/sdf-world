@@ -26,6 +26,7 @@ pub enum SceneError {
     RepeatCount([u32; 3]),
     RepeatBounds(Vec3),
     FbmTerrain(&'static str),
+    SampledField(&'static str),
     EmptyCsg(&'static str),
     TooDeep(usize),
 }
@@ -85,6 +86,7 @@ impl fmt::Display for SceneError {
                 )
             }
             Self::FbmTerrain(reason) => write!(f, "invalid fBM terrain: {reason}"),
+            Self::SampledField(reason) => write!(f, "invalid sampled field: {reason}"),
             Self::EmptyCsg(op) => write!(f, "{op} needs at least one child"),
             Self::TooDeep(depth) => write!(f, "scene nesting exceeds the {depth}-level limit"),
         }

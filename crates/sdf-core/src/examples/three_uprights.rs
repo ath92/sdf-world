@@ -231,15 +231,18 @@ fn arcade(atrium: &mut Atrium) {
         opening(-0.4, 0.11, 2.96, -6.13, 1.63, 0.55),
     );
     atrium.add(Node::difference(return_wall, return_arch), STONE);
-    for x in [-6.19, -2.28, 2.26, 6.28] {
+    // The arcade pier positions are laid out in centimeters.
+    let pier_back_z = -628.0 / 100.0;
+    for x_cm in [-619, -228, 226, 628] {
+        let x = f64::from(x_cm) / 100.0;
         atrium.block(
-            Vec3::new(x - 0.16, 0.65, -6.28),
+            Vec3::new(x - 0.16, 0.65, pier_back_z),
             Vec3::new(x + 0.16, 5.82, -5.99),
             STONE,
         );
         for y in [0.83, 2.50, 5.65] {
             atrium.block(
-                Vec3::new(x - 0.23, y - 0.09, -6.28),
+                Vec3::new(x - 0.23, y - 0.09, pier_back_z),
                 Vec3::new(x + 0.23, y + 0.09, -5.90),
                 LIGHT_STONE,
             );

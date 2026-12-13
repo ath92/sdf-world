@@ -150,6 +150,12 @@ impl Node {
                         tag(hash, u64::from(axis));
                         f(hash, half_width);
                     }
+                    Primitive::SampledField(field) => {
+                        tag(hash, 19);
+                        for part in field.identity() {
+                            tag(hash, part);
+                        }
+                    }
                     Primitive::FbmTerrain(terrain) => {
                         tag(hash, 7);
                         f(hash, terrain.half_width);

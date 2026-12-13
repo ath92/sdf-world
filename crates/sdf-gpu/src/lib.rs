@@ -31,6 +31,19 @@ pub use clipmap::{
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
 
+// WGSL storage arrays cannot be passed to ordinary functions in portable WebGPU.
+fn sampled_field_shader(source: &str, constant_buffers: &[&str]) -> String {
+    let mut result = String::from(source);
+    // Clipmap entry points set this to their world voxel spacing. The other
+    // interpreters evaluate the finest available asset level.
+    result.push_str("\nvar<private> asset_sample_spacing: f32;\n");
+    for buffer in constant_buffers {
+        result.push('\n');
+        result.push_str(&include_str!("sampled_field.wgsl").replace("FIELD_DATA", buffer));
+    }
+    result
+}
+
 const CAMERA_FILL_STRENGTH: f32 = 0.45;
 use material::MaterialBuffer;
 
@@ -125,10 +138,13 @@ pub enum DebugView {
     BrickUpdates = 7,
     /// Clipmap-only: sun visibility from the single shadow ray.
     Shadow = 8,
+    /// Clipmap-only: draw brick boundaries and distinguish pinned detail,
+    /// camera-streamed levels, and fixed geometry.
+    BrickResidency = 9,
 }
 
 impl DebugView {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Shaded,
         Self::Depth,
         Self::Normal,
@@ -138,6 +154,7 @@ impl DebugView {
         Self::Level,
         Self::BrickUpdates,
         Self::Shadow,
+        Self::BrickResidency,
     ];
 
     pub fn as_u32(self) -> u32 {
@@ -155,6 +172,7 @@ impl DebugView {
             "level" | "levels" => Some(Self::Level),
             "updates" | "brick-updates" => Some(Self::BrickUpdates),
             "shadow" | "shadows" => Some(Self::Shadow),
+            "bricks" => Some(Self::BrickResidency),
             _ => None,
         }
     }
@@ -170,6 +188,7 @@ impl DebugView {
             Self::Level => "Clipmap level",
             Self::BrickUpdates => "Brick updates",
             Self::Shadow => "Sun shadow",
+            Self::BrickResidency => "Brick residency",
         }
     }
 }
@@ -223,7 +242,7 @@ impl GpuTeacher {
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-teacher"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
+            source: wgpu::ShaderSource::Wgsl(sampled_field_shader(source, &["constants"]).into()),
         });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

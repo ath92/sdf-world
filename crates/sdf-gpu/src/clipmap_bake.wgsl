@@ -198,6 +198,7 @@ fn main(
     }
 
     let frame = brick_frame(cell);
+    asset_sample_spacing = frame.h;
     let tx = lid.x;
     let ty = lid.y;
     let tz = lid.z;
@@ -317,6 +318,7 @@ fn gpu_main(
     let ref_first = gpu_jobs[base + 2u];
     let ref_count = gpu_jobs[base + 3u];
     let frame = brick_frame(cell);
+    asset_sample_spacing = frame.h;
     let tx = lid.x;
     let ty = lid.y;
     let tz = lid.z;

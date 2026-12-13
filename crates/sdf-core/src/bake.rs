@@ -414,9 +414,10 @@ pub fn field_bounds(
     };
     if active
         .iter()
-        .any(|&id| contains_repeat(&list.edits()[id as usize].node))
+        .any(|&id| requires_interval_only(&list.edits()[id as usize].node))
     {
-        // A wrapped asymmetric field can jump at a cell boundary.
+        // Wrapped fields can jump at cell boundaries. Asset LODs can differ
+        // from the canonical field sampled by fold_active.
         return folded;
     }
 
@@ -470,21 +471,24 @@ fn is_fbm_terrain(node: &Node) -> bool {
     }
 }
 
-fn contains_repeat(node: &Node) -> bool {
+fn requires_interval_only(node: &Node) -> bool {
     match node {
+        Node::Primitive(crate::Primitive::SampledField(field)) => field.has_multiple_levels(),
         Node::Primitive(_) => false,
         Node::Repeat { .. } | Node::RepeatMod { .. } => true,
         Node::Transform { child, .. }
         | Node::ScaleExact { child, .. }
         | Node::Offset { child, .. }
-        | Node::Shell { child, .. } => contains_repeat(child),
+        | Node::Shell { child, .. } => requires_interval_only(child),
         Node::Union(children) | Node::Intersection(children) => {
-            children.iter().any(contains_repeat)
+            children.iter().any(requires_interval_only)
         }
         Node::Difference { a, b }
         | Node::SmoothUnion { a, b, .. }
         | Node::SmoothIntersection { a, b, .. }
-        | Node::SmoothDifference { a, b, .. } => contains_repeat(a) || contains_repeat(b),
+        | Node::SmoothDifference { a, b, .. } => {
+            requires_interval_only(a) || requires_interval_only(b)
+        }
     }
 }
 

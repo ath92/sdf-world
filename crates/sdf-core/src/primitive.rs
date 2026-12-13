@@ -265,7 +265,7 @@ fn box_interval(domain: &Aabb, centre: Vec3, half: Vec3) -> (f64, f64) {
     (nearest(near), nearest(far))
 }
 
-/// A closed-form SDF primitive in its own local space.
+/// An SDF primitive in its own local space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Primitive {
     Sphere {
@@ -300,6 +300,7 @@ pub enum Primitive {
     /// tapes store it as one instruction with a six-constant parameter block, so
     /// the CPU evaluator and every WGSL interpreter agree on the field.
     FbmTerrain(FbmTerrain),
+    SampledField(crate::sampled_field::SampledField),
 }
 
 impl Primitive {
@@ -373,6 +374,7 @@ impl Primitive {
             Self::Plane { normal, offset } => p.dot(normal) - offset,
             Self::Slab { axis, half_width } => p[axis as usize].abs() - half_width,
             Self::FbmTerrain(terrain) => terrain.eval(p),
+            Self::SampledField(field) => field.eval(p),
         }
     }
 
@@ -391,6 +393,7 @@ impl Primitive {
                 Aabb::from_center_half(Vec3::ZERO, Vec3::new(r, minor, r))
             }
             Self::Plane { .. } => Aabb::infinite(),
+            Self::SampledField(field) => field.aabb(),
             Self::Slab { axis, half_width } => {
                 let mut half = Vec3::splat(f64::INFINITY);
                 half[axis as usize] = half_width;
@@ -409,13 +412,16 @@ impl Primitive {
         }
     }
 
-    /// All primitives are exact or conservative 1-Lipschitz fields.
+    /// Bound on the rate at which the field changes per unit of distance.
     ///
     /// The fBM construction is not a closed-form distance, but its measured
     /// gradient on the committed worlds peaks just below 1 (the smooth operators
     /// and the clamped layers keep it conservative enough for sphere tracing).
     pub fn lipschitz(&self) -> f64 {
-        1.0
+        match self {
+            Self::SampledField(_) => crate::sampled_field::LIPSCHITZ,
+            _ => 1.0,
+        }
     }
 
     pub fn validate(&self) -> Result<(), SceneError> {
@@ -483,6 +489,7 @@ impl Primitive {
                     return Err(SceneError::SlabWidth(half_width));
                 }
             }
+            Self::SampledField(_) => {}
             Self::FbmTerrain(terrain) => {
                 if !terrain.half_width.is_finite() || !terrain.depth.is_finite() {
                     return Err(SceneError::NonFinite("fBM terrain host extents"));

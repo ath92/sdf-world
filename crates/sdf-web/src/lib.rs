@@ -6,10 +6,10 @@
 //! product clipmap path; the teacher/brickmap debug backends stay native.
 //!
 //! Query parameters (also handy for captures):
-//!   `scene=large_world|fbm_world|csg|golden:menger|example:...`
+//!   `scene=large_world|fbm_world|mesh_csg|cake_world_mesh|csg|golden:menger|example:...`
 //!   `quality=540|720|900|1080`
 //!   `pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave`
-//!   `debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow`
+//!   `debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow|bricks`
 //!   `shadows=0|1`
 
 #![cfg(target_arch = "wasm32")]
@@ -19,6 +19,7 @@ mod camera;
 mod edit_worker;
 mod gpu;
 mod input;
+mod mesh_csg;
 mod perf;
 mod scenes;
 mod shooter;
@@ -342,6 +343,13 @@ impl EditTool {
             Self::Off | Self::CutPipe => Self::Cut,
         }
     }
+
+    fn smooth_toggle_target(self) -> Self {
+        match self {
+            Self::Add | Self::SmoothAdd => Self::SmoothCut,
+            _ => Self::SmoothAdd,
+        }
+    }
 }
 
 struct BrushStamp {
@@ -401,7 +409,6 @@ struct App {
     edit_tool: EditTool,
     last_edit_tool: EditTool,
     tool_before_cut_pipe: EditTool,
-    tool_before_smooth_union: EditTool,
     brush: f64,
     smoothness: f64,
     next_spray: Option<Instant>,
@@ -450,7 +457,7 @@ impl App {
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|speed| speed.is_finite() && *speed > 0.0)
             .unwrap_or(0.0);
-        let walking = autopilot == 0.0;
+        let walking = autopilot == 0.0 && !matches!(scene, SceneId::MeshCsg(_) | SceneId::CakeMesh);
         let input = Rc::new(RefCell::new(Input::new(walking)));
         web_sys::console::log_1(&JsValue::from_str("SDF World: press H to toggle the UI."));
 
@@ -528,7 +535,6 @@ impl App {
             edit_tool: EditTool::SmoothCut,
             last_edit_tool: EditTool::SmoothCut,
             tool_before_cut_pipe: EditTool::Off,
-            tool_before_smooth_union: EditTool::SmoothCut,
             brush: 0.5,
             smoothness: 0.8,
             next_spray: None,
@@ -699,13 +705,8 @@ impl App {
             };
             self.set_edit_tool(next);
         }
-        if frame.smooth_union_toggle {
-            let next = if self.edit_tool == EditTool::SmoothAdd {
-                self.tool_before_smooth_union
-            } else {
-                EditTool::SmoothAdd
-            };
-            self.set_edit_tool(next);
+        if frame.smooth_brush_toggle {
+            self.set_edit_tool(self.edit_tool.smooth_toggle_target());
         }
         if frame.shoot {
             self.fire_shot(frame.cursor);
@@ -1269,16 +1270,9 @@ impl App {
     }
 
     fn refresh_smooth_toggle(&self) {
-        let target = if self.edit_tool == EditTool::SmoothAdd {
-            self.tool_before_smooth_union
-        } else {
-            EditTool::SmoothAdd
-        };
-        let label = match target {
-            EditTool::Cut | EditTool::SmoothCut => "Toggle subtract",
-            _ => "Toggle add",
-        };
-        self.hud.smooth_toggle.set_inner_text(label);
+        self.hud
+            .smooth_toggle
+            .set_inner_text(self.edit_tool.smooth_toggle_target().label());
     }
 
     fn fire_shot(&mut self, cursor: Option<(f64, f64)>) {
@@ -1323,16 +1317,8 @@ impl App {
             }
             self.last_edit_tool = tool;
         }
-        let previous_brush = if self.edit_tool == EditTool::CutPipe {
-            self.tool_before_cut_pipe
-        } else {
-            self.edit_tool
-        };
         if tool == EditTool::CutPipe && self.edit_tool != EditTool::CutPipe {
             self.tool_before_cut_pipe = self.edit_tool;
-        }
-        if tool == EditTool::SmoothAdd && previous_brush != EditTool::SmoothAdd {
-            self.tool_before_smooth_union = previous_brush;
         }
         if tool != self.edit_tool {
             self.next_spray = None;
@@ -1608,7 +1594,7 @@ impl App {
             return;
         }
         let started = Instant::now();
-        let hit = trace_scene(&ray, |point| {
+        let hit = trace_scene(&ray, revision.lipschitz.max(1.0), |point| {
             self.pending_stamps
                 .iter()
                 .fold(revision.scene.eval(point), |acc, stamp| {
@@ -1842,7 +1828,7 @@ impl App {
             SceneId::Example(name) => name,
             _ => "",
         };
-        let cake_world = example == CAKE_WORLD_NAME;
+        let cake_world = example == CAKE_WORLD_NAME || scene == SceneId::CakeMesh;
         let three_uprights = example == three_uprights::NAME;
         let streaming = self.stream_enabled && (world.is_some() || cake_world);
         let walk_pose = example_walk_pose(example);
@@ -1855,7 +1841,10 @@ impl App {
                     .as_ref()
                     .and_then(|world| pick_pose(&world.poses, self.pose_name.as_deref()).copied())
             })
-            .or_else(|| example_pose(example));
+            .or_else(|| match scene {
+                SceneId::CakeMesh => Some(mesh_csg::cake_mesh_pose(self.pose_name.as_deref())),
+                _ => example_pose(example),
+            });
         let focus_eye = if scene_changed {
             walk_pose
                 .filter(|_| self.player.is_some())
@@ -1909,7 +1898,9 @@ impl App {
 
         // The generated terrain worlds need a 512³ atlas. Cake World fits in
         // the smaller atlas even with all six levels enabled.
-        let requested_atlas = if world.is_some() {
+        let requested_atlas = if let SceneId::MeshCsg(fixture) = scene {
+            fixture.atlas_side()
+        } else if world.is_some() {
             WORLD_ATLAS_SIDE
         } else {
             384
@@ -1988,7 +1979,11 @@ impl App {
                 &JsValue::from_bool(renderer.gpu_timers_enabled()),
             );
         }
-        let materials = example_materials(example);
+        let materials = match scene {
+            SceneId::CakeMesh => mesh_csg::cake_mesh_materials(),
+            SceneId::MeshCsg(_) => mesh_csg::materials(),
+            _ => example_materials(example),
+        };
         if !materials.is_empty() {
             renderer.set_materials(materials)?;
         }
@@ -2204,6 +2199,9 @@ impl App {
         }
         self.refresh_smooth_toggle();
         self.refresh_pointer_hint();
+        self.hud
+            .brick_legend
+            .set_hidden(self.debug != DebugView::BrickResidency);
         let pipe_mode = self.edit_tool == EditTool::CutPipe;
         let brush_note = if pipe_mode {
             String::new()
@@ -2299,18 +2297,24 @@ impl App {
 /// map round trip (seconds in headless Chrome). The authored scene is small
 /// enough to trace on the CPU, is exactly what an edit is applied to, and stays
 /// synchronous.
-fn trace_scene(ray: &sdf_core::Ray, field: impl Fn(Vec3) -> f64) -> Option<(f64, Vec3)> {
+fn trace_scene(
+    ray: &sdf_core::Ray,
+    lipschitz: f64,
+    field: impl Fn(Vec3) -> f64,
+) -> Option<(f64, Vec3)> {
     let mut t = 0.0;
     for _ in 0..256 {
         let point = ray.at(t);
-        let distance = field(point);
+        // Flight can put the eye inside a solid. Use the distance magnitude
+        // there so the ray advances to the first exit surface.
+        let distance = field(point).abs();
         if !distance.is_finite() {
             return None;
         }
-        if distance.abs() < 1e-3 {
+        if distance < 1e-3 {
             return Some((t, point));
         }
-        t += distance.max(1e-4);
+        t += (distance / lipschitz).max(1e-4);
         if t > 5000.0 {
             return None;
         }
@@ -2538,6 +2542,7 @@ struct Hud {
     smoothness: HtmlInputElement,
     smooth_value: HtmlElement,
     smooth_toggle: HtmlElement,
+    brick_legend: HtmlElement,
     pointer_free: HtmlElement,
     pointer_captured: HtmlElement,
     undo: HtmlElement,
@@ -2579,6 +2584,7 @@ impl Hud {
             smoothness: element(document, "smoothness")?,
             smooth_value: element(document, "smooth-value")?,
             smooth_toggle: element(document, "smooth-toggle-text")?,
+            brick_legend: element(document, "brick-legend")?,
             pointer_free: element(document, "pointer-free")?,
             pointer_captured: element(document, "pointer-captured")?,
             undo: element(document, "undo")?,

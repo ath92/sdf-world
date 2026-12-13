@@ -104,7 +104,7 @@ pub struct Input {
     pub shoot: bool,
     tap_shots: Vec<(f64, f64)>,
     pub cut_pipe_toggle: bool,
-    pub smooth_union_toggle: bool,
+    pub smooth_brush_toggle: bool,
     pub undo: bool,
     pub brush_minus: bool,
     pub brush_plus: bool,
@@ -431,7 +431,7 @@ impl Input {
             tap_shots: std::mem::take(&mut self.tap_shots),
             cursor: self.cursor,
             cut_pipe_toggle: std::mem::take(&mut self.cut_pipe_toggle),
-            smooth_union_toggle: std::mem::take(&mut self.smooth_union_toggle),
+            smooth_brush_toggle: std::mem::take(&mut self.smooth_brush_toggle),
             undo: std::mem::take(&mut self.undo),
             brush_minus: std::mem::take(&mut self.brush_minus),
             brush_plus: std::mem::take(&mut self.brush_plus),
@@ -478,7 +478,7 @@ pub struct FrameInput {
     pub tap_shots: Vec<(f64, f64)>,
     pub cursor: Option<(f64, f64)>,
     pub cut_pipe_toggle: bool,
-    pub smooth_union_toggle: bool,
+    pub smooth_brush_toggle: bool,
     pub undo: bool,
     pub brush_minus: bool,
     pub brush_plus: bool,
@@ -711,7 +711,7 @@ pub fn install(
                                 state.cut_pipe_toggle ^= true;
                             }
                             "KeyU" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {
-                                state.smooth_union_toggle ^= true;
+                                state.smooth_brush_toggle ^= true;
                             }
                             "KeyZ" => state.undo = true,
                             "KeyB" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {

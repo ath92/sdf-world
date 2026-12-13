@@ -378,6 +378,74 @@ fn gpu_baked_atlas_matches_the_teacher_at_brick_samples() {
 }
 
 #[test]
+fn gpu_clip_bake_uses_the_sparse_asset_level_for_its_world_spacing() {
+    let ctx = context();
+    let field = sdf_core::examples::mesh_csg::thin_sparse(0..3).unwrap();
+    let scene = Node::Primitive(sdf_core::Primitive::SampledField(field));
+    let list = EditList::new(scene.clone());
+    let index = EditIndex::build(&list);
+    // h = 40/448 at L0 and doubles at L1. The finest asset spacing is
+    // 0.0625 and the next is 0.125, so the two bakes use different grids.
+    let renderer = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::FullNested,
+        2,
+        40.0,
+        Vec3::ZERO,
+        64,
+        48,
+    );
+    let mut coarse_differences = 0;
+    for level in 0..2 {
+        let spacing = 40.0 * f64::from(1u32 << level) / f64::from(BRICK_GRID * 7);
+        let mut checked = 0;
+        for z in 28..36 {
+            for y in 28..36 {
+                for x in 28..36 {
+                    let Some(slot) = renderer.slot_of(level, (x, y, z)) else {
+                        continue;
+                    };
+                    let (samples, scale) = renderer.read_brick(slot).unwrap();
+                    let half = f64::from(scale) * 0.5;
+                    for k in 0..8 {
+                        for j in 0..8 {
+                            for i in 0..8 {
+                                let point = renderer
+                                    .sample_position(level, (x, y, z), (i, j, k))
+                                    .unwrap();
+                                let expected =
+                                    field.eval_for_spacing(point, spacing).clamp(-half, half);
+                                let decoded = (f64::from(samples[(k * 64 + j * 8 + i) as usize])
+                                    / 255.0
+                                    - 0.5)
+                                    * f64::from(scale);
+                                let tolerance = f64::from(scale) / 510.0 + 1e-4;
+                                assert!(
+                                    (decoded - expected).abs() <= tolerance,
+                                    "{point:?} L{level}: {decoded} vs {expected}"
+                                );
+                                if level == 1
+                                    && (expected - field.eval(point).clamp(-half, half)).abs()
+                                        > 0.02
+                                {
+                                    coarse_differences += 1;
+                                }
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 0, "L{level} had no sampled bricks");
+    }
+    assert!(coarse_differences > 10);
+}
+
+#[test]
 fn gpu_ring_and_full_nested_render_the_same_surface() {
     let ctx = context();
     let scene = compact_scene();

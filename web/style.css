@@ -292,6 +292,33 @@ button:hover {
   background: rgba(5, 7, 10, 0.72);
 }
 
+#brick-legend {
+  flex: 0 0 100%;
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-bottom: 5px;
+}
+
+#brick-legend span {
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(5, 7, 10, 0.86);
+}
+
+#brick-legend .brick-pinned {
+  color: #43decb;
+}
+
+#brick-legend .brick-streamed {
+  color: #ffb84c;
+}
+
+#brick-legend .brick-fixed {
+  color: #a4b8cb;
+}
+
 #shortcuts .shortcut-toggle,
 #touch-hint,
 #view[data-compact-controls] ~ #shortcuts .desktop-control,

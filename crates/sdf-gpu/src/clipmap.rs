@@ -191,7 +191,7 @@ struct ClipTraceParams {
     step_scale: [f32; 4],
     focus: [f32; 4],
     detail: [f32; 4],
-    /// Latest brick publication, fade table offset and duration, then padding.
+    /// Latest brick publication, fade table offset and duration, moving level count.
     debug_info: [u32; 4],
     /// `[shadows enabled, max distance, bias scale, coarse fade voxel]`.
     shadow: [f32; 4],
@@ -924,7 +924,9 @@ impl ClipmapRenderer {
         );
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-clipmap-bake"),
-            source: wgpu::ShaderSource::Wgsl(bake_source.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::sampled_field_shader(&bake_source, &["constants", "pruned_consts"]).into(),
+            ),
         });
         let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sdf-clipmap-bake-layout"),
@@ -5400,7 +5402,9 @@ impl ClipmapRenderer {
                 self.brick_update_number,
                 self.stats.atlas_capacity as u32,
                 fade_frames,
-                0,
+                self.stream
+                    .as_ref()
+                    .map_or(0, |stream| stream.clipmap().config().levels),
             ],
             shadow: [
                 if self.shadows.enabled { 1.0 } else { 0.0 },

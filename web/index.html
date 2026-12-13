@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="dark" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
-    <link rel="stylesheet" href="./style.css?v=18" />
+    <link rel="stylesheet" href="./style.css?v=20" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -86,6 +86,11 @@
     </div>
 
     <footer id="shortcuts">
+      <div id="brick-legend" aria-label="Brick residency legend" hidden>
+        <span class="brick-pinned">Pinned detail</span>
+        <span class="brick-streamed">LOD streaming</span>
+        <span class="brick-fixed">Fixed / analytic</span>
+      </div>
       <fieldset id="tap-mode" class="shortcut-toggle" aria-label="Tap action">
         <span aria-hidden="true">Tap</span>
         <label><input type="radio" name="tap-action" checked />Brush</label>
@@ -102,7 +107,7 @@
       <span id="pointer-captured" class="desktop-control" hidden><kbd>Esc</kbd> Show cursor</span>
       <span class="desktop-control edit-shortcut"><kbd>Tap Shift</kbd> to shoot</span>
       <span class="desktop-control edit-shortcut"><kbd>1-9</kbd> Brush size</span>
-      <span class="desktop-control edit-shortcut"><kbd>U</kbd> <span id="smooth-toggle-text">Toggle add</span></span>
+      <span class="desktop-control edit-shortcut"><kbd>U</kbd> <span id="smooth-toggle-text">smooth union</span></span>
       <span class="desktop-control edit-shortcut">
         <kbd>K</kbd> <span id="pipe-inactive">Cut pipe</span><span id="pipe-active">Cut pipe active</span>
       </span>

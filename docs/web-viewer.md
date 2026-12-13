@@ -61,7 +61,7 @@ its current radius and smoothness.
 | Shift / Ctrl | 4× / 0.25× fly speed |
 | Tap Shift / press B | Shoot a ball |
 | R / G | Reset camera / frame the scene |
-| V | Cycle debug views (shaded, depth, normal, steps, hit, SDF, level, updates, shadow) |
+| V | Cycle debug views (shaded, depth, normal, steps, hit, SDF, level, updates, shadow, brick residency) |
 | H | Show or hide the HUD, controls, and help |
 | F | Capture the pointer for first-person look (press F again or Esc to release) |
 | C | Toggle walking with gravity and distance-field footing |
@@ -73,6 +73,7 @@ its current radius and smoothness.
 | Left press / hold with a sphere brush | Stamp one sphere / paint repeated stamps |
 | K | Toggle the live Cut pipe, which extends 8 m ahead of the camera. |
 | X | Swap add ↔ cut (or smooth union ↔ smooth subtract) |
+| U | Toggle between Smooth union and Smooth subtract |
 | Z | Undo the last authored edit |
 | 1–9 | Brush radius presets: 0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00, 4.00 m |
 | `[` / `]` | Shrink / grow the brush radius (0.05–8 m) |
@@ -100,10 +101,10 @@ edits, and undo history.
 Useful for sharing a view and for captures:
 
 ```
-?scene=cake_world|three_uprights|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
+?scene=cake_world|cake_world_mesh|three_uprights|mesh_csg|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
 &quality=540|720|900|1080                                     default: 720
 &pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave         world camera pose
-&debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow
+&debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow|bricks
 &normals=atlas|field  normal reconstruction (default: atlas)
 &shadows=0|1
 &stream=0|1        disable/enable camera-following updates
@@ -139,12 +140,128 @@ atrium while walking returns you to the current landing.
 
 Use `&pose=courtyard`, `&pose=wall`, or `&pose=gallery` to open a specific landing.
 
+## Mesh CSG
+
+Open `?scene=mesh_csg` or choose **Mesh CSG** in the scene picker. The teal
+shell on the left is a closed mesh with a sealed cavity. The amber block on
+the right has a groove cut by a second placement of the same mesh. The groove
+surrounds an island that the cutter's cavity leaves in the block.
+
+Click **Start**, then press **Esc** to release the pointer and **H** to show
+the controls. Select **Cut sphere** with a radius of about **0.65 m** and
+click the front face of the teal shell to open the cavity. Press **Z** to undo.
+Use **C** to switch to flight if needed, then scroll away from the scene or
+hold **S** to move back. Press **V** until the HUD shows **Clipmap level**.
+Press **R** to return to the opening view with the edit still in place.
+
+For repeatable views, open `?scene=mesh_csg&pose=near&debug=level`, then replace
+`near` with `lod1`, `lod2`, `lod3`, or `lod4`. These URLs load a fresh scene.
+The five world clipmap levels range from about 2.2 cm to 35.7 cm between
+samples. The mesh asset uses one 33³ grid at 12.5 cm spacing. Each world level
+resamples that grid when baking the CSG result. In a 720p Chrome run, both
+cuts remained legible at L2. The rim rounded at L3 and the groove lost
+definition at L4. Returning to the starting pose recovered the close view
+with the brush cut intact.
+
+The included triangle mesh has an oppositely wound inner surface. To
+regenerate the 35,937-byte asset from the OBJ, run this from the repository root.
+
+```sh
+c++ -O2 -std=c++20 scripts/bake_mesh_csg.cpp -o /tmp/bake_mesh_csg
+/tmp/bake_mesh_csg
+```
+
+### Fixed-fine mesh in Cake World
+
+Open `?scene=cake_world_mesh` or choose **Cake World (Mesh)** in the scene
+picker. The teal housing beside the front stepping stones is an editable
+solid. Select **Cut sphere** with a radius of around **0.55 m** and click
+its front wall to open it.
+
+The housing enters Cake World's edit list as a union and uses one 6.25 cm
+sparse asset grid. The six-level world clipmap samples that grid when baking
+each level, with world spacing from 3.6 cm near the camera to 1.14 m in the
+outer level. Scroll back in flight to see the housing's detail change and
+press **R** to return with the edit intact. Add `&debug=level&pose=lod1`,
+`lod2`, or `lod3` for bookmarked coarse views of a fresh scene.
+
+### Thin-wall and sparse-asset comparison
+
+These scenes share the same triangulated housing, block, camera route, and five
+world clipmap levels. The source front wall varies from roughly 8 to 14 cm.
+
+| Scene | Asset samples | World bake |
+| --- | --- | --- |
+| `mesh_thin_dense` | 33³ at 12.5 cm | Fixed asset grid |
+| `mesh_thin_coarse` | 17³ at 25 cm | Fixed asset grid |
+| `mesh_thin_sparse_ab` | 33³ and 17³ | Select an asset level from the world voxel spacing |
+| `mesh_thin_sparse` | 65³, 33³, and 17³ | Select an asset level from the world voxel spacing |
+| `mesh_thin_sparse_fine` | 65³ at 6.25 cm | Hold the finest asset level fixed |
+
+The automatic modes pick the coarsest asset grid whose cells are at most as
+wide as the world voxels, defaulting to the finest grid. CPU picking uses the
+finest grid for the scene. The planner encloses all selectable asset levels
+before it discards a brick or reuses one across an edit.
+
+The sparse file loads as a unit. Each level has a directory of 4³-cell tiles.
+Entries represent saturated interior, saturated exterior, or a page of 5³
+samples. Adjacent pages share sample planes, and identical pages share a
+directory target. The two coarser levels take 31,918 bytes as a standalone
+file, compared with 40,850 bytes for their dense grids. The full three-level
+file takes 91,614 bytes, compared with 315,475 dense bytes.
+
+In Chrome at 720p, the matched dense and sparse scenes produced pixel-identical
+near views before and after the sphere cut. The 25 cm grid lost much of the
+housing even in the near clipmap. Starting at 6.25 cm restored the wall, and
+the mesh cutter left a continuous groove. At L3 the wall developed gaps.
+At L4 it mostly disappeared even with the asset held at 6.25 cm, where the
+world spacing was 35.7 cm. All four routes restored the edited close view on
+return and accepted undo. A separate smooth cut and undo both reached canvas
+submission.
+
+These are medians of three runs per mode on the same local Chrome WebGPU
+session. Each run used one 0.55 m hard cut followed by zoom stops at 8, 15, 29,
+and 56 m along the camera's Z axis. Build covers the viewer's scene build.
+Stamp and frame-gap values end at canvas submission. All 27 near-view probes
+recovered fine coverage within 98 ms of the first frame at each zoom stop.
+
+| Mode | Build | Stamp to submit | Present gap p95 | Renderer allocation |
+| --- | ---: | ---: | ---: | ---: |
+| Dense 33³ | 50.4 ms | 38.5 ms | 19.6 ms | 88.0 MiB |
+| Sparse starting at 33³ | 46.5 ms | 34.1 ms | 19.4 ms | 87.9 MiB |
+| Sparse starting at 65³ | 58.6 ms | 60.1 ms | 19.6 ms | 118.9 MiB |
+| Sparse fixed at 65³ | 68.4 ms | 32.9 ms | 19.7 ms | 118.8 MiB |
+
+The 65³ modes use a 256³ atlas to leave room for close-up edits. The other
+modes use a 224³ atlas. The auto 65³ scene reached 24,440 slots during a
+separate test with cuts just inside and just outside the block.
+
+To reproduce the dense grids and pack the sparse fixture from its OBJ:
+
+```sh
+c++ -O2 -std=c++20 scripts/bake_mesh_csg.cpp -o /tmp/bake_mesh_csg
+mesh_fixture_dir=crates/sdf-core/src/examples/mesh_csg
+for side in 17 33; do
+  /tmp/bake_mesh_csg "$mesh_fixture_dir/thin_housing.obj" "$mesh_fixture_dir/thin_housing_$side.sdf8" "$side"
+done
+/tmp/bake_mesh_csg "$mesh_fixture_dir/thin_housing.obj" /tmp/thin_housing_65.sdf8 65
+python3 scripts/pack_mesh_lods.py "$mesh_fixture_dir/thin_housing.sdfb" \
+  65:/tmp/thin_housing_65.sdf8 \
+  "33:$mesh_fixture_dir/thin_housing_33.sdf8" \
+  "17:$mesh_fixture_dir/thin_housing_17.sdf8"
+```
+
+The offline OBJ baker accepts triangulated position indices with optional
+texture and normal indices. It checks triangle degeneracy and oriented edge
+pairing. The asset must fit with room for its saturated exterior in the 4 m
+cube.
+
 ## What it renders
 
 - **Worlds**: the generated 2 km and 500 m worlds use a camera-following
   streaming clipmap with ring-region coverage. The 2 km world runs nine levels
   on a 512³ R8 atlas.
-- **Compact scenes**: presets, golden scenes, and examples use a fitted static
+- **Compact scenes**: most presets, golden scenes, and examples use a fitted static
   clipmap on a 384³ atlas. These are a few thousand bricks and build in tens of
   milliseconds.
 
@@ -161,7 +278,7 @@ Streaming world scenes support the same click-to-edit loop as the native viewer:
 pick a mode (hard add/cut or a smooth union/subtract), set the brush radius and
 smoothness, click or hold on a surface to stamp, and undo it. Edits go through the ordered
 `EditSession`, freeze a revision, and publish through the clipmap stream, so they
-bake only the bricks the sphere can touch.
+bake only the bricks the edit can touch.
 
 ![Smooth union stamp with the edit-mode panel](../artifacts/web_edit.png)
 
