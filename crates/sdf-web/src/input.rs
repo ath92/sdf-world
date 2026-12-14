@@ -43,6 +43,9 @@ fn is_arrow_key(code: &str) -> bool {
 enum PointerGesture {
     Drag(DragMode),
     Paint,
+    /// A sculpt brush stroke that falls back to orbiting when it starts on
+    /// empty space. The shell decides from the first stamp's pick.
+    Sculpt,
     TapOrSwivel {
         touch: bool,
         tap: Option<PendingTap>,
@@ -86,6 +89,7 @@ pub struct Input {
     compact_controls: bool,
     pub tap_to_shoot: bool,
     brush_enabled: bool,
+    sculpt_mode: bool,
     brush_presses: VecDeque<BrushPress>,
     started: bool,
     pointer_locked: bool,
@@ -94,6 +98,8 @@ pub struct Input {
     jump: bool,
     look_dx: f64,
     look_dy: f64,
+    two_finger_dx: f64,
+    two_finger_dy: f64,
     pub edit_mode_request: Option<u8>,
     pub brush_add_request: Option<bool>,
     pub brush_request: Option<f64>,
@@ -131,10 +137,40 @@ impl Input {
         self.brush_enabled = enabled;
         if !enabled {
             self.brush_presses.clear();
-            if matches!(self.gesture, Some(PointerGesture::Paint)) {
+            if matches!(
+                self.gesture,
+                Some(PointerGesture::Paint | PointerGesture::Sculpt)
+            ) {
                 self.end_pointer();
             }
         }
+    }
+
+    /// The sculpt workspace opens without a Start click and never captures
+    /// the pointer: the cursor is the tool, not a first-person crosshair.
+    pub fn set_sculpt_mode(&mut self, sculpt: bool) {
+        if self.sculpt_mode != sculpt {
+            self.cancel_pointer();
+        }
+        self.sculpt_mode = sculpt;
+        if sculpt {
+            self.walking = false;
+            self.jump = false;
+            self.set_brush_enabled(true);
+        }
+    }
+
+    pub fn mark_started(&mut self) {
+        self.started = true;
+    }
+
+    pub fn cursor(&self) -> Option<(f64, f64)> {
+        self.cursor.filter(|_| !self.pointer_locked)
+    }
+
+    /// Holding Alt temporarily inverts the sculpt brush.
+    pub fn alt_held(&self) -> bool {
+        self.keys.contains("AltLeft") || self.keys.contains("AltRight")
     }
 
     fn begin_pointer(&mut self, pointer: &PointerEvent) -> bool {
@@ -151,9 +187,14 @@ impl Input {
                 && pointer.button() == 0
                 && matches!(
                     self.gesture,
-                    Some(PointerGesture::TapOrSwivel { touch: true, .. })
+                    Some(PointerGesture::TapOrSwivel { touch: true, .. } | PointerGesture::Sculpt)
                 )
             {
+                // In the sculpt workspace the second finger leaves the brush
+                // and becomes an orbit/pinch gesture.
+                if self.sculpt_mode {
+                    self.brush_presses.clear();
+                }
                 self.gesture = Some(PointerGesture::Pinch {
                     second: TouchContact { id, position },
                 });
@@ -163,6 +204,13 @@ impl Input {
         }
         let shift = pointer.shift_key();
         let gesture = match pointer.button() {
+            0 if self.sculpt_mode && !shift && self.brush_enabled => {
+                self.brush_presses.push_back(BrushPress {
+                    position,
+                    timestamp: pointer.time_stamp(),
+                });
+                PointerGesture::Sculpt
+            }
             0 if self.compact_controls => PointerGesture::TapOrSwivel {
                 touch,
                 tap: Some(PendingTap {
@@ -236,9 +284,19 @@ impl Input {
             } else {
                 return;
             };
+            let before_mid = (
+                (moved.0 + stationary.0) * 0.5,
+                (moved.1 + stationary.1) * 0.5,
+            );
             let before = separation(*moved, stationary);
             let after = separation(position, stationary);
+            let after_mid = (
+                (position.0 + stationary.0) * 0.5,
+                (position.1 + stationary.1) * 0.5,
+            );
             self.pinch_pixels += after - before;
+            self.two_finger_dx += after_mid.0 - before_mid.0;
+            self.two_finger_dy += after_mid.1 - before_mid.1;
             *moved = position;
             return;
         }
@@ -247,10 +305,13 @@ impl Input {
         }
         // A chorded mouse release can arrive as pointermove.
         match self.gesture {
-            Some(PointerGesture::Paint | PointerGesture::TapOrSwivel { .. })
-                if buttons & 1 == 0 =>
-            {
+            Some(
+                PointerGesture::Paint | PointerGesture::Sculpt | PointerGesture::TapOrSwivel { .. },
+            ) if buttons & 1 == 0 => {
                 self.end_pointer();
+            }
+            Some(PointerGesture::Sculpt) => {
+                self.add_drag(DragMode::Orbit, self.last_position, position);
             }
             Some(PointerGesture::TapOrSwivel { .. }) => {
                 self.swivel_pointer(position);
@@ -315,6 +376,15 @@ impl Input {
         let primary = self.pointer_id == Some(pointer.pointer_id());
         if let Some(PointerGesture::Pinch { second }) = &self.gesture {
             if primary || second.id == pointer.pointer_id() {
+                if self.sculpt_mode {
+                    // Lifting either navigation finger ends the gesture instead
+                    // of turning the remaining finger back into a brush.
+                    self.end_pointer();
+                    if cancelled {
+                        self.pinch_pixels = 0.0;
+                    }
+                    return;
+                }
                 if primary {
                     self.pointer_id = Some(second.id);
                     self.last_position = second.position;
@@ -341,10 +411,18 @@ impl Input {
         self.end_pointer();
         self.drag = None;
         self.pinch_pixels = 0.0;
+        self.two_finger_dx = 0.0;
+        self.two_finger_dy = 0.0;
         self.brush_presses.clear();
         self.shift_pressed_at = None;
         self.look_dx = 0.0;
         self.look_dy = 0.0;
+    }
+
+    pub fn leave_canvas(&mut self) {
+        if !self.pointer_locked && self.gesture.is_none() {
+            self.cursor = None;
+        }
     }
 
     pub fn add_scroll(&mut self, delta: f64) {
@@ -401,6 +479,14 @@ impl Input {
             drag: self.drag.take(),
             scroll: self.take_scroll(),
             pinch_pixels: std::mem::take(&mut self.pinch_pixels),
+            two_finger_orbit: if self.two_finger_dx != 0.0 || self.two_finger_dy != 0.0 {
+                let orbit = (self.two_finger_dx, self.two_finger_dy);
+                self.two_finger_dx = 0.0;
+                self.two_finger_dy = 0.0;
+                Some(orbit)
+            } else {
+                None
+            },
             forward: self.axis(&["KeyS", "ArrowDown"], &["KeyW", "ArrowUp"]),
             right: self.axis(&["KeyA", "ArrowLeft"], &["KeyD", "ArrowRight"]),
             up: self.axis(&["KeyQ"], &["KeyE"]),
@@ -408,8 +494,12 @@ impl Input {
             slow: self.keys.contains("ControlLeft") || self.keys.contains("ControlRight"),
             viewport_height: self.viewport_height,
             brush_press: self.brush_presses.pop_front(),
-            brush_held: matches!(self.gesture, Some(PointerGesture::Paint))
-                .then_some(self.last_position),
+            brush_held: matches!(
+                self.gesture,
+                Some(PointerGesture::Paint | PointerGesture::Sculpt)
+            )
+            .then_some(self.last_position),
+            invert: self.sculpt_mode && self.alt_held(),
             look: if self.look_dx != 0.0 || self.look_dy != 0.0 {
                 let look = (self.look_dx, self.look_dy);
                 self.look_dx = 0.0;
@@ -456,6 +546,8 @@ pub struct FrameInput {
     pub drag: Option<(DragMode, f64, f64)>,
     pub scroll: f64,
     pub pinch_pixels: f64,
+    /// Two-finger midpoint travel, used as an orbit drag in the sculpt workspace.
+    pub two_finger_orbit: Option<(f64, f64)>,
     pub forward: f64,
     pub right: f64,
     pub up: f64,
@@ -464,6 +556,8 @@ pub struct FrameInput {
     pub viewport_height: f64,
     pub brush_press: Option<BrushPress>,
     pub brush_held: Option<(f64, f64)>,
+    /// Alt held in the sculpt workspace: flip the brush between add and subtract.
+    pub invert: bool,
     pub look: Option<(f64, f64)>,
     pub pointer_locked: bool,
     pub pointer_lock_error: bool,
@@ -501,7 +595,7 @@ pub fn install(
         let input = Rc::clone(&input);
         let closure = Closure::wrap(Box::new(move |_: web_sys::Event| {
             let mut state = input.borrow_mut();
-            if state.compact_controls {
+            if state.compact_controls || state.sculpt_mode {
                 state.started = true;
                 return;
             }
@@ -554,6 +648,19 @@ pub fn install(
         }) as Box<dyn FnMut(web_sys::Event)>);
         canvas
             .add_event_listener_with_callback("pointermove", closure.as_ref().unchecked_ref())
+            .ok();
+        closures.push(closure);
+    }
+
+    // The sculpt cursor is a DOM ring at the last canvas position; hide it
+    // when the pointer moves over the tool panels or leaves the window.
+    {
+        let input = Rc::clone(&input);
+        let closure = Closure::wrap(Box::new(move |_: web_sys::Event| {
+            input.borrow_mut().leave_canvas();
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        canvas
+            .add_event_listener_with_callback("pointerleave", closure.as_ref().unchecked_ref())
             .ok();
         closures.push(closure);
     }
@@ -640,6 +747,7 @@ pub fn install(
                     return;
                 }
                 if key.type_() == "keydown" {
+                    let sculpt = state.sculpt_mode;
                     if code == "Space"
                         && key
                             .target()
@@ -666,14 +774,14 @@ pub fn install(
                     if !key.repeat() && !state.is_walk_key(&code) {
                         // Walking does not use Shift for speed, so walking and
                         // jumping keys can be held on either side of the tap.
-                        state.shift_pressed_at =
-                            (matches!(code.as_str(), "ShiftLeft" | "ShiftRight")
-                                && state.keys.iter().all(|held| state.is_walk_key(held))
-                                && state.gesture.is_none()
-                                && !key.ctrl_key()
-                                && !key.meta_key()
-                                && !key.alt_key())
-                            .then(|| key.time_stamp());
+                        state.shift_pressed_at = (!sculpt
+                            && matches!(code.as_str(), "ShiftLeft" | "ShiftRight")
+                            && state.keys.iter().all(|held| state.is_walk_key(held))
+                            && state.gesture.is_none()
+                            && !key.ctrl_key()
+                            && !key.meta_key()
+                            && !key.alt_key())
+                        .then(|| key.time_stamp());
                     }
                     state.keys.insert(code.clone());
                     if code == "Space" && state.walking() {
@@ -691,7 +799,8 @@ pub fn install(
                             "KeyV" => state.cycle_debug = true,
                             "KeyH" => state.toggle_ui = true,
                             "KeyC"
-                                if !state.compact_controls
+                                if !sculpt
+                                    && !state.compact_controls
                                     && !key.ctrl_key()
                                     && !key.meta_key()
                                     && !key.alt_key() =>
@@ -700,26 +809,37 @@ pub fn install(
                                 state.jump = false;
                             }
                             "Space" if state.walking() => state.jump = true,
-                            "KeyT" => state.edit_toggle = true,
+                            "KeyT" if !sculpt => state.edit_toggle = true,
                             "KeyX" => state.edit_swap = true,
                             "KeyK"
-                                if !key.ctrl_key()
+                                if !sculpt
+                                    && !key.ctrl_key()
                                     && !key.meta_key()
                                     && !key.alt_key()
                                     && !key.shift_key() =>
                             {
                                 state.cut_pipe_toggle ^= true;
                             }
-                            "KeyU" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {
+                            "KeyU"
+                                if !sculpt
+                                    && !key.ctrl_key()
+                                    && !key.meta_key()
+                                    && !key.alt_key() =>
+                            {
                                 state.smooth_brush_toggle ^= true;
                             }
                             "KeyZ" => state.undo = true,
-                            "KeyB" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {
+                            "KeyB"
+                                if !sculpt
+                                    && !key.ctrl_key()
+                                    && !key.meta_key()
+                                    && !key.alt_key() =>
+                            {
                                 state.shoot = true;
                             }
                             "BracketLeft" => state.brush_minus = true,
                             "BracketRight" => state.brush_plus = true,
-                            "KeyF" if !state.compact_controls => {
+                            "KeyF" if !state.compact_controls && !sculpt => {
                                 if let Some(document) =
                                     web_sys::window().and_then(|window| window.document())
                                 {

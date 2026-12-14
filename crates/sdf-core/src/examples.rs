@@ -14,6 +14,7 @@ use crate::scene::Node;
 
 mod cake_world;
 pub mod mesh_csg;
+mod sculpt;
 pub mod three_uprights;
 
 pub use cake_world::{
@@ -21,10 +22,20 @@ pub use cake_world::{
     NAME as CAKE_WORLD_NAME, STREAM_BASE_EXTENT as CAKE_WORLD_STREAM_BASE_EXTENT,
     STREAM_LEVELS as CAKE_WORLD_STREAM_LEVELS,
 };
+pub use sculpt::{
+    CLAY as SCULPT_CLAY, FOCUS_BIAS as SCULPT_FOCUS_BIAS, NAME as SCULPT_NAME,
+    RADIUS as SCULPT_RADIUS, STREAM_BASE_EXTENT as SCULPT_STREAM_BASE_EXTENT,
+    STREAM_LEVELS as SCULPT_STREAM_LEVELS,
+};
 
 fn cake_world() -> &'static (Node, Vec<MaterialRegion>) {
     static CAKE: OnceLock<(Node, Vec<MaterialRegion>)> = OnceLock::new();
     CAKE.get_or_init(cake_world::cake_world)
+}
+
+fn sculpt() -> &'static (Node, Vec<MaterialRegion>) {
+    static SCULPT: OnceLock<(Node, Vec<MaterialRegion>)> = OnceLock::new();
+    SCULPT.get_or_init(sculpt::sculpt)
 }
 
 fn three_uprights() -> &'static (Node, Vec<MaterialRegion>) {
@@ -36,6 +47,7 @@ fn three_uprights() -> &'static (Node, Vec<MaterialRegion>) {
 pub fn example_materials(name: &str) -> &'static [MaterialRegion] {
     match name {
         CAKE_WORLD_NAME => &cake_world().1,
+        SCULPT_NAME => &sculpt().1,
         three_uprights::NAME => &three_uprights().1,
         _ => &[],
     }
@@ -45,6 +57,7 @@ pub fn example_materials(name: &str) -> &'static [MaterialRegion] {
 pub fn example_pose(name: &str) -> Option<CameraPose> {
     match name {
         CAKE_WORLD_NAME => Some(cake_world::POSE),
+        SCULPT_NAME => Some(sculpt::POSE),
         three_uprights::NAME => {
             let landing = &three_uprights::LANDINGS[0];
             Some(CameraPose {
@@ -131,6 +144,7 @@ pub fn example_scenes() -> Vec<(&'static str, Node)> {
             menger_mod(3, 1.85),
         ),
         (CAKE_WORLD_NAME, cake_world().0.clone()),
+        (SCULPT_NAME, sculpt().0.clone()),
         (three_uprights::NAME, three_uprights().0.clone()),
     ]
 }

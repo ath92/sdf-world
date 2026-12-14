@@ -7,6 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=20" />
+    <link rel="stylesheet" href="./sculpt.css?v=1" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -79,6 +80,47 @@
           Click-editing works on streaming world scenes; an output change keeps edits and clears undo history.</div>
       </aside>
     </div>
+
+    <section id="sculpt-ui" aria-label="Sculpt controls">
+      <div class="sculpt-panel">
+        <div class="sculpt-head">
+          <span class="sculpt-swatch" aria-hidden="true"></span>
+          <div>
+            <h1 class="sculpt-title">Sculpt</h1>
+            <div class="sculpt-subtitle">Clay sphere</div>
+          </div>
+        </div>
+        <div class="sculpt-group">
+          <span class="sculpt-label">Brush</span>
+          <div class="sculpt-operation" role="group" aria-label="Brush operation">
+            <button id="sculpt-add" class="sculpt-op" type="button" aria-pressed="true">+ Add</button>
+            <button id="sculpt-subtract" class="sculpt-op" type="button" aria-pressed="false">− Subtract</button>
+          </div>
+        </div>
+        <label class="sculpt-range">
+          <span class="sculpt-label">Size</span>
+          <input id="sculpt-size" type="range" min="5" max="80" step="1" value="25" />
+          <output id="sculpt-size-value" class="sculpt-value">25 cm</output>
+        </label>
+        <label class="sculpt-range">
+          <span class="sculpt-label">Smooth</span>
+          <input id="sculpt-smoothness" type="range" min="0" max="100" step="1" value="50" />
+          <output id="sculpt-smoothness-value" class="sculpt-value">50%</output>
+        </label>
+        <div class="sculpt-actions">
+          <button id="sculpt-undo" type="button">Undo dab <kbd>Z</kbd></button>
+        </div>
+      </div>
+      <div class="sculpt-hint">
+        <span><b>Drag</b> sculpt</span>
+        <span><b>Alt</b> subtract</span>
+        <span><b>Drag off the clay</b> orbit</span>
+        <span><b>WASD</b> move</span>
+        <span><b>Scroll</b> zoom</span>
+      </div>
+      <a class="sculpt-exit" href="./index.html">World viewer <span aria-hidden="true">↗</span></a>
+    </section>
+    <div id="brush-cursor" aria-hidden="true" hidden></div>
 
     <div id="landings" hidden>
       <label class="control"><span>Landing</span><select id="landing"></select></label>

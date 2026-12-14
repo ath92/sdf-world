@@ -56,6 +56,7 @@ Then open <http://127.0.0.1:8080/>. The browser opens `cake_world` with walking 
 ?scene=large_world&quality=720&pose=hero_eye
 ?scene=fbm_world&debug=normal&shadows=0
 ?scene=cake_world&autopilot=8&perf=1
+?scene=sculpt
 ```
 
 The page must be served over HTTP(S); `file://` will not load the wasm module. The hosted demo is at <https://www.tomhutman.nl/sdf-world/>.
@@ -132,9 +133,10 @@ On touch devices, drag with one finger to look around, pinch with two fingers to
 | `large_world_2km` | Generated 2 × 2 km world: ground, hills, caves, ~400 structures with door and window cutouts, railings, bridges, and scatter rocks. 1,503 edits, nine clipmap levels, ~2 km draw. |
 | `fbm_world_500m` | A 500 m island whose terrain is one 10-octave `FbmTerrain` primitive, using Inigo Quilez's fBMSDF construction. 387 edits, eight levels from a 16 m base, plus native fine-detail patches. |
 | `cake_world` | A 94 m cut-open layer cake with four houses, biscuit paths, candy, and shell materials that continue through cut surfaces. Browser default, with a walk-on-the-frosting spawn. |
+| `sculpt` | A ZBrush-inspired clay workspace: one large matte clay sphere, a brush shelf for size, smoothness, and add/subtract, and a ring cursor. |
 | `three_uprights` | A walkable stone atrium inspired by Escher’s *Relativity*, with three gravity directions and a staircase shared by two of them. |
 | `golden:*` | 24 deterministic CSG scenes (Menger sponges, trefoil knot, thin shell, orb cluster, ...) used by CPU/GPU parity and performance tests. |
-| `example:*` | Extra stress scenes, including periodic-repeat Menger sponges (`menger_mod2`, `menger_mod3`). |
+| `example:*` | Extra stress scenes and demos, including periodic-repeat Menger sponges (`menger_mod2`, `menger_mod3`) and the clay sculpt workspace (`sculpt`). |
 | presets | `sphere`, `box`, `torus`, `csg`, and `smooth`, available in both viewers and the CLI. |
 
 `SDF_SCENE` accepts a preset, a generated world alias, or a `golden:` / `example:` name. In the browser use `?scene=...`. The browser catalog and full URL parameter list live in [`docs/web-viewer.md`](docs/web-viewer.md#url-parameters).

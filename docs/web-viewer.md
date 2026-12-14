@@ -101,7 +101,7 @@ edits, and undo history.
 Useful for sharing a view and for captures:
 
 ```
-?scene=cake_world|cake_world_mesh|three_uprights|mesh_csg|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
+?scene=cake_world|cake_world_mesh|sculpt|three_uprights|mesh_csg|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
 &quality=540|720|900|1080                                     default: 720
 &pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave         world camera pose
 &debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow|bricks
@@ -128,6 +128,45 @@ of GPU memory to worlds using a 512³ distance atlas. Set `normals=field` to use
 the lower-memory field gradient. The viewer also uses field normals if the
 device's buffer size limit is too low to initialize the atlas. Press **H** to
 see the active normal source in the HUD.
+
+## Sculpt
+
+![Sculpt workspace](../artifacts/sculpt.png)
+
+Open `?scene=sculpt` (aliases: `clay`, `zbrush`) for a ZBrush-inspired clay
+workspace. It opens directly without a Start click or pointer capture. The
+scene starts as one large matte clay sphere with a streaming clipmap focused
+on the visible surface, a neutral studio sweep instead of the daylight sky,
+and the game HUD is replaced by a brush shelf.
+
+| Input | Action |
+|---|---|
+| Drag on the clay | Sculpt with the current Add/Subtract brush |
+| Drag off the clay | Orbit |
+| Right-drag / Shift+left-drag | Pan |
+| W/A/S/D or arrows | Move |
+| Q / E | Move down / up |
+| Shift / Ctrl | 4× / 0.25× move speed |
+| Wheel | Zoom |
+| Alt (hold) | Temporarily invert Add ↔ Subtract |
+| Add / Subtract | Choose what the brush does |
+| Size slider / `[` `]` | Brush radius, 5–80 cm |
+| Smooth slider | Blend width as a percentage of the radius |
+| `X` | Swap Add ↔ Subtract |
+| Undo dab / `Z` | Remove the last dab |
+| `R` / `G` | Reset camera / frame the sphere |
+| `H` | Show or hide the sculpt shelf and hint |
+
+A press that starts on empty canvas becomes an orbit drag, so a stroke that
+misses the clay never starts stamping halfway through a rotation. A stroke
+snapshots the surface when it starts: dragging lays dabs along that surface at
+a spacing set by the brush radius, and holding still paints one dab instead of
+climbing its own bulge. At 0 % smoothness the brush uses hard union or
+subtraction; otherwise it passes `k = radius × smoothness` to the smooth ops,
+as in the other editable scenes. The ring cursor shows the projected brush
+radius at the surface under the pointer, dims off the clay, and turns warm
+when the brush is subtracting. On touch devices, one finger follows the same
+sculpt-or-orbit rule, while two fingers orbit and pinch-zoom around the sphere.
 
 ## Three Uprights
 
@@ -717,8 +756,8 @@ The flight values are single-run measurements at the same starting pose.
 - Scene builds, camera planning and atlas packing run on the main thread.
 - The brush is a sphere with flat or smooth union/subtract: no box/capsule
   brushes or clear-all yet. Undo is per stamp.
-- Live editing is available in `fbm_world`, `large_world` and `cake_world`
-  with streaming enabled.
+- Live editing is available in `fbm_world`, `large_world`, `cake_world`, and
+  `sculpt` with streaming enabled.
 - Changing the output resolution keeps the geometry but folds it into the new
   base, which clears the undo history (the HUD labels those edits as baked).
 - Teacher/brickmap debug backends and snapshot capture remain native-only.

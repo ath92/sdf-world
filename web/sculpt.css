@@ -1,0 +1,336 @@
+/* Sculpt workspace: one clay object, a brush shelf, and a ring cursor. */
+
+#view[data-sculpt-mode] ~ #viewer-ui,
+#view[data-sculpt-mode] ~ #landings,
+#view[data-sculpt-mode] ~ #shortcuts {
+  display: none;
+}
+
+#sculpt-ui {
+  --sculpt-ink: #f2e9df;
+  --sculpt-muted: #ab9b8a;
+  --sculpt-accent: #e4a374;
+  --sculpt-line: rgba(255, 235, 215, 0.12);
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  color: var(--sculpt-ink);
+  font-family: var(--sans);
+}
+
+#view[data-sculpt-mode] ~ #sculpt-ui {
+  display: block;
+}
+
+.sculpt-panel {
+  position: absolute;
+  top: 20px;
+  left: 20px;
+  width: 238px;
+  padding: 16px 16px 13px;
+  border: 1px solid var(--sculpt-line);
+  border-radius: 16px;
+  background:
+    linear-gradient(180deg, rgba(34, 31, 28, 0.9), rgba(17, 16, 15, 0.9));
+  box-shadow:
+    0 18px 50px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  backdrop-filter: blur(18px) saturate(1.1);
+  -webkit-backdrop-filter: blur(18px) saturate(1.1);
+  pointer-events: auto;
+}
+
+.sculpt-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  margin-bottom: 16px;
+}
+
+.sculpt-swatch {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: radial-gradient(circle at 34% 28%, #eccdae, #c6a588 57%, #8c6f55);
+  box-shadow:
+    inset -3px -4px 8px rgba(60, 35, 20, 0.35),
+    0 0 0 1px rgba(255, 230, 205, 0.12);
+}
+
+.sculpt-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1.1;
+  color: #f8f0e6;
+}
+
+.sculpt-subtitle {
+  margin-top: 3px;
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--sculpt-muted);
+}
+
+.sculpt-group {
+  margin-bottom: 14px;
+}
+
+.sculpt-label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--sculpt-muted);
+}
+
+.sculpt-operation {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.sculpt-op,
+#sculpt-undo {
+  border: 1px solid var(--sculpt-line);
+  border-radius: 10px;
+  background: rgba(255, 240, 220, 0.045);
+  color: #d9cbbc;
+  font-family: var(--sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.sculpt-op {
+  padding: 9px 5px;
+}
+
+.sculpt-op:hover,
+#sculpt-undo:hover:not(:disabled) {
+  border-color: rgba(255, 225, 195, 0.28);
+  color: #fff7ee;
+}
+
+.sculpt-op[aria-pressed="true"],
+.sculpt-op[aria-pressed="true"]:hover {
+  border-color: rgba(255, 228, 200, 0.5);
+  background: linear-gradient(180deg, #ebb183, #cf9465);
+  color: #2a1a0f;
+  box-shadow: 0 3px 14px rgba(200, 130, 80, 0.24);
+}
+
+#sculpt-subtract[aria-pressed="true"],
+#sculpt-subtract[aria-pressed="true"]:hover {
+  border-color: rgba(255, 205, 185, 0.45);
+  background: linear-gradient(180deg, #e7a08a, #c87e6c);
+  color: #2a140f;
+  box-shadow: 0 3px 14px rgba(190, 95, 75, 0.24);
+}
+
+.sculpt-op:focus-visible,
+#sculpt-undo:focus-visible,
+.sculpt-range input:focus-visible {
+  outline: 2px solid rgba(255, 218, 185, 0.75);
+  outline-offset: 2px;
+}
+
+.sculpt-range {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 42px;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.sculpt-range .sculpt-label {
+  margin-bottom: 0;
+}
+
+.sculpt-range input[type="range"] {
+  width: 100%;
+  height: 18px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--sculpt-accent);
+  background: transparent;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.sculpt-range input[type="range"]::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 240, 220, 0.16);
+}
+
+.sculpt-range input[type="range"]::-webkit-slider-thumb {
+  width: 13px;
+  height: 13px;
+  margin-top: -5px;
+  border: 0;
+  border-radius: 50%;
+  background: #f4ccaa;
+  box-shadow: 0 0 0 3px rgba(228, 163, 116, 0.18);
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.sculpt-range input[type="range"]::-moz-range-track {
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(255, 240, 220, 0.16);
+}
+
+.sculpt-range input[type="range"]::-moz-range-progress {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--sculpt-accent);
+}
+
+.sculpt-range input[type="range"]::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border: 0;
+  border-radius: 50%;
+  background: #f4ccaa;
+}
+
+.sculpt-value {
+  text-align: right;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #efe4d8;
+}
+
+.sculpt-actions {
+  display: flex;
+  margin-top: 13px;
+  padding-top: 11px;
+  border-top: 1px solid rgba(255, 235, 215, 0.08);
+}
+
+#sculpt-undo {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  font-size: 11px;
+}
+
+#sculpt-undo kbd {
+  padding: 1px 5px;
+  border: 1px solid rgba(255, 235, 215, 0.14);
+  border-radius: 5px;
+  background: rgba(255, 240, 220, 0.06);
+  color: #bcaa97;
+  font: 10px var(--mono);
+}
+
+#sculpt-undo:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.sculpt-hint {
+  position: absolute;
+  left: 50%;
+  bottom: calc(18px + env(safe-area-inset-bottom));
+  display: flex;
+  gap: 16px;
+  padding: 9px 15px;
+  transform: translateX(-50%);
+  border: 1px solid rgba(255, 235, 215, 0.08);
+  border-radius: 999px;
+  background: rgba(15, 14, 13, 0.64);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #b9a999;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.sculpt-hint b {
+  color: #ecdfd0;
+  font-weight: 600;
+}
+
+.sculpt-exit {
+  position: absolute;
+  top: 20px;
+  right: 20px;
+  padding: 8px 12px;
+  border: 1px solid var(--sculpt-line);
+  border-radius: 999px;
+  background: rgba(15, 14, 13, 0.55);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #b9a999;
+  font-size: 10.5px;
+  letter-spacing: 0.03em;
+  text-decoration: none;
+  pointer-events: auto;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.sculpt-exit:hover {
+  border-color: rgba(255, 225, 195, 0.28);
+  color: #fff7ee;
+}
+
+/* The brush ring replaces the system cursor over the viewport. It sits under
+   the shelf so controls stay legible. */
+#brush-cursor {
+  position: fixed;
+  z-index: 1;
+  box-sizing: border-box;
+  border: 1.5px solid rgba(255, 246, 236, 0.92);
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.35),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.22);
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  will-change: left, top, width, height;
+}
+
+#brush-cursor[data-operation="subtract"] {
+  border-color: #ffb18f;
+  box-shadow:
+    0 0 0 1px rgba(45, 12, 4, 0.45),
+    inset 0 0 0 1px rgba(45, 12, 4, 0.28);
+}
+
+#brush-cursor[data-surface="0"] {
+  opacity: 0.36;
+}
+
+@media (max-width: 720px), (any-pointer: coarse) {
+  .sculpt-panel {
+    top: auto;
+    right: 10px;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    left: 10px;
+    width: auto;
+    padding: 12px 14px;
+  }
+
+  .sculpt-head {
+    margin-bottom: 10px;
+  }
+
+  .sculpt-hint {
+    display: none;
+  }
+}

@@ -768,6 +768,8 @@ pub struct ClipmapRenderer {
     /// Forward focus bias as a fraction of level 0's extent. `0` centres the
     /// stack on the eye.
     focus_bias: f64,
+    /// Render the backdrop as a neutral studio sweep instead of daylight sky.
+    studio_background: bool,
     /// Soft CPU planning slice; preparation, bake, and publication are separate.
     stream_plan_budget_ms: f64,
     /// Copy coincident-lattice bricks instead of baking them twice.
@@ -1583,6 +1585,7 @@ impl ClipmapRenderer {
             stream_update_started: None,
             timers: GpuTimers::new(device, queue).map(Mutex::new),
             focus_bias: 0.0,
+            studio_background: false,
             stream_plan_budget_ms: 2.0,
             edit_alias_coincident: true,
             edit_worker_threads: 0,
@@ -1931,6 +1934,11 @@ impl ClipmapRenderer {
     /// gaze direction. Keep it small: rotating the camera moves the focus too.
     pub fn set_focus_bias(&mut self, bias: f64) {
         self.focus_bias = bias.clamp(0.0, 0.75);
+    }
+
+    /// Use a neutral studio sweep behind the scene instead of the daylight sky.
+    pub fn set_studio_background(&mut self, enabled: bool) {
+        self.studio_background = enabled;
     }
 
     /// Add a soft fill light that follows the render camera.
@@ -5396,7 +5404,7 @@ impl ClipmapRenderer {
                 self.detail_brick as f32,
                 (self.detail_brick / 7.0) as f32,
                 self.detail_nodes as f32,
-                0.0,
+                if self.studio_background { 1.0 } else { 0.0 },
             ],
             debug_info: [
                 self.brick_update_number,

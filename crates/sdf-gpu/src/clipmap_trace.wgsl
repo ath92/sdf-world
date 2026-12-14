@@ -1227,6 +1227,13 @@ fn debug_background(dir: vec3<f32>) -> vec3<f32> {
     return mix(vec3<f32>(0.03, 0.04, 0.07), vec3<f32>(0.30, 0.40, 0.55), t);
 }
 
+fn studio_background(dir: vec3<f32>) -> vec3<f32> {
+    // A warm neutral cove for the modeling workspace: darker floor, softer
+    // overhead light. The values are linear and gamma-corrected by the caller.
+    let t = clamp(0.5 * (dir.y + 1.0), 0.0, 1.0);
+    return mix(vec3<f32>(0.009, 0.008, 0.0075), vec3<f32>(0.085, 0.076, 0.068), t * t);
+}
+
 fn gamma(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
 }
@@ -1354,7 +1361,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             color = level_color(hit.level) * (0.35 + 0.65 * max(hit.normal.y, 0.0));
         }
     } else if (debug == 0u) {
-        color = daylight_sky(dir);
+        // detail.w selects the modeling studio sweep over the daylight sky.
+        color = select(daylight_sky(dir), studio_background(dir), params.detail.w > 0.5);
     } else if (debug == 4u || debug == 6u || debug == 7u || debug == 8u || debug == 9u) {
         color = vec3<f32>(0.0);
     } else {
