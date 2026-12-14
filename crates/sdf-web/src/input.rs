@@ -112,6 +112,7 @@ pub struct Input {
     pub cut_pipe_toggle: bool,
     pub smooth_brush_toggle: bool,
     pub undo: bool,
+    pub redo: bool,
     pub brush_minus: bool,
     pub brush_plus: bool,
     pub scene_request: Option<usize>,
@@ -523,6 +524,7 @@ impl Input {
             cut_pipe_toggle: std::mem::take(&mut self.cut_pipe_toggle),
             smooth_brush_toggle: std::mem::take(&mut self.smooth_brush_toggle),
             undo: std::mem::take(&mut self.undo),
+            redo: std::mem::take(&mut self.redo),
             brush_minus: std::mem::take(&mut self.brush_minus),
             brush_plus: std::mem::take(&mut self.brush_plus),
         }
@@ -574,6 +576,7 @@ pub struct FrameInput {
     pub cut_pipe_toggle: bool,
     pub smooth_brush_toggle: bool,
     pub undo: bool,
+    pub redo: bool,
     pub brush_minus: bool,
     pub brush_plus: bool,
 }
@@ -828,6 +831,7 @@ pub fn install(
                             {
                                 state.smooth_brush_toggle ^= true;
                             }
+                            "KeyZ" if key.shift_key() && sculpt => state.redo = true,
                             "KeyZ" => state.undo = true,
                             "KeyB"
                                 if !sculpt

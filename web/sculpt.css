@@ -98,7 +98,8 @@
 }
 
 .sculpt-op,
-#sculpt-undo {
+#sculpt-undo,
+#sculpt-redo {
   border: 1px solid var(--sculpt-line);
   border-radius: 10px;
   background: rgba(255, 240, 220, 0.045);
@@ -116,7 +117,8 @@
 }
 
 .sculpt-op:hover,
-#sculpt-undo:hover:not(:disabled) {
+#sculpt-undo:hover:not(:disabled),
+#sculpt-redo:hover:not(:disabled) {
   border-color: rgba(255, 225, 195, 0.28);
   color: #fff7ee;
 }
@@ -139,6 +141,7 @@
 
 .sculpt-op:focus-visible,
 #sculpt-undo:focus-visible,
+#sculpt-redo:focus-visible,
 .sculpt-range input:focus-visible {
   outline: 2px solid rgba(255, 218, 185, 0.75);
   outline-offset: 2px;
@@ -215,12 +218,14 @@
 
 .sculpt-actions {
   display: flex;
+  gap: 6px;
   margin-top: 13px;
   padding-top: 11px;
   border-top: 1px solid rgba(255, 235, 215, 0.08);
 }
 
-#sculpt-undo {
+#sculpt-undo,
+#sculpt-redo {
   display: flex;
   flex: 1;
   align-items: center;
@@ -229,7 +234,8 @@
   font-size: 11px;
 }
 
-#sculpt-undo kbd {
+#sculpt-undo kbd,
+#sculpt-redo kbd {
   padding: 1px 5px;
   border: 1px solid rgba(255, 235, 215, 0.14);
   border-radius: 5px;
@@ -238,7 +244,8 @@
   font: 10px var(--mono);
 }
 
-#sculpt-undo:disabled {
+#sculpt-undo:disabled,
+#sculpt-redo:disabled {
   opacity: 0.35;
   cursor: default;
 }

@@ -35,6 +35,7 @@ use std::time::Duration;
 
 pub mod edit_planning;
 
+use self::edit_planning::KnownOccupancy;
 use crate::atlas::{RunSet, SlotAllocator};
 use crate::bake::{
     ActivePolicy, active_edits_with, dominance_active_edits_prefix, extend_dominance, field_bounds,
@@ -270,6 +271,10 @@ pub struct StreamStats {
     pub forced: u64,
     /// Cells invalidated by edit proofs, summed over transactions.
     pub dirty_edit_cells: u64,
+    /// Local edits published coarse-first, without waiting for fine cells.
+    pub progressive_edits: u64,
+    /// Fine cells deferred to regional refill by those edits, summed.
+    pub deferred_edit_cells: u64,
     /// Edit-index leaves refitted in place while preparing revisions.
     pub index_refits: u64,
     /// Edit-index rebuilds while preparing revisions.
@@ -322,6 +327,9 @@ pub struct RecenterStats {
     pub edit_changes: u32,
     /// Cells invalidated by the edit proof, including the geometric seed.
     pub dirty_edit_cells: u64,
+    /// Fine-level cells left unresolved for regional refill by a progressive
+    /// edit publication. Zero on the atomic path.
+    pub deferred_edit_cells: u64,
     /// True when the revision invalidated the whole published stack.
     pub conservative: bool,
     /// Index leaves the revision preparation refitted in place.
@@ -769,6 +777,28 @@ impl PendingLevel {
     }
 }
 
+/// A trailing operator that closes whole bricks into a region with no surface.
+///
+/// For a union or subtraction, every point of a brick may lie strictly inside
+/// the new solid: a union leaves the brick fully negative (no zero crossing),
+/// and a subtraction leaves it fully positive. For an intersection, a brick
+/// outside the new solid becomes fully positive. The interval test is cheap and
+/// needs no history; it is conservative because the tested interval used a
+/// full voxel of margin.
+enum EmptyProof {
+    Inside(Node),
+    Outside(Node),
+}
+
+impl EmptyProof {
+    fn empties(&self, aabb: &Aabb, h: f64) -> bool {
+        match self {
+            Self::Inside(node) => node.interval(aabb).hi < -h,
+            Self::Outside(node) => node.interval(aabb).lo > h,
+        }
+    }
+}
+
 struct PendingUpdate {
     /// The scene revision this transaction bakes against. `None` for a
     /// recenter-only stream that has not adopted a revision yet.
@@ -788,6 +818,9 @@ struct PendingUpdate {
     edited: bool,
     /// Effective invalidation scope, including a conservative composite.
     scope: RevisionScope,
+    /// A new trailing operator's solid can prove whole target bricks empty
+    /// without an occupancy descent.
+    empty_proof: Option<EmptyProof>,
     camera: Option<CameraWork>,
     regions: Option<RegionBatch>,
     edit_worker: Option<EditWorker>,
@@ -1100,6 +1133,11 @@ pub struct ClipmapStream {
     external_edit_planning: bool,
     prefer_edits_on_published_stack: bool,
     prioritize_edit_regions: bool,
+    /// Publish a local edit at the non-regional levels first and leave its
+    /// resolved regional (finest) cells unresolved when at least this many
+    /// cells would have to be rebaked. The normal region scheduler refills
+    /// them while the coarse levels keep the new edit visible.
+    progressive_edit_min_cells: Option<usize>,
     edit_region_bounds: Option<Aabb>,
     camera_yielded_for_edit: bool,
     /// An edit deferred camera work; the next oversized combined request gives
@@ -1221,6 +1259,7 @@ impl ClipmapStream {
             external_edit_planning: false,
             prefer_edits_on_published_stack: false,
             prioritize_edit_regions: false,
+            progressive_edit_min_cells: None,
             edit_region_bounds: None,
             camera_yielded_for_edit: false,
             camera_deferred: false,
@@ -1687,6 +1726,17 @@ impl ClipmapStream {
         }
     }
 
+    /// Coarse-first publication for large local edits in regionized scenes.
+    ///
+    /// When a local edit would rebake at least `min_cells` resolved cells of
+    /// the finest regional level, the transaction updates all other levels,
+    /// leaves those fine cells unresolved, and publishes. The published coarse
+    /// ancestor keeps the new edit visible while the normal region scheduler
+    /// refills the fine cells. `None` keeps the fully atomic path.
+    pub fn set_progressive_edit_min_cells(&mut self, min_cells: Option<usize>) {
+        self.progressive_edit_min_cells = min_cells.map(|cells| cells.max(1));
+    }
+
     /// Begin the oldest covered edit after a camera publication has freed
     /// the transaction slot, without admitting another camera move.
     pub fn admit_queued_edit_on_published_stack(&mut self) -> Option<u64> {
@@ -2019,6 +2069,10 @@ impl ClipmapStream {
         self.stats.world_page_reuses += stats.world_page_reuses;
         self.stats.edge += stats.edge;
         self.stats.dirty_edit_cells += stats.dirty_edit_cells;
+        if stats.deferred_edit_cells > 0 {
+            self.stats.progressive_edits += 1;
+            self.stats.deferred_edit_cells += stats.deferred_edit_cells;
+        }
         self.stats.planner_tape_compiles += stats.planner_tape_compiles;
     }
 
@@ -2742,6 +2796,7 @@ impl ClipmapStream {
             revision_number: self.revision_number(),
             edited: false,
             scope: RevisionScope::Unchanged,
+            empty_proof: None,
             camera: None,
             regions: None,
             edit_worker: None,
@@ -2757,6 +2812,31 @@ impl ClipmapStream {
             update.revision_number = mutation.revision.number;
             update.edited = mutation.scope != RevisionScope::Unchanged;
             update.scope = mutation.scope;
+            if update.scope == RevisionScope::Local {
+                if let [change] = mutation.changes.as_slice() {
+                    let position = mutation.revision.base_len + change.position;
+                    if change.kind == ChangeKind::Add
+                        && position + 1 == mutation.revision.list.len()
+                    {
+                        let proof = match change.op {
+                            EditOp::Union
+                            | EditOp::SmoothUnion { .. }
+                            | EditOp::Subtract
+                            | EditOp::SmoothSubtract { .. } => {
+                                Some(EmptyProof::Inside as fn(Node) -> EmptyProof)
+                            }
+                            EditOp::Intersect | EditOp::SmoothIntersect { .. } => {
+                                Some(EmptyProof::Outside as fn(Node) -> EmptyProof)
+                            }
+                        };
+                        if let (Some(proof), Some(edit)) =
+                            (proof, mutation.revision.list.edits().get(position))
+                        {
+                            update.empty_proof = Some(proof(edit.node.clone()));
+                        }
+                    }
+                }
+            }
             if update.edited {
                 let proof_edits = proof_edits_for(
                     self.revision.as_ref().map(|revision| revision.as_ref()),
@@ -2784,13 +2864,34 @@ impl ClipmapStream {
                 stats.edit_changes = mutation.changes.len() as u32;
                 stats.dirty_edit_cells = dirty;
                 stats.conservative = mutation.scope == RevisionScope::Conservative;
+                let mut deferred_edit_cells = 0usize;
+                if let Some(min_cells) = self.progressive_edit_min_cells {
+                    let camera_idle = deltas.iter().all(|delta| *delta == [0, 0, 0]);
+                    let coarse_updated = update.levels.len() > 1
+                        && (!update.levels[1].direct_cells.is_empty()
+                            || !update.levels[1].edit_boxes.is_empty());
+                    if update.scope == RevisionScope::Local
+                        && self.region_levels() > 0
+                        && update.levels.len() > 1
+                        && camera_idle
+                        && update.levels[0].camera_scan.is_none()
+                        && update.levels[0].boxes.is_empty()
+                        && coarse_updated
+                    {
+                        deferred_edit_cells =
+                            Self::defer_regional_edit_cells(&mut update.levels[0], grid, min_cells);
+                        stats.deferred_edit_cells = deferred_edit_cells as u64;
+                    }
+                }
                 // Conservative is verification-driven now. Replacement slots
                 // are needed for dirty resident bricks; empty dirty cells only
-                // consume a slot if their bake finds a surface.
+                // consume a slot if their bake finds a surface. The fine cells
+                // a progressive edit deferred need no coarse-stage slots; the
+                // region refill admits them in bounded batches later.
                 let needed = if mutation.scope == RevisionScope::Conservative {
                     dirty_resident
                 } else {
-                    dirty as usize
+                    (dirty as usize).saturating_sub(deferred_edit_cells)
                 };
                 if self.allocator.available() < needed.saturating_add(self.edit_headroom) {
                     return Err(ClipmapError::EditRejected {
@@ -2822,6 +2923,57 @@ impl ClipmapStream {
             );
         }
         Ok((update, stats))
+    }
+
+    /// Turn the finest level's edit work into unresolved cells.
+    ///
+    /// The coarse levels already carry the new revision, so the tracer can
+    /// fall back to them immediately. The cells are picked up by the ordinary
+    /// missing-region scheduler after publication. Returns how many resolved
+    /// cells were downgraded.
+    fn defer_regional_edit_cells(level: &mut PendingLevel, grid: usize, min_cells: usize) -> usize {
+        let Some(cells) = level.cells.as_ref() else {
+            return 0;
+        };
+        let mut seen = vec![false; grid * grid * grid];
+        let mut affected = Vec::new();
+        for &cell in &level.direct_cells {
+            if !seen[cell as usize] {
+                seen[cell as usize] = true;
+                affected.push(cell);
+            }
+        }
+        for box_ in &level.edit_boxes {
+            for z in box_.min[2]..=box_.max[2] {
+                for y in box_.min[1]..=box_.max[1] {
+                    for x in box_.min[0]..=box_.max[0] {
+                        let cell = grid_index(x as usize, y as usize, z as usize, grid) as u32;
+                        if !seen[cell as usize] {
+                            seen[cell as usize] = true;
+                            affected.push(cell);
+                        }
+                    }
+                }
+            }
+        }
+        let deferred: Vec<u32> = affected
+            .into_iter()
+            .filter(|&cell| cells[cell as usize] != UNRESOLVED_SLOT)
+            .collect();
+        if deferred.len() < min_cells.max(1) {
+            return 0;
+        }
+        let Some(cells) = level.cells.as_mut() else {
+            return 0;
+        };
+        for cell in &deferred {
+            cells[*cell as usize] = UNRESOLVED_SLOT;
+        }
+        level.direct_cells.clear();
+        level.edit_boxes.clear();
+        level.edit_scan = None;
+        level.planned = None;
+        deferred.len()
     }
 
     /// Mark every retained brick an edit may change, and turn those cells into
@@ -3207,7 +3359,12 @@ impl ClipmapStream {
                         .level(index as u32)
                         .expect("edit level")
                         .domain()?;
-                    targets.push((index, domain, level.direct_cells.clone()));
+                    targets.push(edit_planning::EditPlanTarget {
+                        level: index,
+                        domain,
+                        cells: level.direct_cells.clone(),
+                        known: Vec::new(),
+                    });
                 }
             }
             let planner = self.edit_planner.take();
@@ -3230,6 +3387,7 @@ impl ClipmapStream {
                             targets,
                             &worker_cancelled,
                             alias_duplicates,
+                            KnownOccupancy::Unknown,
                             worker_threads,
                             executor,
                             clock,
@@ -4144,6 +4302,7 @@ impl ClipmapStream {
             revision_number,
             edited,
             scope: _,
+            empty_proof: _,
             camera: _,
             regions: _,
             edit_worker: _,
@@ -4310,6 +4469,15 @@ impl ClipmapStream {
                             patch_blocks,
                         );
                         state.published_cells = next_cells;
+                        if index < region_levels {
+                            // A progressive edit can leave fresh fine holes even
+                            // though this map did not move.
+                            self.missing_regions[index] =
+                                missing_regions(&state.published_cells, pending.origin, grid);
+                            if index > 0 && !self.missing_regions[index].is_empty() {
+                                self.next_region_level = index;
+                            }
+                        }
                         if !patches.is_empty() {
                             let words = patches.iter().map(CellBox::volume).sum::<usize>();
                             upload_bytes += (words * size_of::<u32>()) as u64;
@@ -4333,7 +4501,7 @@ impl ClipmapStream {
                         self.slot_marks[slot as usize] = publish_epoch;
                     }
                 }
-                if index < region_levels && moved {
+                if index < region_levels {
                     self.missing_regions[index] =
                         missing_regions(&next_cells, pending.origin, grid);
                     if index > 0 && !self.missing_regions[index].is_empty() {
@@ -4907,6 +5075,7 @@ struct PrimaryCell {
     level: usize,
     domain: crate::brickmap::BrickmapDomain,
     cell: u32,
+    known: KnownOccupancy,
 }
 
 /// A dirty cell whose world brick another level already plans.
@@ -4933,8 +5102,15 @@ struct PlannedSlice {
 struct PlannerTask {
     level: usize,
     domain: crate::brickmap::BrickmapDomain,
-    /// Global primary position and window cell.
-    cells: Vec<(usize, u32)>,
+    cells: Vec<TaskCell>,
+}
+
+/// One primary cell to plan. `known == Occupied` skips the occupancy descent;
+/// `known == Empty` skips the cell entirely. `Unknown` uses the normal path.
+struct TaskCell {
+    position: usize,
+    cell: u32,
+    known: KnownOccupancy,
 }
 
 /// Cells per work task. Small enough that the newest coarse level cannot leave
@@ -4975,17 +5151,19 @@ fn plan_task(
     planner.reseat(task.domain)?;
     stats.planner_reuses += 1;
     timings.planner_ms += elapsed_ms(clock, reseat_started);
-    let mut position: HashMap<u32, usize> = HashMap::with_capacity(task.cells.len());
-    let cells: Vec<u32> = task
-        .cells
-        .iter()
-        .map(|&(slot, cell)| {
-            position.insert(cell, slot);
-            cell
-        })
-        .collect();
-    let mut cursor = planner.start_target_cursor(&cells)?;
     let base_len = revision.base_len.min(revision.list.len());
+    let mut position: HashMap<u32, usize> = HashMap::with_capacity(task.cells.len());
+    let mut unknown: Vec<u32> = Vec::with_capacity(task.cells.len());
+    for cell in &task.cells {
+        if cell.known == KnownOccupancy::Unknown {
+            position.insert(cell.cell, cell.position);
+            unknown.push(cell.cell);
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(Some(()));
+    }
+    let mut cursor = planner.start_target_cursor(&unknown)?;
     while cursor.remaining() > 0 {
         if cancelled.load(Ordering::Relaxed) {
             return Ok(None);
@@ -5004,37 +5182,60 @@ fn plan_task(
                 stats.empty += 1;
                 continue;
             }
-            let active_started = clock.map(Clock::now);
-            let active = base_active_for(
+            plan_occupied_brick(
+                revision,
                 base_active,
-                &revision.list,
                 &task.domain,
+                task.level,
                 cell,
+                slot,
                 base_len,
                 stats,
+                timings,
+                bricks,
+                clock,
             );
-            timings.active_ms += elapsed_ms(clock, active_started);
-            let bounds_started = clock.map(Clock::now);
-            let bounds = field_bounds(
-                &revision.list,
-                &active,
-                &task.domain.brick_aabb(cell),
-                revision.lipschitz,
-            );
-            timings.bounds_ms += elapsed_ms(clock, bounds_started);
-            bricks.push((
-                slot,
-                PreparedBrick {
-                    level: task.level,
-                    cell,
-                    active,
-                    bounds,
-                    alias_of: None,
-                },
-            ));
         }
     }
     Ok(Some(()))
+}
+
+/// Prepare one known-occupied prepared brick: its active edit list and bounds.
+#[allow(clippy::too_many_arguments)]
+fn plan_occupied_brick(
+    revision: &RevisionRef,
+    base_active: &mut HashMap<BaseActiveKey, BaseActiveEntry>,
+    domain: &crate::brickmap::BrickmapDomain,
+    level: usize,
+    cell: u32,
+    position: usize,
+    base_len: usize,
+    stats: &mut StreamStats,
+    timings: &mut WorkerTimings,
+    bricks: &mut Vec<(usize, PreparedBrick)>,
+    clock: Option<&dyn Clock>,
+) {
+    let active_started = clock.map(Clock::now);
+    let active = base_active_for(base_active, &revision.list, domain, cell, base_len, stats);
+    timings.active_ms += elapsed_ms(clock, active_started);
+    let bounds_started = clock.map(Clock::now);
+    let bounds = field_bounds(
+        &revision.list,
+        &active,
+        &domain.brick_aabb(cell),
+        revision.lipschitz,
+    );
+    timings.bounds_ms += elapsed_ms(clock, bounds_started);
+    bricks.push((
+        position,
+        PreparedBrick {
+            level,
+            cell,
+            active,
+            bounds,
+            alias_of: None,
+        },
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5042,9 +5243,10 @@ fn prepare_local_edit(
     planner: Option<CellPlanner>,
     base_active: HashMap<BaseActiveKey, BaseActiveEntry>,
     revision: RevisionRef,
-    targets: Vec<(usize, crate::brickmap::BrickmapDomain, Vec<u32>)>,
+    targets: Vec<edit_planning::EditPlanTarget>,
     cancelled: &AtomicBool,
     alias_duplicates: bool,
+    known: KnownOccupancy,
     threads: usize,
     executor: &dyn Executor,
     clock: Option<&dyn Clock>,
@@ -5055,23 +5257,42 @@ fn prepare_local_edit(
     // bake. The first level to claim a world brick plans it.
     let mut primaries: Vec<PrimaryCell> = Vec::new();
     let mut aliases: Vec<AliasCell> = Vec::new();
-    let mut known: HashMap<WorldBrick, usize> = HashMap::new();
-    for (level, domain, cells) in &targets {
-        for &cell in cells {
-            let key = world_brick(domain, cell);
-            match alias_duplicates.then(|| known.get(&key).copied()).flatten() {
+    let mut claimed: HashMap<WorldBrick, usize> = HashMap::new();
+    // A caller-known cell covers its whole world brick, including duplicates
+    // on other levels. Build that set up front so aliases inherit the same
+    // assumption regardless of target order.
+    let mut forced_worlds: std::collections::HashSet<WorldBrick> = std::collections::HashSet::new();
+    if known != KnownOccupancy::Unknown {
+        for target in &targets {
+            for &cell in &target.known {
+                forced_worlds.insert(world_brick(&target.domain, cell));
+            }
+        }
+    }
+    for target in &targets {
+        for &cell in &target.cells {
+            let key = world_brick(&target.domain, cell);
+            match alias_duplicates
+                .then(|| claimed.get(&key).copied())
+                .flatten()
+            {
                 Some(source) => aliases.push(AliasCell {
-                    level: *level,
+                    level: target.level,
                     cell,
                     source,
                     key,
                 }),
                 None => {
-                    known.insert(key, primaries.len());
+                    claimed.insert(key, primaries.len());
                     primaries.push(PrimaryCell {
-                        level: *level,
-                        domain: *domain,
+                        level: target.level,
+                        domain: target.domain,
                         cell,
+                        known: if forced_worlds.contains(&key) {
+                            known
+                        } else {
+                            KnownOccupancy::Unknown
+                        },
                     });
                 }
             }
@@ -5096,7 +5317,11 @@ fn prepare_local_edit(
                 cells: run
                     .iter()
                     .enumerate()
-                    .map(|(offset, primary)| (base + offset, primary.cell))
+                    .map(|(offset, primary)| TaskCell {
+                        position: base + offset,
+                        cell: primary.cell,
+                        known: primary.known,
+                    })
                     .collect(),
             });
             base += run.len();

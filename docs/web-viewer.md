@@ -117,7 +117,10 @@ Useful for sharing a view and for captures:
 &perf_camera_probe=1   sample near-view fine coverage with perf=1
 &perf_camera_regions=1 compare Large World with only L0 streamed by region
 &perf_edit_worker=0    disable the default edit-planning worker for comparison
+&perf_edit_workers=N   override the edit-planner pool size (default: Sculpt adapts to CPU count)
 &perf_edit_priority=1 try publishing edits on resident coverage before camera moves
+&perf_progressive=0 disable coarse-first local edit publication in Sculpt
+&perf_progressive_cells=N override the fine-cell threshold for coarse-first Sculpt edits
 &perf_gpu=1        collect GPU trace-pass timestamps with perf=1 when supported
 &perf_turn_scale=0 keep the selected resolution throughout a fast turn
 &perf_frame_queue=0 disable the WebGPU frame queue limit for comparison
@@ -153,7 +156,8 @@ and the game HUD is replaced by a brush shelf.
 | Size slider / `[` `]` | Brush radius, 5–80 cm |
 | Smooth slider | Blend width as a percentage of the radius |
 | `X` | Swap Add ↔ Subtract |
-| Undo dab / `Z` | Remove the last dab |
+| Undo / `Z` | Undo the last stroke |
+| Redo / `Shift+Z` | Reapply the last undone stroke |
 | `R` / `G` | Reset camera / frame the sphere |
 | `H` | Show or hide the sculpt shelf and hint |
 
@@ -167,6 +171,19 @@ as in the other editable scenes. The ring cursor shows the projected brush
 radius at the surface under the pointer, dims off the clay, and turns warm
 when the brush is subtracting. On touch devices, one finger follows the same
 sculpt-or-orbit rule, while two fingers orbit and pinch-zoom around the sphere.
+Each press-drag-release is one undo step even when it lays many dabs; Redo is
+cleared by the next new stroke. The shelf's Undo and Redo buttons mirror `Z`
+and `Shift+Z`.
+
+Large edits publish coarse-first. When the camera is settled and a local stamp
+would rebake at least 32,768 fine cells (roughly a 40 cm brush and up at the
+opening view), the transaction updates the fallback levels and immediately
+publishes them while
+marking the affected L0 cells unresolved. The tracer shows the new edit through
+L1 at once, and the ordinary region scheduler refills L0 while you keep
+sculpting. Time to first visible feedback drops; full-resolution convergence
+takes a little longer. Use `perf_progressive=0` to compare with the atomic
+path, or `perf_progressive_cells=N` to move the threshold.
 
 ## Three Uprights
 
@@ -474,35 +491,47 @@ On the 2 km route, the reversal-only mode redirected work in two of the
 three runs. Recovery ranged from 175–291 ms versus 213–1,100 ms for the
 current scheduler. The median p95 frame interval was 23.7 ms versus 23.2 ms.
 
-### Browser edit-planning worker
+### Browser edit-planning workers
 
-Streaming worlds start a dedicated edit-planning worker by default. Set
-`perf_edit_worker=0` to use serial planning. The worker loads the generated
-base once and retains its planner and caches
-between revisions. It receives the ordered sphere suffix and the dirty-cell
-lists for an admitted edit. The browser transfers the request and reply as
-typed buffers. Each Wasm instance owns its memory.
+Streaming worlds plan edits off the main thread. Most generated worlds start
+one worker; Sculpt starts a pool, sized from the reported CPU count and capped
+at eight (or four when the count is unavailable). Set `perf_edit_worker=0` to
+use serial planning, or `perf_edit_workers=N` to override the pool size.
+
+Each worker loads the generated base once and retains its own planner and
+caches between revisions. For a large target, the viewer splits the target
+cells into contiguous shards and sends each shard the same ordered sphere
+suffix plus its cells. Cells the caller can already prove empty travel with
+their shard as hints, so no worker walks them. Each Wasm instance owns its
+memory and returns its prepared bricks; the viewer combines the shards, checks
+the revision and every brick, and only then commits the plan. Spelling the
+same request to several workers adds a little fixed work and can split
+coincident-lattice alias groups, so small targets stay on one worker.
 
 The viewer still admits transactions, finds dirty cells, and owns the atlas,
 bake submission and publication. Camera planning and edits combined with a
-camera move use the normal in-frame path. If the worker is unavailable,
+camera move use the normal in-frame path. If any worker is unavailable,
 returns an invalid reply or times out, the viewer finishes with serial
-planning. Scenes and quality changes start a fresh worker.
+planning. Scenes and quality changes start fresh workers.
 
-When a worker reply arrives with time before the next frame and the
-background GPU fence is clear, the viewer can bake the first prepared batch
-immediately using the existing between-frame budget. Publication still happens
-in the frame callback after every batch is ready.
+When replies arrive with time before the next frame and the background GPU
+fence is clear, the viewer can bake the first prepared batch immediately using
+the existing between-frame budget. Publication still happens in the frame
+callback after every batch is ready.
 
-With `perf=1`, `edit-worker-warmup` records when the worker becomes ready,
-`edit-worker-submit` records request preparation and size, and
-`edit-worker-plan` records the wall time to apply the reply. Its `workerMs`
-field is processing time measured inside the worker, and
-`workerMemoryBytes` reports the size of the worker's Wasm linear memory. Compare
-`stamp-to-submit` and frame timings in the control and worker captures.
+With `perf=1`, `edit-worker-warmup` records when all workers became ready
+(with a `workers` count), `edit-worker-submit` records request preparation,
+total size and `shards`, and `edit-worker-plan` emits one sample per shard.
+Each plan sample carries `workerMs`, its shard index and count, and the worker's
+phase breakdown: `decodeMs`, `plannerMs`, `occupancyMs`, `activeMs`,
+`boundsMs`, `threads`, plus `activeRefs` and `maxActive` for the prepared
+active lists. `workerMemoryBytes` reports the size of that worker's Wasm linear
+memory. Sum the shard `workerMs` values for total CPU work; the `ms` of the
+samples and `edit-to-submit` still show wall time. Compare `stamp-to-submit`
+and frame timings in the control and worker captures.
 
 Matched headless Chrome 158 runs in the 2 km world used 720p with
-between-frame streaming enabled.
+between-frame streaming enabled and the default single planning worker.
 
 | Workload | Serial planning | Worker planning |
 |---|---:|---:|

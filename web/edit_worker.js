@@ -12,8 +12,9 @@ self.onmessage = async ({ data }) => {
     }
     const started = performance.now();
     const result = planner.plan(data);
+    const timings = planner.last_timings();
     self.postMessage(
-      [performance.now() - started, result, memory.buffer.byteLength],
+      [performance.now() - started, result, memory.buffer.byteLength, timings],
       [result.buffer],
     );
   } catch (error) {

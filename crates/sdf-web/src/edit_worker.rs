@@ -9,7 +9,9 @@ use sdf_core::{
     brickmap::{BRICK_GRID, BrickmapDomain},
     clipmap_stream::{
         ClipmapStream, PreparedBrick,
-        edit_planning::{EditPlanRequest, EditPlanner},
+        edit_planning::{
+            EditPlanRequest, EditPlanTarget, EditPlanner, KnownOccupancy, split_edit_request,
+        },
     },
     math::Transform,
     revision::SceneRevision,
@@ -19,156 +21,277 @@ use web_sys::{ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
 use web_time::Instant;
 
 use crate::{perf::Perf, scenes::SceneId};
+use sdf_core::platform::Platform;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SAFE_REVISION: u64 = (1 << 53) - 1;
+/// Upper bound on browser edit planners. Each worker owns a Wasm instance.
+const MAX_EDIT_WORKERS: usize = 8;
+/// Below this many target cells a sharded plan is not worth the extra messages.
+const MIN_CELLS_PER_WORKER: usize = 256;
+
+type WorkerReply = (f64, Float64Array, f64, Vec<f64>);
 
 #[derive(Default)]
 struct Mailbox {
     ready: bool,
-    ready_at: Option<f64>,
     error: Option<String>,
-    reply: Option<(f64, Float64Array, f64)>,
+    reply: Option<WorkerReply>,
 }
 
-/// Exactly one request can be in flight. Unavailable workers fall back to CPU
-/// slices without invalidating the still-admitted revision.
-pub struct BrowserEditWorker {
+struct WorkerSlot {
     worker: Worker,
     mailbox: Rc<RefCell<Mailbox>>,
+    _message: Closure<dyn FnMut(MessageEvent)>,
+    _error: Closure<dyn FnMut(ErrorEvent)>,
+}
+
+struct PendingPlan {
+    revision: u64,
+    sent: Instant,
+    start: Option<f64>,
+    replies: Vec<Option<WorkerReply>>,
+}
+
+/// At most one sharded request is in flight. A pool of independent Wasm
+/// planners splits the target cells; any worker failure falls back to serial
+/// planning without invalidating the still-admitted revision.
+pub struct BrowserEditWorker {
+    slots: Vec<WorkerSlot>,
     generated_base_len: usize,
     launched: Instant,
     warmup_start: Option<f64>,
-    pending: Option<(u64, Instant, Option<f64>)>,
+    all_ready: bool,
+    pending: Option<PendingPlan>,
     disabled: bool,
-    _message: Closure<dyn FnMut(MessageEvent)>,
-    _error: Closure<dyn FnMut(ErrorEvent)>,
 }
 
 impl BrowserEditWorker {
     pub fn new(
         scene: SceneId,
         generated_base_len: usize,
+        workers: usize,
         perf: Option<&Perf>,
         on_plan_ready: impl Fn() + 'static,
     ) -> Result<Self, JsValue> {
+        let worker_count = workers.clamp(1, MAX_EDIT_WORKERS);
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);
-        let worker = Worker::new_with_options("edit_worker.js", &options)?;
-        let mailbox = Rc::new(RefCell::new(Mailbox::default()));
-        let messages = mailbox.clone();
-        let message = Closure::new(move |event: MessageEvent| {
-            let mut inbox = messages.borrow_mut();
-            let data = event.data();
-            if let Some(status) = data.as_string() {
-                if status == "ready" {
-                    inbox.ready = true;
-                    inbox.ready_at = web_sys::window()
-                        .and_then(|window| window.performance())
-                        .map(|clock| clock.now());
-                } else {
-                    inbox.error = Some(status);
+        let on_ready: Rc<dyn Fn()> = Rc::new(on_plan_ready);
+        let mut slots: Vec<WorkerSlot> = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let worker = match Worker::new_with_options("edit_worker.js", &options) {
+                Ok(worker) => worker,
+                Err(error) => {
+                    for slot in &slots {
+                        slot.worker.terminate();
+                    }
+                    return Err(error);
                 }
-            } else if let Ok(reply) = data.dyn_into::<Array>() {
-                inbox.reply = reply
-                    .get(0)
-                    .as_f64()
-                    .zip(reply.get(1).dyn_into::<Float64Array>().ok())
-                    .zip(reply.get(2).as_f64())
-                    .map(|((elapsed, plan), memory)| (elapsed, plan, memory));
-                if inbox.reply.is_none() {
-                    inbox.error = Some("malformed edit planner reply".into());
+            };
+            let mailbox = Rc::new(RefCell::new(Mailbox::default()));
+            let messages = mailbox.clone();
+            let notify = on_ready.clone();
+            let message = Closure::new(move |event: MessageEvent| {
+                let mut inbox = messages.borrow_mut();
+                let data = event.data();
+                if let Some(status) = data.as_string() {
+                    if status == "ready" {
+                        inbox.ready = true;
+                    } else {
+                        inbox.error = Some(status);
+                    }
+                } else if let Ok(reply) = data.dyn_into::<Array>() {
+                    let timings = reply
+                        .get(3)
+                        .dyn_into::<Float64Array>()
+                        .map(|values| values.to_vec())
+                        .unwrap_or_default();
+                    inbox.reply = reply
+                        .get(0)
+                        .as_f64()
+                        .zip(reply.get(1).dyn_into::<Float64Array>().ok())
+                        .zip(reply.get(2).as_f64())
+                        .map(|((elapsed, plan), memory)| (elapsed, plan, memory, timings));
+                    if inbox.reply.is_none() {
+                        inbox.error = Some("malformed edit planner reply".into());
+                    } else {
+                        drop(inbox);
+                        notify();
+                    }
                 } else {
-                    drop(inbox);
-                    on_plan_ready();
+                    inbox.error = Some("unexpected edit planner reply".into());
                 }
-            } else {
-                inbox.error = Some("unexpected edit planner reply".into());
+            });
+            let errors = mailbox.clone();
+            let error = Closure::new(move |event: ErrorEvent| {
+                errors.borrow_mut().error = Some(event.message());
+            });
+            worker.set_onmessage(Some(message.as_ref().unchecked_ref()));
+            worker.set_onerror(Some(error.as_ref().unchecked_ref()));
+            if let Err(error) = worker.post_message(&JsValue::from_str(scene.label())) {
+                for slot in &slots {
+                    slot.worker.terminate();
+                }
+                worker.terminate();
+                return Err(error);
             }
-        });
-        let errors = mailbox.clone();
-        let error = Closure::new(move |event: ErrorEvent| {
-            errors.borrow_mut().error = Some(event.message());
-        });
-        worker.set_onmessage(Some(message.as_ref().unchecked_ref()));
-        worker.set_onerror(Some(error.as_ref().unchecked_ref()));
-        let state = Self {
-            worker,
-            mailbox,
+            slots.push(WorkerSlot {
+                worker,
+                mailbox,
+                _message: message,
+                _error: error,
+            });
+        }
+        Ok(Self {
+            slots,
             generated_base_len,
             launched: Instant::now(),
             warmup_start: perf.map(Perf::now),
+            all_ready: false,
             pending: None,
             disabled: false,
-            _message: message,
-            _error: error,
-        };
-        state
-            .worker
-            .post_message(&JsValue::from_str(scene.label()))?;
-        Ok(state)
+        })
     }
 
     pub fn poll(&mut self, stream: &mut ClipmapStream, perf: Option<&Perf>) {
         if self.disabled {
             return;
         }
-        let (ready, ready_at, error, reply) = {
-            let mut inbox = self.mailbox.borrow_mut();
-            (
-                inbox.ready,
-                inbox.ready_at.take(),
-                inbox.error.take(),
-                inbox.reply.take(),
-            )
-        };
-        if let Some(error) = error {
-            self.fallback(stream, perf, &error);
-            return;
-        }
-        if !ready {
-            if self.launched.elapsed() > TIMEOUT {
-                self.fallback(stream, perf, "worker startup timed out");
+        let mut received: Vec<Option<WorkerReply>> = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let mut inbox = slot.mailbox.borrow_mut();
+            if let Some(error) = inbox.error.take() {
+                drop(inbox);
+                self.fallback(stream, perf, &error);
+                return;
             }
-            return;
+            received.push(inbox.reply.take());
         }
-        if let (Some(perf), Some(start), Some(end)) = (perf, self.warmup_start.take(), ready_at) {
-            perf.span("edit-worker-warmup", start, end, &[]);
+        if !self.all_ready {
+            let all_ready = self.slots.iter().all(|slot| slot.mailbox.borrow().ready);
+            if !all_ready {
+                if self.launched.elapsed() > TIMEOUT {
+                    self.fallback(stream, perf, "worker startup timed out");
+                }
+                return;
+            }
+            self.all_ready = true;
+            if let (Some(perf), Some(start)) = (perf, self.warmup_start.take()) {
+                perf.span(
+                    "edit-worker-warmup",
+                    start,
+                    perf.now(),
+                    &[("workers", self.slots.len() as f64)],
+                );
+            }
         }
         stream.set_external_edit_planning(true);
-        if let Some((revision, sent, start)) = self.pending {
-            if let Some((worker_ms, values, memory_bytes)) = reply {
-                let decoded = decode_response(&values.to_vec());
-                if let Ok((returned, bricks)) = decoded {
-                    let count = bricks.len();
-                    if returned == revision && stream.complete_edit_plan(revision, bricks) {
-                        self.pending = None;
-                        if let (Some(perf), Some(start)) = (perf, start) {
-                            perf.span(
-                                "edit-worker-plan",
-                                start,
-                                perf.now(),
-                                &[
-                                    ("revision", revision as f64),
-                                    ("workerMs", worker_ms),
-                                    ("replyBytes", f64::from(values.byte_length())),
-                                    ("workerMemoryBytes", memory_bytes),
-                                    ("bricks", count as f64),
-                                ],
-                            );
-                        }
-                        return;
-                    }
-                }
-                self.fallback(stream, perf, "worker returned an invalid plan");
-            } else if sent.elapsed() > TIMEOUT {
-                self.fallback(stream, perf, "worker planning timed out");
+        let Some(pending) = self.pending.as_mut() else {
+            if received.iter().any(Option::is_some) {
+                self.fallback(stream, perf, "unexpected edit worker reply");
             }
+            return;
+        };
+        let shards = pending.replies.len();
+        let mut failure: Option<&'static str> = None;
+        for (index, reply) in received.into_iter().enumerate() {
+            let Some(reply) = reply else { continue };
+            if index >= shards {
+                failure = Some("unexpected edit worker reply");
+                break;
+            }
+            if pending.replies[index].replace(reply).is_some() {
+                failure = Some("duplicate edit worker reply");
+                break;
+            }
+        }
+        let done = pending.replies.iter().all(Option::is_some);
+        if failure.is_none() && !done && pending.sent.elapsed() > TIMEOUT {
+            failure = Some("worker planning timed out");
+        }
+        if let Some(reason) = failure {
+            self.fallback(stream, perf, reason);
+            return;
+        }
+        if !done {
+            return;
+        }
+        let pending = self.pending.take().expect("pending edit plan");
+        if let Err(reason) = self.finish_plan(pending, stream, perf) {
+            self.fallback(stream, perf, &reason);
         }
     }
 
+    fn finish_plan(
+        &mut self,
+        pending: PendingPlan,
+        stream: &mut ClipmapStream,
+        perf: Option<&Perf>,
+    ) -> Result<(), String> {
+        let PendingPlan {
+            revision,
+            sent: _,
+            start,
+            replies,
+        } = pending;
+        let shards = replies.len();
+        let mut bricks = Vec::new();
+        let mut reports = Vec::with_capacity(shards);
+        let mut total = 0;
+        for (shard, reply) in replies.into_iter().enumerate() {
+            let reply = reply.ok_or_else(|| "missing edit worker reply".to_string())?;
+            let (worker_ms, values, memory_bytes, timings) = reply;
+            let bytes = u64::from(values.byte_length());
+            let (returned, shard_bricks) =
+                decode_response(&values.to_vec()).map_err(|error| error.to_string())?;
+            if returned != revision {
+                return Err(format!(
+                    "edit worker revision mismatch: expected {revision}, got {returned}"
+                ));
+            }
+            let count = shard_bricks.len();
+            total += count;
+            reports.push((shard, worker_ms, bytes, memory_bytes, timings, count));
+            bricks.extend(shard_bricks);
+        }
+        if !stream.complete_edit_plan(revision, bricks) {
+            return Err("worker returned an invalid plan".into());
+        }
+        if let (Some(perf), Some(start)) = (perf, start) {
+            let now = perf.now();
+            for (shard, worker_ms, bytes, memory_bytes, timings, count) in reports {
+                perf.span(
+                    "edit-worker-plan",
+                    start,
+                    now,
+                    &[
+                        ("revision", revision as f64),
+                        ("workerMs", worker_ms),
+                        ("shard", shard as f64),
+                        ("shards", shards as f64),
+                        ("replyBytes", bytes as f64),
+                        ("workerMemoryBytes", memory_bytes),
+                        ("bricks", count as f64),
+                        ("totalBricks", total as f64),
+                        ("decodeMs", timings.first().copied().unwrap_or(0.0)),
+                        ("planMs", timings.get(1).copied().unwrap_or(0.0)),
+                        ("plannerMs", timings.get(2).copied().unwrap_or(0.0)),
+                        ("occupancyMs", timings.get(3).copied().unwrap_or(0.0)),
+                        ("activeMs", timings.get(4).copied().unwrap_or(0.0)),
+                        ("boundsMs", timings.get(5).copied().unwrap_or(0.0)),
+                        ("threads", timings.get(6).copied().unwrap_or(0.0)),
+                        ("activeRefs", timings.get(7).copied().unwrap_or(0.0)),
+                        ("maxActive", timings.get(8).copied().unwrap_or(0.0)),
+                    ],
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub fn submit(&mut self, stream: &mut ClipmapStream, perf: Option<&Perf>) {
-        if self.disabled || self.pending.is_some() {
+        if self.disabled || self.pending.is_some() || !self.all_ready {
             return;
         }
         let Some(request) = stream.take_edit_plan_request() else {
@@ -176,35 +299,58 @@ impl BrowserEditWorker {
         };
         let started = perf.map(Perf::now);
         let revision = request.revision.number;
-        let result = encode_request(request, self.generated_base_len)
-            .map_err(JsValue::from_str)
-            .and_then(|values| {
-                let payload = Float64Array::from(values.as_slice());
-                let bytes = payload.byte_length();
-                let transfer = Array::of1(&payload.buffer());
-                self.worker
-                    .post_message_with_transfer(&payload, &transfer)?;
-                Ok(bytes)
-            });
-        match result {
-            Ok(bytes) => {
-                self.pending = Some((revision, Instant::now(), started));
-                if let (Some(perf), Some(start)) = (perf, started) {
-                    perf.span(
-                        "edit-worker-submit",
-                        start,
-                        perf.now(),
-                        &[
-                            ("revision", revision as f64),
-                            ("requestBytes", f64::from(bytes)),
-                        ],
-                    );
+        let total_cells: usize = request
+            .targets
+            .iter()
+            .map(|target| target.cells.len())
+            .sum();
+        let wanted = total_cells.div_ceil(MIN_CELLS_PER_WORKER).max(1);
+        let shard_limit = wanted.min(self.slots.len());
+        let shard_requests = split_edit_request(request, shard_limit);
+        if shard_requests.is_empty() {
+            self.fallback(stream, perf, "edit worker request had no target cells");
+            return;
+        }
+        let shards = shard_requests.len();
+        let mut request_bytes = 0u64;
+        for (index, shard) in shard_requests.into_iter().enumerate() {
+            let values = match encode_request(shard, self.generated_base_len) {
+                Ok(values) => values,
+                Err(reason) => {
+                    self.fallback(stream, perf, reason);
+                    return;
                 }
-            }
-            Err(error) => {
+            };
+            let payload = Float64Array::from(values.as_slice());
+            let bytes = u64::from(payload.byte_length());
+            let transfer = Array::of1(&payload.buffer());
+            if let Err(error) = self.slots[index]
+                .worker
+                .post_message_with_transfer(&payload, &transfer)
+            {
                 let reason = error.as_string().unwrap_or_else(|| format!("{error:?}"));
                 self.fallback(stream, perf, &reason);
+                return;
             }
+            request_bytes += bytes;
+        }
+        self.pending = Some(PendingPlan {
+            revision,
+            sent: Instant::now(),
+            start: started,
+            replies: (0..shards).map(|_| None).collect(),
+        });
+        if let (Some(perf), Some(start)) = (perf, started) {
+            perf.span(
+                "edit-worker-submit",
+                start,
+                perf.now(),
+                &[
+                    ("revision", revision as f64),
+                    ("requestBytes", request_bytes as f64),
+                    ("shards", shards as f64),
+                ],
+            );
         }
     }
 
@@ -215,7 +361,9 @@ impl BrowserEditWorker {
             perf.span("edit-worker-fallback", end, end, &[]);
         }
         stream.set_external_edit_planning(false);
-        self.worker.terminate();
+        for slot in &self.slots {
+            slot.worker.terminate();
+        }
         self.pending = None;
         self.disabled = true;
     }
@@ -223,9 +371,11 @@ impl BrowserEditWorker {
 
 impl Drop for BrowserEditWorker {
     fn drop(&mut self) {
-        self.worker.set_onmessage(None);
-        self.worker.set_onerror(None);
-        self.worker.terminate();
+        for slot in &self.slots {
+            slot.worker.set_onmessage(None);
+            slot.worker.set_onerror(None);
+            slot.worker.terminate();
+        }
     }
 }
 
@@ -235,6 +385,9 @@ impl Drop for BrowserEditWorker {
 pub struct BrowserPlanner {
     base: EditList,
     planner: EditPlanner,
+    /// decode, plan, planner's setup/occupancy/active/bounds/threads, then the
+    /// active edit reference total and maximum.
+    last_timings: [f64; 9],
 }
 
 #[wasm_bindgen]
@@ -247,18 +400,55 @@ impl BrowserPlanner {
         Ok(Self {
             base: loaded.list,
             planner: EditPlanner::default(),
+            last_timings: [0.0; 9],
         })
     }
 
     pub fn plan(&mut self, values: &[f64]) -> Result<Float64Array, JsValue> {
+        let decode_started = Instant::now();
         let request = decode_request(values, &self.base).map_err(JsValue::from_str)?;
+        let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
         let revision = request.revision.number;
+        let plan_started = Instant::now();
+        let clock = sdf_platform_web::WEB
+            .clock()
+            .expect("web platform supplies a clock");
         let bricks = self
             .planner
-            .plan(request)
+            .plan_timed(request, clock)
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
+        let phases = self.planner.last_timings();
+        let active_refs: usize = bricks
+            .iter()
+            .filter(|brick| brick.alias_of.is_none())
+            .map(|brick| brick.active.len())
+            .sum();
+        let max_active = bricks
+            .iter()
+            .filter(|brick| brick.alias_of.is_none())
+            .map(|brick| brick.active.len())
+            .max()
+            .unwrap_or(0);
+        self.last_timings = [
+            decode_ms,
+            plan_ms,
+            phases.planner_ms,
+            phases.occupancy_ms,
+            phases.active_ms,
+            phases.bounds_ms,
+            phases.threads as f64,
+            active_refs as f64,
+            max_active as f64,
+        ];
         let output = encode_response(revision, bricks);
         Ok(Float64Array::from(output.as_slice()))
+    }
+
+    /// Timing breakdown of the last `plan` call, in milliseconds:
+    /// decode, plan, planner setup, occupancy, active lists, bounds, threads.
+    pub fn last_timings(&self) -> Float64Array {
+        Float64Array::from(self.last_timings.as_slice())
     }
 }
 
@@ -291,18 +481,24 @@ fn encode_request(request: EditPlanRequest, generated: usize) -> Result<Vec<f64>
             radius,
         ]);
     }
+    data.push(match request.known {
+        KnownOccupancy::Unknown => 0.0,
+        KnownOccupancy::Empty => 1.0,
+    });
     data.push(request.targets.len() as f64);
-    for (level, domain, cells) in request.targets {
-        let origin = domain.origin();
+    for target in request.targets {
+        let origin = target.domain.origin();
         data.extend([
-            level as f64,
+            target.level as f64,
             origin.x,
             origin.y,
             origin.z,
-            domain.brick_size(),
-            cells.len() as f64,
+            target.domain.brick_size(),
+            target.cells.len() as f64,
         ]);
-        data.extend(cells.into_iter().map(f64::from));
+        data.extend(target.cells.into_iter().map(f64::from));
+        data.push(target.known.len() as f64);
+        data.extend(target.known.into_iter().map(f64::from));
     }
     Ok(data)
 }
@@ -350,6 +546,11 @@ fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'
         };
         list.push(op, Node::translate(center, Node::sphere(radius)));
     }
+    let known = match values.number()? as u32 {
+        0 => KnownOccupancy::Unknown,
+        1 => KnownOccupancy::Empty,
+        _ => return Err("invalid known occupancy"),
+    };
     let count = values.count()?;
     let targets = (0..count)
         .map(|_| {
@@ -362,7 +563,19 @@ fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'
             if cells.iter().any(|&cell| cell as usize >= domain.capacity()) {
                 return Err("invalid dirty cell");
             }
-            Ok((level, domain, cells))
+            let known_cells = values.ids()?;
+            if known_cells
+                .iter()
+                .any(|&cell| cell as usize >= domain.capacity())
+            {
+                return Err("invalid known cell");
+            }
+            Ok(EditPlanTarget {
+                level,
+                domain,
+                cells,
+                known: known_cells,
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
     if targets.is_empty() || !values.0.is_empty() {
@@ -379,6 +592,7 @@ fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'
         revision,
         targets,
         alias_duplicates,
+        known,
     })
 }
 

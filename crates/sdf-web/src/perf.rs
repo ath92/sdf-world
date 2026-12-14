@@ -341,6 +341,8 @@ impl Perf {
                     "editRegionPublications",
                     step.stream.edit_region_publications as f64,
                 ),
+                ("progressiveEdits", step.stream.progressive_edits as f64),
+                ("deferredEditCells", step.stream.deferred_edit_cells as f64),
                 ("focusLagM", step.focus_lag),
                 (
                     "requestedFocusLagM",

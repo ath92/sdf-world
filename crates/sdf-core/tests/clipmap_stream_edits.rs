@@ -258,6 +258,77 @@ fn edit_planning_schedules_the_same_bricks_with_or_without_workers() {
 }
 
 #[test]
+fn occupancy_hints_keep_the_edit_schedule() {
+    // A union or subtraction whose solid closes a whole target brick proves
+    // that brick empty. Both proofs must schedule exactly the same bricks as
+    // the serial path.
+    use sdf_core::clipmap_stream::edit_planning::{EditPlanner, KnownOccupancy};
+
+    struct ClockOnly;
+    impl Platform for ClockOnly {
+        fn clock(&self) -> Option<&dyn Clock> {
+            Some(&sdf_platform_native::NATIVE)
+        }
+    }
+
+    let scene = Node::sphere(1.0);
+    for (op, expected) in [
+        (EditOp::Union, KnownOccupancy::Empty),
+        (EditOp::Subtract, KnownOccupancy::Empty),
+    ] {
+        let mut session = EditSession::new(scene.clone()).expect("session");
+        session.add(
+            op,
+            Node::translate(Vec3::new(1.0, 0.0, 0.0), Node::sphere(0.5)),
+        );
+        let revision = session.freeze();
+        type Schedule = Vec<(u32, u32, Vec<u32>)>;
+        let run = |external: bool| -> Schedule {
+            let mut stream = stream_at_with_platform(&scene, Vec3::ZERO, 2, 4.0, &ClockOnly);
+            assert!(stream.queue_revision(revision.clone()));
+            stream.maybe_recenter(Vec3::ZERO).expect("edit transaction");
+            if external {
+                stream.set_external_edit_planning(true);
+                let request = stream.take_edit_plan_request().expect("worker request");
+                assert_eq!(request.known, expected, "op {op:?}");
+                let known: usize = request
+                    .targets
+                    .iter()
+                    .map(|target| target.known.len())
+                    .sum();
+                assert!(known > 0, "op {op:?} produced no known occupancy cells");
+                let mut worker = EditPlanner::default();
+                let bricks = worker.plan(request).expect("worker plan");
+                assert!(stream.complete_edit_plan(revision.number, bricks));
+                stream.set_external_edit_planning(false);
+            }
+            let jobs = drain(
+                &mut stream,
+                &revision.scene,
+                &revision.list,
+                &revision.index,
+                512,
+            );
+            assert!(stream.ready_to_publish());
+            stream.publish().expect("publish edit");
+            let mut schedule: Schedule = jobs
+                .into_iter()
+                .map(|job| (job.level, job.cell, job.active))
+                .collect();
+            schedule.sort_unstable();
+            schedule
+        };
+        let serial = run(false);
+        let external = run(true);
+        assert!(!serial.is_empty(), "op {op:?} scheduled nothing");
+        assert_eq!(
+            external, serial,
+            "occupancy hints changed the schedule for {op:?}"
+        );
+    }
+}
+
+#[test]
 fn a_local_add_rebakes_only_its_region_and_matches_a_fresh_plan() {
     let scene = Node::intersection([
         Node::sphere(12.0),

@@ -642,6 +642,170 @@ fn an_edit_updates_coarse_coverage_and_prioritizes_its_missing_fine_region() {
 }
 
 #[test]
+fn a_large_local_edit_publishes_coarse_first_then_refills_fine_regions() {
+    let base = Node::sphere(2.0);
+    let config = ClipmapConfig {
+        coverage: Coverage::RingRegions(1),
+        base_extent: 4.0,
+        levels: 3,
+        ..config(3)
+    };
+    let capacity = atlas_capacity(512);
+    let plan = ClipmapPlan::plan(
+        &base,
+        Clipmap::around(config, Vec3::ZERO).unwrap(),
+        capacity,
+    )
+    .unwrap();
+    let mut session = EditSession::new(base).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, capacity).unwrap();
+    stream.set_revision(session.freeze());
+    stream.seed_bounds().unwrap();
+    stream.set_progressive_edit_min_cells(Some(1));
+    stream.set_prioritize_edit_regions(true);
+
+    let centre = Vec3::new(0.0, 1.2, 1.6);
+    let fine = stream.clipmap().level(0).unwrap();
+    let target_cell = fine.brick_index(fine.brick_coords(centre).unwrap()) as usize;
+    assert_ne!(
+        stream.published_cells(0).unwrap()[target_cell],
+        UNRESOLVED_SLOT,
+        "fixture needs a resolved fine cell under the edit"
+    );
+    session.add(EditOp::Union, Node::translate(centre, Node::sphere(0.5)));
+    let revision = session.freeze();
+    assert!(stream.queue_revision(revision.clone()));
+    stream.maybe_recenter(Vec3::ZERO).expect("edit transaction");
+    let jobs = drain(
+        &mut stream,
+        &revision.scene,
+        &revision.list,
+        &revision.index,
+        4096,
+    );
+    assert!(!jobs.is_empty());
+    assert!(
+        jobs.iter().all(|job| job.level > 0),
+        "level 0 should be deferred, scheduled {:?}",
+        jobs.iter()
+            .map(|job| (job.level, job.cell))
+            .collect::<Vec<_>>()
+    );
+    assert!(stream.ready_to_publish());
+    let published = stream.publish().unwrap();
+    assert!(published.edited);
+    assert_eq!(
+        stream.published_cells(0).unwrap()[target_cell],
+        UNRESOLVED_SLOT
+    );
+    assert_eq!(stream.revision_number(), revision.number);
+    assert!(stream.stats().progressive_edits >= 1);
+    assert!(stream.stats().deferred_edit_cells > 0);
+    assert!(stream.has_deferred_camera_work(Vec3::ZERO));
+    stream.validate_published().unwrap();
+
+    // The complete fallback already carries the edit at the new revision.
+    let fallback = stream.clipmap().level(1).unwrap();
+    let fallback_cell = fallback.brick_index(fallback.brick_coords(centre).unwrap()) as usize;
+    assert_ne!(
+        stream.published_cells(1).unwrap()[fallback_cell],
+        UNRESOLVED_SLOT
+    );
+
+    for _ in 0..256 {
+        if !stream
+            .published_cells(0)
+            .unwrap()
+            .contains(&UNRESOLVED_SLOT)
+        {
+            break;
+        }
+        let _ = stream.update_camera(view(), Vec3::ZERO);
+        let _ = drain(
+            &mut stream,
+            &revision.scene,
+            &revision.list,
+            &revision.index,
+            4096,
+        );
+        if stream.ready_to_publish() {
+            let publication = stream.publish().unwrap();
+            assert!(!publication.edited, "refill must keep the edit revision");
+        }
+    }
+    assert!(
+        !stream
+            .published_cells(0)
+            .unwrap()
+            .contains(&UNRESOLVED_SLOT),
+        "fine regions never refilled"
+    );
+
+    // Once the regions are back, every cell agrees with a fresh plan.
+    let reference = ClipmapPlan::plan(&revision.scene, stream.clipmap().clone(), capacity).unwrap();
+    for (level, expected) in reference.levels.iter().enumerate() {
+        let cells = stream.published_cells(level).unwrap();
+        for (cell, (&actual, &want)) in cells.iter().zip(&expected.cells).enumerate() {
+            assert_ne!(actual, UNRESOLVED_SLOT, "level {level} cell {cell}");
+            assert_eq!(
+                actual == EMPTY_SLOT,
+                want == EMPTY_SLOT,
+                "level {level} cell {cell}"
+            );
+        }
+    }
+    stream.validate_published().unwrap();
+}
+
+#[test]
+fn a_small_or_below_threshold_edit_stays_atomic() {
+    let base = Node::sphere(2.0);
+    let config = ClipmapConfig {
+        coverage: Coverage::RingRegions(1),
+        base_extent: 4.0,
+        levels: 3,
+        ..config(3)
+    };
+    let capacity = atlas_capacity(512);
+    let plan = ClipmapPlan::plan(
+        &base,
+        Clipmap::around(config, Vec3::ZERO).unwrap(),
+        capacity,
+    )
+    .unwrap();
+    let mut session = EditSession::new(base).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, capacity).unwrap();
+    stream.set_revision(session.freeze());
+    stream.seed_bounds().unwrap();
+    stream.set_progressive_edit_min_cells(Some(usize::MAX));
+
+    let centre = Vec3::new(0.0, 1.2, 1.6);
+    session.add(EditOp::Union, Node::translate(centre, Node::sphere(0.5)));
+    let revision = session.freeze();
+    assert!(stream.queue_revision(revision.clone()));
+    stream.maybe_recenter(Vec3::ZERO).expect("edit transaction");
+    let jobs = drain(
+        &mut stream,
+        &revision.scene,
+        &revision.list,
+        &revision.index,
+        4096,
+    );
+    assert!(jobs.iter().any(|job| job.level == 0));
+    let published = stream.publish().unwrap();
+    assert!(published.edited);
+    let fine = stream.clipmap().level(0).unwrap();
+    let target_cell = fine.brick_index(fine.brick_coords(centre).unwrap()) as usize;
+    assert_ne!(
+        stream.published_cells(0).unwrap()[target_cell],
+        UNRESOLVED_SLOT
+    );
+    assert_eq!(stream.stats().progressive_edits, 0);
+    assert_eq!(stream.stats().deferred_edit_cells, 0);
+    stream.validate_published().unwrap();
+}
+
+#[test]
 fn a_moving_edit_can_publish_on_coarse_coverage_before_the_camera_move() {
     let base = scene();
     let regional = ClipmapConfig {
