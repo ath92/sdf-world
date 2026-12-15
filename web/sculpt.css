@@ -142,7 +142,90 @@
 .sculpt-op:focus-visible,
 #sculpt-undo:focus-visible,
 #sculpt-redo:focus-visible,
-.sculpt-range input:focus-visible {
+.sculpt-range input:focus-visible,
+.sculpt-select:focus-visible,
+.sculpt-color:focus-visible {
+  outline: 2px solid rgba(255, 218, 185, 0.75);
+  outline-offset: 2px;
+}
+
+.sculpt-field {
+  display: block;
+  margin-bottom: 14px;
+}
+
+.sculpt-field .sculpt-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sculpt-note {
+  font-size: 9.5px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  text-transform: none;
+  color: rgba(171, 155, 138, 0.8);
+}
+
+.sculpt-color-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.sculpt-color-field .sculpt-label {
+  margin-bottom: 0;
+}
+
+.sculpt-color {
+  width: 64px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--sculpt-line);
+  border-radius: 8px;
+  background: rgba(255, 240, 220, 0.045);
+  cursor: pointer;
+}
+
+.sculpt-color::-webkit-color-swatch-wrapper {
+  padding: 2px;
+}
+
+.sculpt-color::-webkit-color-swatch {
+  border: 0;
+  border-radius: 6px;
+}
+
+.sculpt-color::-moz-color-swatch {
+  border: 0;
+  border-radius: 6px;
+}
+
+.sculpt-select {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid var(--sculpt-line);
+  border-radius: 10px;
+  background: rgba(255, 240, 220, 0.045);
+  color: var(--sculpt-ink);
+  font-family: var(--sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.sculpt-select:hover {
+  border-color: rgba(255, 225, 195, 0.28);
+  color: #fff7ee;
+}
+
+.sculpt-select:focus-visible {
   outline: 2px solid rgba(255, 218, 185, 0.75);
   outline-offset: 2px;
 }

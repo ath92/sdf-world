@@ -193,6 +193,31 @@ input[type="range"]:disabled {
   opacity: 0.35;
 }
 
+input[type="color"] {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  background: rgba(20, 28, 38, 0.9);
+  cursor: pointer;
+}
+
+input[type="color"]::-webkit-color-swatch-wrapper {
+  padding: 2px;
+}
+
+input[type="color"]::-webkit-color-swatch {
+  border: 0;
+  border-radius: 4px;
+}
+
+input[type="color"]::-moz-color-swatch {
+  border: 0;
+  border-radius: 4px;
+}
+
 .control.range .value {
   width: 46px;
   text-align: right;

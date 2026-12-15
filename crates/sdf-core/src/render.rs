@@ -4,9 +4,10 @@
 //! spatial acceleration. It exists so the fast renderer has a trustworthy image
 //! and depth reference.
 
+use crate::edit::EditList;
 use crate::error::CompileError;
 use crate::gbuffer::GBuffer;
-use crate::material::{MaterialRegion, material_at};
+use crate::material::{MaterialRegion, MaterialSurface, material_at};
 use crate::math::{Ray, Vec3};
 use crate::scene::Node;
 use crate::tape::{Tape, compile};
@@ -166,6 +167,29 @@ pub fn render_frame_with_materials(
     camera: &Camera,
     settings: &RenderSettings,
 ) -> Result<RenderFrame, CompileError> {
+    render_frame_internal(scene, materials, None, camera, settings)
+}
+
+/// Render a reference frame from an ordered edit list, including per-edit
+/// materials. The geometry is the list's field; the material at each hit comes
+/// from the same fold the GPU bake mirrors.
+pub fn render_frame_with_edit_list(
+    list: &EditList,
+    materials: &[MaterialRegion],
+    camera: &Camera,
+    settings: &RenderSettings,
+) -> Result<RenderFrame, CompileError> {
+    let scene = list.to_node();
+    render_frame_internal(&scene, materials, Some(list), camera, settings)
+}
+
+fn render_frame_internal(
+    scene: &Node,
+    materials: &[MaterialRegion],
+    list: Option<&EditList>,
+    camera: &Camera,
+    settings: &RenderSettings,
+) -> Result<RenderFrame, CompileError> {
     let tape = compile(scene)?;
     let step_scale = 1.0 / scene.lipschitz().max(1.0);
     let mut image = Image::new(settings.width, settings.height);
@@ -196,7 +220,15 @@ pub fn render_frame_with_materials(
                         hit.normal.y as f32,
                         hit.normal.z as f32,
                     ];
-                    shade(hit.normal, material_at(materials, hit.point))
+                    let painted = material_at(materials, hit.point);
+                    match list {
+                        Some(list) if list.has_explicit_materials() => {
+                            let base = painted.unwrap_or(Vec3::new(0.78, 0.73, 0.64));
+                            let surface = list.eval_material(hit.point).surface(base);
+                            shade_pbr(hit.normal, camera.eye, hit.point, surface)
+                        }
+                        _ => shade(hit.normal, painted),
+                    }
                 }
                 None => background(ray),
             };
@@ -288,6 +320,50 @@ fn shade(normal: Vec3, albedo: Option<Vec3>) -> Vec3 {
     let sky = Vec3::new(0.16, 0.20, 0.28) * (0.5 + 0.5 * normal.y);
     let color = base * (0.18 + 0.82 * ndl) + ambient + sky * 0.35;
     gamma(color)
+}
+
+fn sky_linear(dir: Vec3) -> Vec3 {
+    let t = (0.5 * (dir.y + 1.0)).clamp(0.0, 1.0);
+    Vec3::new(0.03, 0.04, 0.07).lerp(Vec3::new(0.30, 0.40, 0.55), t)
+}
+
+/// The CPU reference's approximate metallic-roughness shading. It mirrors the
+/// clipmap's direct-sun GGX term and procedural sky reflection closely enough
+/// to exercise the material fold; it is not a pixel oracle for the GPU path.
+fn shade_pbr(normal: Vec3, eye: Vec3, point: Vec3, surface: MaterialSurface) -> Vec3 {
+    let light = Vec3::new(-0.35, 0.8, 0.45).normalize();
+    let ndl = normal.dot(light).max(0.0);
+    let albedo = surface.albedo;
+    let metalness = surface.metalness;
+    let roughness = surface.roughness;
+    let diffuse = albedo * (1.0 - metalness) * (0.42 + 0.58 * ndl);
+    let to_eye = (eye - point).try_normalize().unwrap_or(Vec3::Y);
+    let ndv = normal.dot(to_eye).max(1e-4);
+    let f0 = Vec3::splat(0.04).lerp(albedo, metalness);
+
+    let mut direct_specular = Vec3::ZERO;
+    if ndl > 0.0 {
+        let halfway = (light + to_eye).try_normalize().unwrap_or(normal);
+        let ndh = normal.dot(halfway).max(0.0);
+        let vdh = to_eye.dot(halfway).max(0.0);
+        let a = (roughness * roughness).max(0.002);
+        let a2 = a * a;
+        let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+        let distribution = a2 / (std::f64::consts::PI * denom * denom);
+        let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+        let geometry = (ndv / (ndv * (1.0 - k) + k)) * (ndl / (ndl * (1.0 - k) + k));
+        let fresnel = f0 + (Vec3::ONE - f0) * (1.0 - vdh).powf(5.0);
+        direct_specular = fresnel * distribution * geometry / (4.0 * ndv * ndl)
+            * ndl
+            * 0.58
+            * std::f64::consts::PI;
+    }
+
+    let reflected = (-to_eye).reflect(normal);
+    let env = sky_linear(reflected).lerp(sky_linear(Vec3::Y), roughness);
+    let env_fresnel = f0 + (Vec3::ONE - f0) * (1.0 - ndv).powf(5.0) * (1.0 - roughness);
+    let env_specular = env * env_fresnel * (1.0 - 0.6 * roughness);
+    gamma(diffuse + direct_specular + env_specular)
 }
 
 fn gamma(c: Vec3) -> Vec3 {

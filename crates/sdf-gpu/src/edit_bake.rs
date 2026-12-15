@@ -89,6 +89,7 @@ impl EditBake {
                 const_offset,
                 output_reg: tape.output() as u32,
                 registers: tape.register_count() as u32,
+                material: edit.material.map_or(0, |id| u32::from(id) + 1),
             });
         }
 
@@ -112,6 +113,7 @@ impl EditBake {
                 const_offset: 0,
                 output_reg: 0,
                 registers: 0,
+                material: 0,
             });
         }
 

@@ -47,6 +47,11 @@ echo "==> wasm-bindgen $artefact -> web/pkg"
 rm -rf web/pkg
 wasm-bindgen --target web --out-dir web/pkg "$artefact"
 
+# Cache-bust the module and wasm URLs. A normal reload otherwise reuses the old
+# cached bundle after a rebuild, leaving new HTML wired to old wasm behavior.
+version="$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()[:16])' web/pkg/sdf_web_bg.wasm)"
+printf '{"version":"%s"}\n' "$version" > web/pkg/build.json
+
 if [[ "$serve" == "1" ]]; then
   port="${PORT:-8080}"
   echo "==> serving web/ on http://127.0.0.1:${port}/"

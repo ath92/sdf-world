@@ -31,7 +31,7 @@ use sdf_core::platform::{Clock, Platform};
 use sdf_core::revision::{RevisionRef, RevisionScope, SceneRevision};
 
 use crate::gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
-use crate::material::MaterialBuffer;
+use crate::material::{MaterialBuffer, MaterialPaletteBuffer};
 use sdf_core::{Aabb, Camera, EditIndex, EditList, GBuffer, Image, Node, RenderSettings, Vec3};
 
 use crate::brickmap::BakeParams;
@@ -507,6 +507,10 @@ pub struct ClipmapStats {
     /// The optional per-corner normal atlas (zero when the field gradient
     /// supplies the normal).
     pub normal_atlas_bytes: u64,
+    /// The optional per-brick material atlas (zero until materials are present).
+    pub material_atlas_bytes: u64,
+    /// True when this renderer currently samples a material atlas.
+    pub materials: bool,
     /// Which hit-normal source this renderer was built with.
     pub normals: ClipmapNormalSource,
     /// The packed R8 staging buffer used by the bake (transient per build, but
@@ -727,6 +731,15 @@ pub struct ClipmapRenderer {
     trace_params: wgpu::Buffer,
     pipe_field: crate::dense::CutPipeField,
     materials: MaterialBuffer,
+    material_palette: MaterialPaletteBuffer,
+    /// True once the material atlas holds this scene's material samples.
+    material_enabled: bool,
+    /// Per-brick 4³ material samples. RGB = sRGB coverage-weighted albedo sum,
+    /// A = coverage; the second texture holds metalness/roughness/opacity sums.
+    material_a: wgpu::Texture,
+    material_a_view: wgpu::TextureView,
+    material_b: wgpu::Texture,
+    material_b_view: wgpu::TextureView,
     _cells: Vec<wgpu::Buffer>,
     _instrs: wgpu::Buffer,
     _consts: wgpu::Buffer,
@@ -806,6 +819,8 @@ pub struct ClipmapRenderer {
     detail: Option<DetailRuntime>,
     /// Retained fine-patch map buffer, grown in place by edits.
     detail_map_buffer: wgpu::Buffer,
+    /// Retained fine-patch tree buffer, needed to rebuild the trace bindings.
+    detail_tree: wgpu::Buffer,
     detail_cells: wgpu::Buffer,
     detail_params: wgpu::Buffer,
     /// Fine-patch work staged for the in-flight transaction.
@@ -885,6 +900,8 @@ impl ClipmapRenderer {
         if plan.levels.len() != plan.clipmap.levels().len() {
             return Err("clipmap plan and clipmap level counts disagree".to_string());
         }
+        list.validate_materials()
+            .map_err(|error| format!("scene materials: {error}"))?;
 
         let bake = ClipmapBake::build(list, index, &plan)?;
         let binding_limit = u64::from(device.limits().max_storage_buffer_binding_size);
@@ -943,6 +960,9 @@ impl ClipmapRenderer {
                 storage_entry(11, true),
                 storage_entry(12, true),
                 storage_texture_entry_3d(13, wgpu::TextureFormat::Rgba8Unorm),
+                storage_texture_entry_3d(17, wgpu::TextureFormat::Rgba8Unorm),
+                storage_texture_entry_3d(18, wgpu::TextureFormat::Rgba8Unorm),
+                MaterialPaletteBuffer::layout_entry(),
             ],
         });
         let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -965,6 +985,8 @@ impl ClipmapRenderer {
                 storage_entry(14, false),
                 MaterialBuffer::layout_entry(),
                 sampled_texture_entry_3d(16, false),
+                sampled_texture_entry_3d(17, true),
+                sampled_texture_entry_3d(18, true),
             ],
         });
         let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -993,6 +1015,9 @@ impl ClipmapRenderer {
                 storage_texture_entry_3d(13, wgpu::TextureFormat::Rgba8Unorm),
                 storage_entry(14, true),
                 storage_entry(15, true),
+                storage_texture_entry_3d(17, wgpu::TextureFormat::Rgba8Unorm),
+                storage_texture_entry_3d(18, wgpu::TextureFormat::Rgba8Unorm),
+                MaterialPaletteBuffer::layout_entry(),
             ],
         });
         let bake_gpu_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1057,6 +1082,18 @@ impl ClipmapRenderer {
             view_formats: &[],
         });
         let normal_atlas_view = normal_atlas.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Material samples are stored per brick at 4³ corners, so the atlas is
+        // half the distance atlas side. A 1³ placeholder keeps the bind group
+        // shape fixed until a materialized revision arrives.
+        let material_enabled = list.has_explicit_materials();
+        let material_atlas_side = if material_enabled { atlas_width / 2 } else { 1 };
+        let (material_a, material_a_view, material_b, material_b_view) =
+            create_material_atlas(device, material_atlas_side, material_enabled);
+        let material_palette = MaterialPaletteBuffer::new(device);
+        material_palette
+            .write(queue, list.materials())
+            .map_err(|error| format!("material palette: {error}"))?;
 
         // One pointer grid per level, stacked along z. Cell -> global slot.
         let maps = device.create_texture(&wgpu::TextureDescriptor {
@@ -1290,6 +1327,15 @@ impl ClipmapRenderer {
                             binding: 13,
                             resource: wgpu::BindingResource::TextureView(&normal_atlas_view),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 17,
+                            resource: wgpu::BindingResource::TextureView(&material_a_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 18,
+                            resource: wgpu::BindingResource::TextureView(&material_b_view),
+                        },
+                        material_palette.entry(),
                     ],
                 }),
             );
@@ -1455,6 +1501,14 @@ impl ClipmapRenderer {
                     resource: wgpu::BindingResource::TextureView(&pipe_field.view),
                 },
                 materials.entry(),
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: wgpu::BindingResource::TextureView(&material_a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: wgpu::BindingResource::TextureView(&material_b_view),
+                },
             ],
         });
 
@@ -1475,9 +1529,15 @@ impl ClipmapRenderer {
             )?)
         };
         let level_slots = plan.level_slots();
+        let material_atlas_bytes = if material_enabled {
+            2 * u64::from(material_atlas_side).pow(3) * 4
+        } else {
+            0
+        };
         let persistent_bytes = detail_bytes as u64
             + atlas_bytes
             + normal_atlas_bytes
+            + material_atlas_bytes
             + staging_bytes
             + (meta_count * size_of::<GpuBrickMeta>()) as u64
             + brick_update_bytes
@@ -1497,6 +1557,8 @@ impl ClipmapRenderer {
             atlas_capacity: config.atlas_capacity(),
             atlas_bytes,
             normal_atlas_bytes,
+            material_atlas_bytes,
+            materials: material_enabled,
             normals: config.normals,
             staging_bytes,
             plan_ms: 0.0,
@@ -1531,6 +1593,12 @@ impl ClipmapRenderer {
             trace_params,
             pipe_field,
             materials,
+            material_palette,
+            material_enabled,
+            material_a,
+            material_a_view,
+            material_b,
+            material_b_view,
             _cells: cells_buffers,
             _instrs: instrs,
             _consts: consts,
@@ -1577,6 +1645,7 @@ impl ClipmapRenderer {
             revision: None,
             detail: None,
             detail_map_buffer,
+            detail_tree: detail_tree_buffer,
             detail_cells,
             detail_params,
             pending_detail: None,
@@ -2256,6 +2325,16 @@ impl ClipmapRenderer {
         }) {
             return Ok(());
         }
+        revision
+            .list
+            .validate_materials()
+            .map_err(|error| format!("scene materials: {error}"))?;
+        if revision.list.has_explicit_materials() && !self.material_enabled {
+            self.enable_materials()?;
+        }
+        self.material_palette
+            .write(&self.queue, revision.list.materials())
+            .map_err(|error| format!("material palette: {error}"))?;
         let corpus = EditCorpus::pack_cached(&revision.list, &mut self.corpus_cache)?;
         let capacity_words = corpus.instrs.len() + STREAM_REFS;
         let bytes = (capacity_words * size_of::<u32>()) as u64;
@@ -2397,6 +2476,15 @@ impl ClipmapRenderer {
                         binding: 15,
                         resource: classifier.job_arena_buffer().as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: wgpu::BindingResource::TextureView(&self.material_a_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: wgpu::BindingResource::TextureView(&self.material_b_view),
+                    },
+                    self.material_palette.entry(),
                 ],
             }));
         }
@@ -2513,6 +2601,15 @@ impl ClipmapRenderer {
                     binding: 13,
                     resource: wgpu::BindingResource::TextureView(&self.normal_atlas_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: wgpu::BindingResource::TextureView(&self.material_a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: wgpu::BindingResource::TextureView(&self.material_b_view),
+                },
+                self.material_palette.entry(),
             ],
         })
     }
@@ -3943,23 +4040,51 @@ impl ClipmapRenderer {
     /// read and write the same buffer or texture subresource in one command.
     fn copy_slot_bricks(&mut self, encoder: &mut wgpu::CommandEncoder, slots: &[(u32, u32)]) {
         let meta_size = size_of::<GpuBrickMeta>() as u64;
-        let row_bytes = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let normal_size = u64::from(row_bytes) * 8 * 8;
-        let normal_start =
-            (meta_size * ALIAS_COPY_BRICKS as u64).next_multiple_of(u64::from(row_bytes));
-        if self.alias_copy_scratch.is_none() {
-            let size = if self.normal_atlas_enabled {
-                normal_start + normal_size * ALIAS_COPY_BRICKS as u64
-            } else {
-                meta_size * ALIAS_COPY_BRICKS as u64
-            };
-            self.alias_copy_scratch = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+        let row_bytes = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let normal_size = row_bytes * 8 * 8;
+        let material_size = row_bytes * 4 * 4;
+        let align = |value: u64| value.next_multiple_of(row_bytes);
+        let mut offset = align(meta_size * ALIAS_COPY_BRICKS as u64);
+        let normal_start = if self.normal_atlas_enabled {
+            let start = offset;
+            offset += normal_size * ALIAS_COPY_BRICKS as u64;
+            start
+        } else {
+            0
+        };
+        let material_a_start = if self.material_enabled {
+            let start = offset;
+            offset += material_size * ALIAS_COPY_BRICKS as u64;
+            start
+        } else {
+            0
+        };
+        let material_b_start = if self.material_enabled {
+            let start = offset;
+            offset += material_size * ALIAS_COPY_BRICKS as u64;
+            start
+        } else {
+            0
+        };
+        let required = offset;
+        if self
+            .alias_copy_scratch
+            .as_ref()
+            .is_none_or(|buffer| buffer.size() < required)
+        {
+            let previous = self
+                .alias_copy_scratch
+                .as_ref()
+                .map_or(0, wgpu::Buffer::size);
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("sdf-clipmap-alias-copy-scratch"),
-                size,
+                size: required,
                 usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            }));
-            self.stats.persistent_bytes += size;
+            });
+            self.stats.persistent_bytes =
+                self.stats.persistent_bytes.saturating_sub(previous) + required;
+            self.alias_copy_scratch = Some(buffer);
         }
         let scratch = self
             .alias_copy_scratch
@@ -3969,14 +4094,27 @@ impl ClipmapRenderer {
             buffer: scratch,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: normal_start + normal_size * index as u64,
-                bytes_per_row: Some(row_bytes),
+                bytes_per_row: Some(row_bytes as u32),
                 rows_per_image: Some(8),
             },
         };
-        let extent = wgpu::Extent3d {
+        let material_buffer = |start: u64, index: usize| wgpu::TexelCopyBufferInfo {
+            buffer: scratch,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: start + material_size * index as u64,
+                bytes_per_row: Some(row_bytes as u32),
+                rows_per_image: Some(4),
+            },
+        };
+        let brick_extent = wgpu::Extent3d {
             width: 8,
             height: 8,
             depth_or_array_layers: 8,
+        };
+        let material_extent = wgpu::Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 4,
         };
         for chunk in slots.chunks(ALIAS_COPY_BRICKS) {
             for (index, &(source, _)) in chunk.iter().enumerate() {
@@ -3991,7 +4129,19 @@ impl ClipmapRenderer {
                     encoder.copy_texture_to_buffer(
                         self.brick_texture_copy(&self.normal_atlas, source),
                         normal_buffer(index),
-                        extent,
+                        brick_extent,
+                    );
+                }
+                if self.material_enabled {
+                    encoder.copy_texture_to_buffer(
+                        self.material_texture_copy(&self.material_a, source),
+                        material_buffer(material_a_start, index),
+                        material_extent,
+                    );
+                    encoder.copy_texture_to_buffer(
+                        self.material_texture_copy(&self.material_b, source),
+                        material_buffer(material_b_start, index),
+                        material_extent,
                     );
                 }
             }
@@ -4000,7 +4150,7 @@ impl ClipmapRenderer {
                 encoder.copy_buffer_to_texture(
                     self.atlas_staging_copy(from),
                     self.brick_texture_copy(&self.atlas, target),
-                    extent,
+                    brick_extent,
                 );
                 encoder.copy_buffer_to_buffer(
                     scratch,
@@ -4013,7 +4163,19 @@ impl ClipmapRenderer {
                     encoder.copy_buffer_to_texture(
                         normal_buffer(index),
                         self.brick_texture_copy(&self.normal_atlas, target),
-                        extent,
+                        brick_extent,
+                    );
+                }
+                if self.material_enabled {
+                    encoder.copy_buffer_to_texture(
+                        material_buffer(material_a_start, index),
+                        self.material_texture_copy(&self.material_a, target),
+                        material_extent,
+                    );
+                    encoder.copy_buffer_to_texture(
+                        material_buffer(material_b_start, index),
+                        self.material_texture_copy(&self.material_b, target),
+                        material_extent,
                     );
                 }
             }
@@ -4033,6 +4195,24 @@ impl ClipmapRenderer {
                 x: slot % per_axis * 8,
                 y: (slot / per_axis) % per_axis * 8,
                 z: (slot / (per_axis * per_axis)) * 8,
+            },
+            aspect: wgpu::TextureAspect::All,
+        }
+    }
+
+    fn material_texture_copy<'a>(
+        &self,
+        texture: &'a wgpu::Texture,
+        slot: u32,
+    ) -> wgpu::TexelCopyTextureInfo<'a> {
+        let per_axis = self.atlas_side / 8;
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: slot % per_axis * 4,
+                y: (slot / per_axis) % per_axis * 4,
+                z: (slot / (per_axis * per_axis)) * 4,
             },
             aspect: wgpu::TextureAspect::All,
         }
@@ -4376,9 +4556,152 @@ impl ClipmapRenderer {
             } else {
                 0
             },
-            0,
-            0,
+            u32::from(self.material_enabled),
+            if self.material_enabled {
+                self.atlas_side / 2
+            } else {
+                0
+            },
         ]
+    }
+
+    /// Allocate the material atlas the first time a revision introduces an
+    /// explicit material. Existing bricks were baked into zeroed material
+    /// texels, which means coverage 0 (inherit the base), so they need no
+    /// rebake. New bricks and the published revision write real samples.
+    fn enable_materials(&mut self) -> Result<(), String> {
+        if self.material_enabled {
+            return Ok(());
+        }
+        let side = self.atlas_side / 2;
+        if side == 0 {
+            return Err("atlas is too small for material samples".into());
+        }
+        let (a, a_view, b, b_view) = create_material_atlas(&self.device, side, true);
+        self.material_a = a;
+        self.material_a_view = a_view;
+        self.material_b = b;
+        self.material_b_view = b_view;
+        self.material_enabled = true;
+        let bytes = 2 * u64::from(side).pow(3) * 4;
+        self.stats.material_atlas_bytes = bytes;
+        self.stats.materials = true;
+        self.stats.persistent_bytes += bytes;
+        self.trace_bind_group = self.create_trace_bind_group();
+        let mut groups = Vec::with_capacity(self.bake_params.len());
+        for index in 0..self.bake_params.len() {
+            groups.push(self.create_bake_bind_group(
+                &self._instrs,
+                &self._consts,
+                &self._info,
+                &self.bake_params[index],
+                &self._cells[index],
+            ));
+        }
+        self.bake_bind_groups = groups;
+        self.bake_gpu_bind_groups = None;
+        Ok(())
+    }
+
+    /// Rebuild trace bindings from the renderer's owned resources.
+    fn create_trace_bind_group(&self) -> wgpu::BindGroup {
+        let maps_view = self
+            ._maps
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let atlas_view = self
+            .atlas
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = self
+            .depth_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let normal_view = self
+            .normal_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let counters_view = self
+            .counters_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let occupancy_view = self
+            .occupancy
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sdf-clipmap-trace-bindings"),
+            layout: &self.trace_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.trace_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self._levels.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&maps_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.meta.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.output_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&counters_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&occupancy_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: self.detail_tree.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: self.detail_map_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&self.normal_atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: self.brick_update_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: self.page_feedback.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: wgpu::BindingResource::TextureView(&self.pipe_field.view),
+                },
+                self.materials.entry(),
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: wgpu::BindingResource::TextureView(&self.material_a_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: wgpu::BindingResource::TextureView(&self.material_b_view),
+                },
+            ],
+        })
     }
 
     fn refresh_stream_stats(&mut self) {
@@ -4665,6 +4988,12 @@ impl ClipmapRenderer {
         self.stats.plan_ms = plan_ms;
     }
 
+    /// Material-atlas size in bytes. Zero until the first materialized
+    /// revision allocates it.
+    pub fn material_atlas_bytes(&self) -> u64 {
+        self.stats.material_atlas_bytes
+    }
+
     pub fn stats(&self) -> ClipmapStats {
         let mut stats = self.stats.clone();
         stats.corpus_cache_entries = self.corpus_cache.len();
@@ -4799,6 +5128,66 @@ impl ClipmapRenderer {
             return Err("clipmap has no baked normal atlas".into());
         }
         self.read_brick_bytes(&self.normal_atlas, slot, 4)
+    }
+
+    /// Read one brick's 4³ material samples: `(albedo+coverage, surface sums)`,
+    /// each a sequence of 64 RGBA8 texels in `x + 4*(y + 4*z)` order.
+    ///
+    /// This is the readback the CPU material-fold oracle compares against.
+    pub fn read_material_brick(&self, slot: u32) -> Result<(Vec<u8>, Vec<u8>), String> {
+        if !self.material_enabled {
+            return Err("clipmap has no material atlas".into());
+        }
+        Ok((
+            self.read_material_bytes(&self.material_a, slot)?,
+            self.read_material_bytes(&self.material_b, slot)?,
+        ))
+    }
+
+    fn read_material_bytes(&self, texture: &wgpu::Texture, slot: u32) -> Result<Vec<u8>, String> {
+        let bytes_per_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-clipmap-material-readback"),
+            size: u64::from(bytes_per_row) * 4 * 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-clipmap-material-copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            self.material_texture_copy(texture, slot),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(4),
+                },
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 4,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let data = self.map_buffer(&buffer)?;
+        let mut samples = Vec::with_capacity(64 * 4);
+        for z in 0..4u32 {
+            for y in 0..4u32 {
+                let row = ((z * 4 + y) * bytes_per_row) as usize;
+                for x in 0..4u32 {
+                    let offset = row + (x * 4) as usize;
+                    samples.extend_from_slice(&data[offset..offset + 4]);
+                }
+            }
+        }
+        drop(data);
+        buffer.unmap();
+        Ok(samples)
     }
 
     fn read_brick_bytes(
@@ -5810,6 +6199,50 @@ fn mark_empty_occupancy_groups(words: &mut [u32], [width, height, depth]: [usize
             }
         }
     }
+}
+
+fn create_material_atlas(
+    device: &wgpu::Device,
+    side: u32,
+    enabled: bool,
+) -> (
+    wgpu::Texture,
+    wgpu::TextureView,
+    wgpu::Texture,
+    wgpu::TextureView,
+) {
+    let make = |label: &str| {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: side,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    };
+    let (a, a_view) = make(if enabled {
+        "sdf-clipmap-material-a"
+    } else {
+        "sdf-clipmap-material-placeholder-a"
+    });
+    let (b, b_view) = make(if enabled {
+        "sdf-clipmap-material-b"
+    } else {
+        "sdf-clipmap-material-placeholder-b"
+    });
+    (a, a_view, b, b_view)
 }
 
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {

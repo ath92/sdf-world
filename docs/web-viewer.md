@@ -67,6 +67,7 @@ its current radius and smoothness.
 | C | Toggle walking with gravity and distance-field footing |
 | Space | Jump from a surface in walking mode |
 | Edit select | Off · Add sphere · Cut sphere · Smooth union · Smooth subtract |
+| Material select | Inherit · Brushed metal · Polished metal · Copper · Matte plastic for newly added union edits |
 | Brush slider | Sphere radius, 0.1–4 m (the keyboard goes to 8 m) |
 | Smooth slider | Blend width as a percentage of the radius (smooth modes only) |
 | T | Toggle the brush off/on, restoring the last mode |
@@ -101,7 +102,7 @@ edits, and undo history.
 Useful for sharing a view and for captures:
 
 ```
-?scene=cake_world|cake_world_mesh|sculpt|three_uprights|mesh_csg|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
+?scene=cake_world|cake_world_mesh|sculpt|three_uprights|mesh_csg|materials|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
 &quality=540|720|900|1080                                     default: 720
 &pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave         world camera pose
 &debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow|bricks
@@ -124,6 +125,8 @@ Useful for sharing a view and for captures:
 &perf_gpu=1        collect GPU trace-pass timestamps with perf=1 when supported
 &perf_turn_scale=0 keep the selected resolution throughout a fast turn
 &perf_frame_queue=0 disable the WebGPU frame queue limit for comparison
+&material=0|1|2|3|4|5    initial material: inherit, presets, or custom for new union edits
+&perf_no_materials=1   drop explicit edit materials for A/B profiling
 ```
 
 The browser uses baked atlas normals by default. The normal atlas adds 512 MiB
@@ -132,9 +135,33 @@ the lower-memory field gradient. The viewer also uses field normals if the
 device's buffer size limit is too low to initialize the atlas. Press **H** to
 see the active normal source in the HUD.
 
+## Materials
+
+![Materials showcase: smooth-unioned metal and plastic, a hard-union sphere, and an explicit-material blend](../artifacts/web_materials.png)
+
+Per-edit materials add albedo, metalness, and roughness. The Material picker
+above applies to new **union / smooth-union** edits; subtract edits ignore it.
+The Color, Metal, and Roughness controls edit the selected material. Moving one
+of them while a preset or Inherit is selected forks those values into a Custom
+material and switches the picker to Custom, so arbitrary colors and
+metalness/roughness values are available without editing the built-in presets.
+An explicit material fades into the base paint/clay with the same weight as the
+geometric smooth union, and two explicit materials blend into each other.
+`?scene=materials` is a static showcase. The material atlas is allocated lazily
+when the first materialized revision arrives.
+
+The trace uses a metallic-roughness model: direct sun GGX specular with the
+existing shadow visibility, plus a procedural sky/studio environment reflection.
+There are no screen-space reflections or GI, and transparent materials are not
+rendered yet. Scenes without explicit materials keep the legacy shading path.
+The material atlas is two RGBA8 3D textures with 4³ samples per brick (half the
+distance-atlas side): 128 MiB for a 512³ atlas, 54 MiB for the browser's 384³
+showcase atlas, and no allocation until a material is authored. The HUD reports
+the material-atlas size.
+
 ## Sculpt
 
-![Sculpt workspace](../artifacts/sculpt.png)
+![Sculpt workspace with the custom material editor and a custom metal dab](../artifacts/sculpt_material_editor.png)
 
 Open `?scene=sculpt` (aliases: `clay`, `zbrush`) for a ZBrush-inspired clay
 workspace. It opens directly without a Start click or pointer capture. The
@@ -153,6 +180,8 @@ and the game HUD is replaced by a brush shelf.
 | Wheel | Zoom |
 | Alt (hold) | Temporarily invert Add ↔ Subtract |
 | Add / Subtract | Choose what the brush does |
+| Material select | Material for new **+ Add** dabs: Clay/inherit · Brushed metal · Polished metal · Copper · Matte plastic · Custom |
+| Color / Metal / Rough | Edit the active material's albedo, metalness, and roughness; changes fork the preset/inherit values into Custom |
 | Size slider / `[` `]` | Brush radius, 5–80 cm |
 | Smooth slider | Blend width as a percentage of the radius |
 | `X` | Swap Add ↔ Subtract |
@@ -167,9 +196,14 @@ snapshots the surface when it starts: dragging lays dabs along that surface at
 a spacing set by the brush radius, and holding still paints one dab instead of
 climbing its own bulge. At 0 % smoothness the brush uses hard union or
 subtraction; otherwise it passes `k = radius × smoothness` to the smooth ops,
-as in the other editable scenes. The ring cursor shows the projected brush
-radius at the surface under the pointer, dims off the clay, and turns warm
-when the brush is subtracting. On touch devices, one finger follows the same
+as in the other editable scenes. The Material select and Color / Metal / Rough controls follow the same material
+editor as the world viewer; the selected material applies to additive dabs, so
+a metal or plastic stroke smooth-unions into the clay, while subtract dabs
+carve the material already there. Editing any material value while a preset or
+Clay/inherit is selected forks it into the Custom entry. The sculpt header's
+swatch and subtitle preview the selected material. The ring cursor shows the projected
+brush radius at the surface under the pointer, dims off the clay, and turns
+warm when the brush is subtracting. On touch devices, one finger follows the same
 sculpt-or-orbit rule, while two fingers orbit and pinch-zoom around the sphere.
 Each press-drag-release is one undo step even when it lays many dabs; Redo is
 cleared by the next new stroke. The shelf's Undo and Redo buttons mirror `Z`

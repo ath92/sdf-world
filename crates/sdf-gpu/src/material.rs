@@ -1,11 +1,13 @@
 use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
-use sdf_core::MaterialRegion;
 use sdf_core::material::MaterialShape;
+use sdf_core::{MAX_MATERIALS, Material, MaterialRegion};
 
 const BINDING: u32 = 15;
 const MAX_REGIONS: usize = 200;
+/// Uniform binding for the per-edit material palette in the bake shaders.
+pub(crate) const PALETTE_BINDING: u32 = 19;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -91,6 +93,74 @@ impl MaterialBuffer {
         let mut bytes = bytemuck::bytes_of(&header).to_vec();
         bytes.extend_from_slice(bytemuck::cast_slice(&packed));
         queue.write_buffer(&self.0, 0, &bytes);
+        Ok(())
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GpuMaterial {
+    /// Linear RGB and opacity.
+    albedo: [f32; 4],
+    /// Metalness, roughness, then two reserved values.
+    surface: [f32; 4],
+}
+
+/// The immutable per-revision material palette read by the bake shaders.
+///
+/// The trace-side material atlas already holds final per-corner values, so
+/// this buffer is only needed while baking. It is a uniform rather than a
+/// storage buffer because the bake pipeline already uses the WebGPU baseline
+/// eight storage buffers.
+pub(crate) struct MaterialPaletteBuffer(wgpu::Buffer);
+
+impl MaterialPaletteBuffer {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-material-palette"),
+            size: (MAX_MATERIALS * size_of::<GpuMaterial>()) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }))
+    }
+
+    pub fn layout_entry() -> wgpu::BindGroupLayoutEntry {
+        wgpu::BindGroupLayoutEntry {
+            binding: PALETTE_BINDING,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }
+    }
+
+    pub fn entry(&self) -> wgpu::BindGroupEntry<'_> {
+        wgpu::BindGroupEntry {
+            binding: PALETTE_BINDING,
+            resource: self.0.as_entire_binding(),
+        }
+    }
+
+    pub fn write(&self, queue: &wgpu::Queue, materials: &[Material]) -> Result<(), String> {
+        if materials.len() > MAX_MATERIALS {
+            return Err(format!(
+                "GPU supports at most {MAX_MATERIALS} materials, got {}",
+                materials.len()
+            ));
+        }
+        let mut packed = vec![GpuMaterial::zeroed(); MAX_MATERIALS];
+        for (slot, material) in packed.iter_mut().zip(materials) {
+            let [r, g, b] = material.albedo;
+            let linear = |value: u8| (f64::from(value) / 255.0).powf(2.2) as f32;
+            *slot = GpuMaterial {
+                albedo: [linear(r), linear(g), linear(b), material.opacity],
+                surface: [material.metalness, material.roughness, 0.0, 0.0],
+            };
+        }
+        queue.write_buffer(&self.0, 0, bytemuck::cast_slice(&packed));
         Ok(())
     }
 }

@@ -47,6 +47,7 @@ struct TapeInfo {
     const_offset: u32,
     output_reg: u32,
     registers: u32,
+    material: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;

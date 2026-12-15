@@ -63,6 +63,11 @@ struct Hit {
     voxel: f32,
     actor_weight: f32,
     pinned_detail: bool,
+    /// Focus-relative minimum of the brick that produced this hit, and its
+    /// field-sample spacing. Used to address the material atlas at the hit.
+    /// Zero for analytic surfaces (actors, cut pipe).
+    mat_origin: vec3<f32>,
+    mat_h: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -79,6 +84,10 @@ struct Hit {
 @group(0) @binding(9) var occupancy: texture_3d<u32>;
 
 @group(0) @binding(16) var pipe_field: texture_3d<f32>;
+// Per-brick material samples: 4³ corners per brick, half the distance atlas
+// side. A 1³ placeholder means the scene has no explicit materials.
+@group(0) @binding(17) var material_a: texture_3d<f32>;
+@group(0) @binding(18) var material_b: texture_3d<f32>;
 
 struct DetailNode {
     bmin: vec3<f32>, escape: u32,
@@ -317,6 +326,89 @@ fn sample_normal_brick(
     return FieldSample(blend_actor_distance(p, terrain_d), normal, actor_weight);
 }
 
+struct SurfaceMaterial {
+    coverage: f32,
+    /// Linear RGB, premultiplied by coverage.
+    albedo: vec3<f32>,
+    metalness: f32,
+    roughness: f32,
+    opacity: f32,
+};
+
+fn material_enabled() -> bool {
+    return textureDimensions(material_a).x > 1u;
+}
+
+/// Material-atlas texel origin of a brick slot: same brick lattice as the
+/// distance atlas, four texels per axis per brick.
+fn material_origin(slot: u32) -> vec3<i32> {
+    if (ATLAS_BRICK_SHIFT != 0u) {
+        let s = ATLAS_BRICK_SHIFT;
+        let mask = (1u << s) - 1u;
+        let cell = vec3<u32>(slot & mask, (slot >> s) & mask, slot >> (2u * s));
+        return vec3<i32>(cell * 4u);
+    }
+    let per_axis = i32(params.atlas_info.y);
+    let s = i32(slot);
+    return vec3<i32>(s % per_axis, (s / per_axis) % per_axis, s / (per_axis * per_axis)) * 4;
+}
+
+fn load_material(c: vec3<i32>) -> SurfaceMaterial {
+    let limit = vec3<i32>(textureDimensions(material_a)) - vec3<i32>(1);
+    let p = clamp(c, vec3<i32>(0), limit);
+    let a = textureLoad(material_a, p, 0);
+    let b = textureLoad(material_b, p, 0);
+    return SurfaceMaterial(
+        a.w,
+        pow(max(a.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)),
+        b.r,
+        b.g,
+        b.b,
+    );
+}
+
+fn mix_material(a: SurfaceMaterial, b: SurfaceMaterial, t: vec3<f32>) -> SurfaceMaterial {
+    return SurfaceMaterial(
+        mix(a.coverage, b.coverage, t.x),
+        mix(a.albedo, b.albedo, t.x),
+        mix(a.metalness, b.metalness, t.x),
+        mix(a.roughness, b.roughness, t.x),
+        mix(a.opacity, b.opacity, t.x),
+    );
+}
+
+
+fn sample_material(hit: Hit) -> SurfaceMaterial {
+    let empty = SurfaceMaterial(0.0, vec3<f32>(0.0), 0.0, 0.0, 0.0);
+    if (!material_enabled() || hit.slot == EMPTY || hit.mat_h <= 0.0) {
+        return empty;
+    }
+    // Material samples sit at local field coordinates 0, 7/3, 14/3, 7.
+    let local = clamp((hit.p - hit.mat_origin) / hit.mat_h, vec3<f32>(0.0), vec3<f32>(7.0));
+    let m = local * (3.0 / 7.0);
+    let base = clamp(vec3<i32>(floor(m)), vec3<i32>(0), vec3<i32>(2));
+    let f = clamp(m - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
+    let org = material_origin(hit.slot);
+    let x0 = base.x;
+    let y0 = base.y;
+    let z0 = base.z;
+    let c000 = load_material(org + vec3<i32>(x0, y0, z0));
+    let c100 = load_material(org + vec3<i32>(x0 + 1, y0, z0));
+    let c010 = load_material(org + vec3<i32>(x0, y0 + 1, z0));
+    let c110 = load_material(org + vec3<i32>(x0 + 1, y0 + 1, z0));
+    let c001 = load_material(org + vec3<i32>(x0, y0, z0 + 1));
+    let c101 = load_material(org + vec3<i32>(x0 + 1, y0, z0 + 1));
+    let c011 = load_material(org + vec3<i32>(x0, y0 + 1, z0 + 1));
+    let c111 = load_material(org + vec3<i32>(x0 + 1, y0 + 1, z0 + 1));
+    let x00 = mix_material(c000, c100, vec3<f32>(f.x));
+    let x10 = mix_material(c010, c110, vec3<f32>(f.x));
+    let x01 = mix_material(c001, c101, vec3<f32>(f.x));
+    let x11 = mix_material(c011, c111, vec3<f32>(f.x));
+    let y0i = mix_material(x00, x10, vec3<f32>(f.y));
+    let y1i = mix_material(x01, x11, vec3<f32>(f.y));
+    return mix_material(y0i, y1i, vec3<f32>(f.z));
+}
+
 fn field_crossing(prev_t: f32, prev_d: f32, t: f32, d: f32, epsilon: f32) -> f32 {
     if (prev_d > epsilon && d < epsilon && t > prev_t) {
         let span = max(prev_d - d, 1e-12);
@@ -374,11 +466,39 @@ fn lossy_hit(
     let p = ro + rd * t;
     let field = sample_normal_brick(p, desc, cell, slot, m.scale);
     let level = select(desc.info.y, ACTOR_LEVEL_BASE, field.actor_weight == 1.0);
-    return Hit(true, t, p, field.normal, steps, field.d, level, slot, desc.cell.y, field.actor_weight, false);
+    return Hit(
+        true,
+        t,
+        p,
+        field.normal,
+        steps,
+        field.d,
+        level,
+        slot,
+        desc.cell.y,
+        field.actor_weight,
+        false,
+        brick_min(desc, cell),
+        desc.cell.y,
+    );
 }
 
 fn miss(steps: u32) -> Hit {
-    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u, EMPTY, 0.0, 0.0, false);
+    return Hit(
+        false,
+        0.0,
+        vec3<f32>(0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        steps,
+        0.0,
+        0u,
+        EMPTY,
+        0.0,
+        0.0,
+        false,
+        vec3<f32>(0.0),
+        0.0,
+    );
 }
 
 fn march_brick(
@@ -981,7 +1101,21 @@ fn trace_terrain_bounded(
         if (!cut || exit >= limit) { return miss(0u); }
         let p = ro + rd * exit;
         if (pipe_scene_distance(p) <= 0.0) {
-            return Hit(true, exit, p, pipe_normal(p), 1u, 0.0, 0u, EMPTY, 0.0, 0.0, false);
+            return Hit(
+                true,
+                exit,
+                p,
+                pipe_normal(p),
+                1u,
+                0.0,
+                0u,
+                EMPTY,
+                0.0,
+                0.0,
+                false,
+                vec3<f32>(0.0),
+                0.0,
+            );
         }
         begin = exit;
         end = limit;
@@ -1022,7 +1156,8 @@ fn trace_actors(ro: vec3<f32>, rd: vec3<f32>, limit: f32) -> Hit {
             nearest = t;
             let p = ro + rd * t;
             result = Hit(true, t, p, normalize(p - sphere.xyz), 1u, 0.0,
-                ACTOR_LEVEL_BASE + index, EMPTY, 0.0, 1.0, false);
+                ACTOR_LEVEL_BASE + index, EMPTY, 0.0, 1.0, false,
+                vec3<f32>(0.0), 0.0);
         }
     }
     return result;
@@ -1234,6 +1369,85 @@ fn studio_background(dir: vec3<f32>) -> vec3<f32> {
     return mix(vec3<f32>(0.009, 0.008, 0.0075), vec3<f32>(0.085, 0.076, 0.068), t * t);
 }
 
+const MATERIAL_PI: f32 = 3.14159265;
+
+fn shade_material_surface(
+    hit: Hit,
+    normal: vec3<f32>,
+    visibility: f32,
+    ndl: f32,
+    fill: f32,
+) -> vec3<f32> {
+    let mat = sample_material(hit);
+    let p = hit.p + params.focus.xyz;
+    let painted = painted_albedo(p);
+    let base = select(vec3<f32>(0.78, 0.73, 0.64), painted.rgb, painted.a > 0.5);
+    let albedo = base * (1.0 - mat.coverage) + mat.albedo;
+    let metalness = clamp(mat.metalness, 0.0, 1.0);
+    let roughness = clamp((1.0 - mat.coverage) + mat.roughness, 0.0, 1.0);
+    let diffuse = albedo * (1.0 - metalness) * (0.42 + 0.58 * ndl * visibility + fill);
+
+    let to_eye = normalize(params.eye.xyz - hit.p);
+    let ndv = max(dot(normal, to_eye), 1e-4);
+    let f0 = mix(vec3<f32>(0.04), albedo, metalness);
+    let sun_energy = 0.58 * MATERIAL_PI;
+
+    var direct_specular = vec3<f32>(0.0);
+    if (ndl > 0.0) {
+        let halfway = normalize(params.light.xyz + to_eye);
+        let ndh = max(dot(normal, halfway), 0.0);
+        let vdh = max(dot(to_eye, halfway), 0.0);
+        let a = max(roughness * roughness, 0.002);
+        let a2 = a * a;
+        let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+        let distribution = a2 / (MATERIAL_PI * denom * denom);
+        let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+        let geometry = (ndv / (ndv * (1.0 - k) + k))
+            * (ndl / (ndl * (1.0 - k) + k));
+        let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vdh, 5.0);
+        direct_specular = fresnel * distribution * geometry
+            / (4.0 * ndv * ndl) * ndl * visibility * sun_energy;
+    }
+
+    // Environment specular: the procedural sky, blurred toward the upper
+    // environment as roughness grows. No reflected scene geometry yet.
+    let reflected = reflect(-to_eye, normal);
+    let studio = params.detail.w > 0.5;
+    let upper = vec3<f32>(0.0, 1.0, 0.0);
+    let env = select(daylight_sky(reflected), studio_background(reflected), studio);
+    let average = select(daylight_sky(upper), studio_background(upper), studio);
+    let env_blurred = mix(env, average, roughness);
+    let env_fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - ndv, 5.0) * (1.0 - roughness);
+    let env_specular = env_blurred * env_fresnel * (1.0 - 0.6 * roughness);
+
+    return diffuse + direct_specular + env_specular;
+}
+
+fn shade_material(hit: Hit, shadow_strength: f32) -> vec3<f32> {
+    let normal = hit.normal;
+    let ndl = max(dot(normal, params.light.xyz), 0.0);
+    var visibility = 1.0;
+    if (shadow_strength > 0.0) {
+        visibility = mix(1.0, sun_visibility(hit), shadow_strength);
+    }
+    let fill = camera_fill(normal, params.eye.xyz - hit.p, params.light.w);
+    if (ENABLE_SPHERE_ACTORS && hit.actor_weight > 0.0) {
+        let diffuse = ndl * visibility;
+        let actor = vec3<f32>(0.90, 0.35, 0.09) * (0.25 + 0.75 * diffuse + fill);
+        if (hit.actor_weight == 1.0) { return actor; }
+        let terrain = shade_material_surface(hit, normal, visibility, ndl, fill);
+        return mix(terrain, actor, hit.actor_weight);
+    }
+    return shade_material_surface(hit, normal, visibility, ndl, fill);
+}
+
+fn shade_lit(hit: Hit, shadow_strength: f32) -> vec3<f32> {
+    if (material_enabled()) {
+        return shade_material(hit, shadow_strength);
+    }
+    return shade(hit, shadow_strength);
+}
+
 fn gamma(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
 }
@@ -1331,9 +1545,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (ENABLE_LOD_FADE && hit.slot != EMPTY) {
                 let handoff = lod_handoff(params.eye.xyz, dir, hit);
                 displayed = handoff.surface;
-                color = shade(displayed, handoff.shadow_strength);
+                color = shade_lit(displayed, handoff.shadow_strength);
             } else {
-                color = shade(hit, 1.0);
+                color = shade_lit(hit, 1.0);
             }
         } else if (debug == 1u) {
             let x = clamp(hit.t / params.misc.w, 0.0, 1.0);

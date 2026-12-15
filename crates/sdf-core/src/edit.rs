@@ -26,6 +26,9 @@
 //! part stays whole.
 
 use crate::error::SceneError;
+use crate::material::{
+    MAX_MATERIALS, Material, MaterialBlend, MaterialError, MaterialId, smooth_union_weight,
+};
 use crate::math::{Aabb, Vec3};
 use crate::ops::{smooth_max, smooth_min};
 use crate::scene::{MAX_DEPTH, Node};
@@ -100,6 +103,9 @@ pub struct Edit {
     /// Conservative world bounds of this edit's influence, blend radius already
     /// included (`Node::aabb` expands by the subtree's blend radius).
     pub aabb: Aabb,
+    /// Optional material this edit contributes on a union. `None` inherits the
+    /// material already accumulated by the fold.
+    pub material: Option<MaterialId>,
 }
 
 impl Edit {
@@ -113,6 +119,7 @@ impl Edit {
             op,
             node,
             aabb,
+            material: None,
         }
     }
 
@@ -173,6 +180,8 @@ pub struct EditList {
     // Determined from the final world-space nodes. The brick planner uses
     // this certificate repeatedly during ordered dominance folds.
     distance_bounds: Vec<bool>,
+    /// Immutable material palette for this list.
+    materials: Vec<Material>,
 }
 
 impl EditList {
@@ -185,12 +194,75 @@ impl EditList {
 
     /// Append an edit and return its id.
     pub fn push(&mut self, op: EditOp, node: Node) -> EditId {
+        self.push_with_material(op, node, None)
+    }
+
+    /// Append an edit with an optional palette material.
+    ///
+    /// The caller is responsible for adding the id through [`Self::add_material`]
+    /// or reusing an existing entry. Lists with invalid ids are rejected when
+    /// packed for the GPU.
+    pub fn push_with_material(
+        &mut self,
+        op: EditOp,
+        node: Node,
+        material: Option<MaterialId>,
+    ) -> EditId {
         let id = self.edits.len() as EditId;
         let mut edit = Edit::new(op, node);
         edit.id = id;
+        edit.material = material;
         self.distance_bounds.push(edit.has_distance_bound());
         self.edits.push(edit);
         id
+    }
+
+    /// Add an immutable material to the list's palette.
+    pub fn add_material(&mut self, material: Material) -> Result<MaterialId, MaterialError> {
+        material.validate()?;
+        if self.materials.len() >= MAX_MATERIALS {
+            return Err(MaterialError::Full);
+        }
+        let id = self.materials.len() as MaterialId;
+        self.materials.push(material);
+        Ok(id)
+    }
+
+    /// The palette shared by this list's edits.
+    pub fn materials(&self) -> &[Material] {
+        &self.materials
+    }
+
+    /// Replace the palette. Used by the revision session when it owns the
+    /// scene-level material table.
+    pub(crate) fn set_materials(&mut self, materials: Vec<Material>) {
+        self.materials = materials;
+    }
+
+    /// True when at least one edit introduces an explicit material.
+    pub fn has_explicit_materials(&self) -> bool {
+        self.edits.iter().any(|edit| edit.material.is_some())
+    }
+
+    /// Remove every edit material and clear the palette, keeping geometry.
+    /// Used by the browser's `perf_no_materials` comparison mode.
+    pub fn clear_materials(&mut self) {
+        self.materials.clear();
+        for edit in &mut self.edits {
+            edit.material = None;
+        }
+    }
+
+    /// Validate every edit's material id against the palette.
+    pub fn validate_materials(&self) -> Result<(), MaterialError> {
+        for edit in &self.edits {
+            if let Some(id) = edit.material {
+                if self.materials.get(id as usize).is_none() {
+                    return Err(MaterialError::Unknown(id));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn edits(&self) -> &[Edit] {
@@ -242,6 +314,45 @@ impl EditList {
             acc = edit.op.fold(acc, edit.node.eval(p));
         }
         acc
+    }
+
+    /// The material accumulator at `p`: the oracle for the material fold.
+    ///
+    /// It follows the same ordered operators as [`Self::eval`]. Hard unions
+    /// replace the material where the edit's surface wins; smooth unions blend
+    /// with the field-difference weight; subtract and intersect leave material
+    /// unchanged. An edit without a material inherits the accumulated one.
+    pub fn eval_material(&self, p: Vec3) -> MaterialBlend {
+        let mut acc = f64::INFINITY;
+        let mut state = MaterialBlend::default();
+        for edit in &self.edits {
+            let d = edit.node.eval(p);
+            let material = edit
+                .material
+                .and_then(|id| self.materials.get(id as usize).copied());
+            match edit.op {
+                EditOp::Union => {
+                    if d < acc {
+                        if let Some(material) = material {
+                            state.replace(&material);
+                        }
+                    }
+                    acc = acc.min(d);
+                }
+                EditOp::SmoothUnion { k } => {
+                    if let Some(material) = material {
+                        let w = smooth_union_weight(acc, d, k);
+                        state.blend(&material, w);
+                    }
+                    acc = smooth_min(acc, d, k);
+                }
+                EditOp::Subtract => acc = acc.max(-d),
+                EditOp::SmoothSubtract { k } => acc = smooth_max(acc, -d, k),
+                EditOp::Intersect => acc = acc.max(d),
+                EditOp::SmoothIntersect { k } => acc = smooth_max(acc, d, k),
+            }
+        }
+        state
     }
 
     /// Fold the list back into an authoring graph.
@@ -434,6 +545,7 @@ impl EditList {
             op,
             node: node.clone(),
             aabb,
+            material: None,
         });
         Ok(())
     }
@@ -449,9 +561,17 @@ impl EditList {
             }
         };
         eat(&(self.edits.len() as u64).to_le_bytes());
+        eat(&(self.materials.len() as u64).to_le_bytes());
+        for material in &self.materials {
+            eat(&material.albedo);
+            eat(&material.metalness.to_bits().to_le_bytes());
+            eat(&material.roughness.to_bits().to_le_bytes());
+            eat(&material.opacity.to_bits().to_le_bytes());
+        }
         for edit in &self.edits {
             eat(&[edit.op.kind()]);
             eat(&edit.op.blend().to_bits().to_le_bytes());
+            eat(&edit.material.unwrap_or(u16::MAX).to_le_bytes());
             for value in [
                 edit.aabb.min.x,
                 edit.aabb.min.y,

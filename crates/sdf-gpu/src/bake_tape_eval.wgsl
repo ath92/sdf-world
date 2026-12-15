@@ -7,6 +7,7 @@ struct PrunedTapeInfo {
     const_offset: u32,
     output_reg: u32,
     registers: u32,
+    material: u32,
 };
 
 @group(0) @binding(10) var<storage, read> pruned_instrs: array<u32>;

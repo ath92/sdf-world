@@ -107,13 +107,15 @@ fn camera_fill(normal: vec3<f32>, to_eye: vec3<f32>, strength: f32) -> f32 {
     return strength * facing / (1.0 + distance_sq / 144.0);
 }
 
-fn shade_surface(point: vec3<f32>, normal: vec3<f32>, diffuse: f32, fill: f32) -> vec3<f32> {
-    let lighting = 0.42 + 0.58 * diffuse + fill;
+/// Painted linear albedo at `point`, with alpha 1 when a region or its
+/// nearest-volume borrowing supplies the colour. Alpha 0 means the renderer's
+/// plain clay base.
+fn painted_albedo(point: vec3<f32>) -> vec4<f32> {
     for (var i = materials.header.x; i > 0u; i -= 1u) {
         let region = materials.regions[i - 1u];
         if (region.shape.x == 4.0) {
             if (all(point >= region.centre.xyz) && all(point <= region.half_size.xyz)) {
-                return linear_rgb(region.outer.x) * lighting;
+                return vec4<f32>(linear_rgb(region.outer.x), 1.0);
             }
             continue;
         }
@@ -134,7 +136,7 @@ fn shade_surface(point: vec3<f32>, normal: vec3<f32>, diffuse: f32, fill: f32) -
         if (sample.field > padding) {
             continue;
         }
-        return palette_rgb(region, sample.depth) * lighting;
+        return vec4<f32>(palette_rgb(region, sample.depth), 1.0);
     }
     // Nothing authored covers this point, so a brushed blob or a new sphere
     // borrows the paint of the region with the nearest bounds instead of
@@ -150,7 +152,16 @@ fn shade_surface(point: vec3<f32>, normal: vec3<f32>, diffuse: f32, fill: f32) -
         }
     }
     if (nearest != 0xffffffffu) {
-        return borrowed_colour(materials.regions[nearest], point) * lighting;
+        return vec4<f32>(borrowed_colour(materials.regions[nearest], point), 1.0);
+    }
+    return vec4<f32>(0.0);
+}
+
+fn shade_surface(point: vec3<f32>, normal: vec3<f32>, diffuse: f32, fill: f32) -> vec3<f32> {
+    let lighting = 0.42 + 0.58 * diffuse + fill;
+    let painted = painted_albedo(point);
+    if (painted.a > 0.5) {
+        return painted.rgb * lighting;
     }
     let base = vec3<f32>(0.78, 0.73, 0.64);
     let ambient = vec3<f32>(0.10, 0.12, 0.16);

@@ -146,6 +146,7 @@ impl EditCorpus {
                     const_offset: 0,
                     output_reg: tape.output() as u32,
                     registers: tape.register_count() as u32,
+                    material: 0,
                 };
                 cache.compiles += 1;
                 entry.insert(CachedTape {
@@ -171,6 +172,7 @@ impl EditCorpus {
                 const_offset,
                 output_reg: cached.info.output_reg,
                 registers: cached.info.registers,
+                material: edit.material.map_or(0, |id| u32::from(id) + 1),
             });
         }
         // Core objects have no zero-sized GPU buffers, and the reference arena
@@ -191,6 +193,7 @@ impl EditCorpus {
                 const_offset: 0,
                 output_reg: 0,
                 registers: 1,
+                material: 0,
             });
         }
         let corpus = Self {
@@ -410,6 +413,7 @@ impl ClipmapBake {
                     const_offset: 0,
                     output_reg: 0,
                     registers: 0,
+                    material: 0,
                 });
             }
         }

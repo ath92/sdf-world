@@ -45,7 +45,8 @@ use sdf_core::examples::{
 use sdf_core::player::{CutPipe, PlayerPhysics};
 use sdf_core::revision::EditSession;
 use sdf_core::{
-    Aabb, Camera, Coverage, EditHandle, EditIndex, EditList, EditOp, Node, RenderSettings, Vec3,
+    Aabb, Camera, Coverage, EditHandle, EditIndex, EditList, EditOp, Material, MaterialId, Node,
+    RenderSettings, Vec3,
 };
 use sdf_gpu::{
     ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, DebugView, atlas_side_for_limits,
@@ -134,6 +135,10 @@ const SCULPT_BRUSH_PRESETS: [f64; 9] = [0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.50
 /// One eighth of the 64³ level keeps ordinary 25–30 cm brushes atomic and
 /// targets the larger brushes whose fine bake dominates the frame.
 const SCULPT_PROGRESSIVE_EDIT_MIN_CELLS: usize = 32_768;
+/// Material-picker value for the editable custom material, after the presets.
+const MATERIAL_CUSTOM: usize = sdf_core::EDITOR_MATERIAL_PRESETS.len() + 1;
+/// Starting point for a custom material before the user edits a preset.
+const DEFAULT_CUSTOM_MATERIAL: Material = Material::new([228, 221, 208], 0.0, 0.65);
 
 const DEFAULT_QUALITY: usize = 1;
 const WORLD_ATLAS_SIDE: u32 = 512;
@@ -373,6 +378,7 @@ struct BrushStamp {
     node: Node,
     perf_start: Option<f64>,
     pointer_timestamp: Option<f64>,
+    material: Option<Material>,
 }
 
 /// One continuous press-drag-release gesture in the sculpt workspace.
@@ -388,7 +394,7 @@ struct SculptStroke {
 /// consumes them or the next new dab invalidates the redo stack.
 struct SculptRedo {
     id: u32,
-    dabs: Vec<(EditOp, Node)>,
+    dabs: Vec<(EditOp, Node, Option<MaterialId>)>,
 }
 
 struct App {
@@ -443,6 +449,10 @@ struct App {
     tool_before_cut_pipe: EditTool,
     brush: f64,
     smoothness: f64,
+    /// 0 = inherit; 1.. = index into `EDITOR_MATERIAL_PRESETS`; the custom
+    /// material is the value after the presets.
+    material_preset: usize,
+    custom_material: Material,
     next_spray: Option<Instant>,
     batch_strokes: bool,
     wait_for_stroke_edit: bool,
@@ -506,7 +516,10 @@ impl App {
             .filter(|speed| speed.is_finite() && *speed > 0.0)
             .unwrap_or(0.0);
         let walking = autopilot == 0.0
-            && !matches!(scene, SceneId::MeshCsg(_) | SceneId::CakeMesh)
+            && !matches!(
+                scene,
+                SceneId::MeshCsg(_) | SceneId::CakeMesh | SceneId::Materials
+            )
             && !is_sculpt_scene(scene);
         let input = Rc::new(RefCell::new(Input::new(walking)));
         input.borrow_mut().set_sculpt_mode(is_sculpt_scene(scene));
@@ -533,6 +546,10 @@ impl App {
         let stream_fence = (input::query_param("perf_pacing").as_deref() != Some("0"))
             .then(|| StreamFence::new(&gpu.device));
         let batch_strokes = input::query_param("perf_batch_strokes").as_deref() == Some("1");
+        let material_preset = input::query_param("material")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(MATERIAL_CUSTOM);
         Ok(Self {
             self_ref: std::rc::Weak::new(),
             next_frame_at: None,
@@ -588,6 +605,8 @@ impl App {
             tool_before_cut_pipe: EditTool::Off,
             brush: 0.5,
             smoothness: 0.8,
+            material_preset,
+            custom_material: DEFAULT_CUSTOM_MATERIAL,
             next_spray: None,
             batch_strokes,
             wait_for_stroke_edit: !batch_strokes
@@ -795,6 +814,32 @@ impl App {
         if let Some(smoothness) = frame.smoothness_request {
             self.smoothness = smoothness.clamp(0.0, 1.0);
             self.status = format!("smoothness {:.0}%", self.smoothness * 100.0);
+        }
+        if let Some(preset) = frame.material_request {
+            self.material_preset = preset.min(MATERIAL_CUSTOM);
+            self.status = if self.material_preset == 0 {
+                "new edits inherit the scene material".into()
+            } else if self.material_preset == MATERIAL_CUSTOM {
+                "new additive edits use the custom material".into()
+            } else {
+                format!(
+                    "new additive edits use {}",
+                    sdf_core::EDITOR_MATERIAL_PRESETS[self.material_preset - 1].0
+                )
+            };
+            self.sync_material_ui();
+        }
+        if let Some(colour) = frame.material_color_request {
+            self.edit_custom_material(|material| material.albedo = colour);
+            self.sync_material_ui();
+        }
+        if let Some(metalness) = frame.material_metalness_request {
+            self.edit_custom_material(|material| material.metalness = metalness as f32);
+            self.sync_material_ui();
+        }
+        if let Some(roughness) = frame.material_roughness_request {
+            self.edit_custom_material(|material| material.roughness = roughness as f32);
+            self.sync_material_ui();
         }
         if frame.brush_minus {
             self.step_brush(false);
@@ -1703,7 +1748,8 @@ impl App {
                     self.status = "undo rejected: the stroke is not in the session".into();
                     return;
                 };
-                dabs.push((op, node.clone()));
+                let material = session.edit_material(*handle).flatten();
+                dabs.push((op, node.clone(), material));
             }
             for _ in &handles {
                 if !session.undo() {
@@ -1780,8 +1826,8 @@ impl App {
                 .as_mut()
                 .expect("the edit session was checked above");
             let mut handles = Vec::with_capacity(entry.dabs.len());
-            for (op, node) in entry.dabs {
-                handles.push(session.add(op, node));
+            for (op, node, material) in entry.dabs {
+                handles.push(session.add_with_material(op, node, material));
             }
             (session.freeze(), handles)
         };
@@ -1934,9 +1980,61 @@ impl App {
     fn composed_edits(&self) -> Option<EditList> {
         let mut list = self.session.as_ref()?.composed_list();
         for stamp in &self.pending_stamps {
-            list.push(stamp.op, stamp.node.clone());
+            let material = stamp
+                .material
+                .map(|material| list.add_material(material))
+                .transpose()
+                .ok()
+                .flatten();
+            list.push_with_material(stamp.op, stamp.node.clone(), material);
         }
         Some(list)
+    }
+
+    fn selected_material(&self) -> Option<Material> {
+        match self.material_preset {
+            0 => None,
+            index if index <= sdf_core::EDITOR_MATERIAL_PRESETS.len() => {
+                Some(sdf_core::EDITOR_MATERIAL_PRESETS[index - 1].1)
+            }
+            _ => Some(self.custom_material),
+        }
+    }
+
+    /// The material shown in the edit controls. While the brush is set to
+    /// inherit, this is the custom draft that an edit would activate.
+    fn material_editor_material(&self) -> Material {
+        self.selected_material().unwrap_or(self.custom_material)
+    }
+
+    /// Edit the custom material. Editing a preset or the inherited state forks
+    /// the current values into the custom slot and switches the brush to it.
+    fn edit_custom_material(&mut self, edit: impl FnOnce(&mut Material)) {
+        if self.material_preset != MATERIAL_CUSTOM {
+            self.custom_material = self.material_editor_material();
+            self.material_preset = MATERIAL_CUSTOM;
+        }
+        edit(&mut self.custom_material);
+        self.custom_material.metalness = self.custom_material.metalness.clamp(0.0, 1.0);
+        self.custom_material.roughness = self.custom_material.roughness.clamp(0.0, 1.0);
+    }
+
+    /// Push the active material into both material panels immediately. The
+    /// periodic HUD update also calls this, but controls should react in the
+    /// same frame as a select or slider change.
+    fn sync_material_ui(&self) {
+        let preset = self.material_preset.to_string();
+        if self.hud.material_select.value() != preset {
+            self.hud.material_select.set_value(&preset);
+        }
+        if self.hud.sculpt_material.value() != preset {
+            self.hud.sculpt_material.set_value(&preset);
+        }
+        self.hud
+            .sync_sculpt_material(self.material_preset, &self.custom_material);
+        let material = self.material_editor_material();
+        self.hud.material_editor.sync(material);
+        self.hud.sculpt_material_editor.sync(material);
     }
 
     /// Aim through the displayed image at a position in CSS pixels.
@@ -2116,11 +2214,17 @@ impl App {
         pointer_timestamp: Option<f64>,
         perf_start: Option<f64>,
     ) {
+        let material = if matches!(op, EditOp::Union | EditOp::SmoothUnion { .. }) {
+            self.selected_material()
+        } else {
+            None
+        };
         let stamp = BrushStamp {
             op,
             node: Node::translate(centre, Node::sphere(radius)),
             perf_start,
             pointer_timestamp,
+            material,
         };
         let (accepted, handles) =
             if self.batch_strokes && !self.is_sculpt() && pointer_timestamp.is_none() {
@@ -2161,10 +2265,14 @@ impl App {
             let Some(session) = self.session.as_mut() else {
                 return None;
             };
-            let handles = stamps
-                .iter()
-                .map(|stamp| session.add(stamp.op, stamp.node.clone()))
-                .collect::<Vec<_>>();
+            let mut handles = Vec::with_capacity(stamps.len());
+            for stamp in stamps {
+                let material = match stamp.material {
+                    Some(material) => Some(session.add_material(material).ok()?),
+                    None => None,
+                };
+                handles.push(session.add_with_material(stamp.op, stamp.node.clone(), material));
+            }
             (handles, session.freeze())
         };
         let queue_started = Instant::now();
@@ -2286,6 +2394,11 @@ impl App {
         let (width, height) = self.quality_dims(quality);
 
         let mut loaded = scenes::load(scene)?;
+        if input::query_param("perf_no_materials").as_deref() == Some("1") {
+            // A/B profiling switch: keep the geometry, drop explicit materials.
+            loaded.list.clear_materials();
+            loaded.node = loaded.list.to_node();
+        }
         let generated_base_len = loaded.list.len();
         // Keeping the same scene while changing the output size must not throw
         // away authored edits: rebuild from the composed list. Undo history is
@@ -2320,6 +2433,7 @@ impl App {
             })
             .or_else(|| match scene {
                 SceneId::CakeMesh => Some(mesh_csg::cake_mesh_pose(self.pose_name.as_deref())),
+                SceneId::Materials => Some(sdf_core::examples::MATERIAL_SHOWCASE_POSE),
                 _ => example_pose(example),
             });
         let focus_eye = if scene_changed {
@@ -2556,8 +2670,16 @@ impl App {
         } else {
             "field (atlas exceeds device buffer limit)"
         };
+        let material_note = if stats.materials {
+            format!(
+                " · materials {:.0} MiB",
+                stats.material_atlas_bytes as f64 / (1024.0 * 1024.0)
+            )
+        } else {
+            String::new()
+        };
         self.details = format!(
-            "{} levels · {} bricks · atlas {:.1}% · normals {} · plan {:.0} ms · bake {:.0} ms · {:.0} MiB",
+            "{} levels · {} bricks · atlas {:.1}% · normals {} · plan {:.0} ms · bake {:.0} ms · {:.0} MiB{material_note}",
             stats.levels,
             stats.total_slots,
             stats.occupancy() * 100.0,
@@ -2724,7 +2846,19 @@ impl App {
             self.max_frame_ms,
             self.build_ms
         ));
-        self.hud.stats.set_inner_text(&self.details);
+        let material_bytes = self
+            .renderer
+            .as_ref()
+            .map_or(0, ClipmapRenderer::material_atlas_bytes);
+        if material_bytes > 0 && !self.details.contains(" · materials ") {
+            self.hud.stats.set_inner_text(&format!(
+                "{} · materials {:.0} MiB",
+                self.details,
+                material_bytes as f64 / (1024.0 * 1024.0)
+            ));
+        } else {
+            self.hud.stats.set_inner_text(&self.details);
+        }
         let stream = self.renderer.as_ref().and_then(|renderer| {
             let stream = renderer.stream()?;
             let stats = stream.stats();
@@ -2793,6 +2927,7 @@ impl App {
         self.hud
             .smoothness
             .set_disabled(!self.edit_tool.is_smooth());
+        self.sync_material_ui();
         self.hud.brush.set_disabled(pipe_mode);
         let adds = self.edit_tool.adds_material();
         let _ = self.hud.sculpt_add.set_attribute(
@@ -2954,6 +3089,8 @@ fn populate_quality_select(document: &Document, select: &HtmlSelectElement) -> R
 }
 
 fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
+    wire_material_editor(&hud.material_editor, input);
+    wire_material_editor(&hud.sculpt_material_editor, input);
     {
         let select = hud.landing_select.clone();
         let input = Rc::clone(input);
@@ -3064,6 +3201,17 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
             .add_event_listener_with_callback("input", closure.as_ref().unchecked_ref());
         closure.forget();
     }
+    for select in [hud.material_select.clone(), hud.sculpt_material.clone()] {
+        let source = select.clone();
+        let input = Rc::clone(input);
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            if let Ok(index) = source.value().parse::<usize>() {
+                input.borrow_mut().material_request = Some(index);
+            }
+        });
+        let _ = select.add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
     {
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
@@ -3168,6 +3316,45 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
     }
 }
 
+struct MaterialEditorControls {
+    color: HtmlInputElement,
+    metalness: HtmlInputElement,
+    metalness_value: HtmlElement,
+    roughness: HtmlInputElement,
+    roughness_value: HtmlElement,
+}
+
+impl MaterialEditorControls {
+    fn new(document: &Document, prefix: &str) -> Result<Self, JsValue> {
+        Ok(Self {
+            color: element(document, &format!("{prefix}-color"))?,
+            metalness: element(document, &format!("{prefix}-metalness"))?,
+            metalness_value: element(document, &format!("{prefix}-metalness-value"))?,
+            roughness: element(document, &format!("{prefix}-roughness"))?,
+            roughness_value: element(document, &format!("{prefix}-roughness-value"))?,
+        })
+    }
+
+    fn sync(&self, material: Material) {
+        let colour = colour_hex(material.albedo);
+        if self.color.value() != colour {
+            self.color.set_value(&colour);
+        }
+        let metalness = format!("{:.0}", (f64::from(material.metalness) * 100.0).round());
+        if self.metalness.value() != metalness {
+            self.metalness.set_value(&metalness);
+        }
+        self.metalness_value
+            .set_inner_text(&format!("{metalness}%"));
+        let roughness = format!("{:.0}", (f64::from(material.roughness) * 100.0).round());
+        if self.roughness.value() != roughness {
+            self.roughness.set_value(&roughness);
+        }
+        self.roughness_value
+            .set_inner_text(&format!("{roughness}%"));
+    }
+}
+
 struct Hud {
     title: HtmlElement,
     fps: HtmlElement,
@@ -3191,6 +3378,9 @@ struct Hud {
     sculpt_size_value: HtmlElement,
     sculpt_smoothness: HtmlInputElement,
     sculpt_smoothness_value: HtmlElement,
+    sculpt_material: HtmlSelectElement,
+    sculpt_subtitle: HtmlElement,
+    sculpt_swatch: HtmlElement,
     sculpt_undo: HtmlButtonElement,
     sculpt_redo: HtmlButtonElement,
     brush_cursor: HtmlElement,
@@ -3205,6 +3395,9 @@ struct Hud {
     brush_value: HtmlElement,
     smoothness: HtmlInputElement,
     smooth_value: HtmlElement,
+    material_select: HtmlSelectElement,
+    material_editor: MaterialEditorControls,
+    sculpt_material_editor: MaterialEditorControls,
     smooth_toggle: HtmlElement,
     brick_legend: HtmlElement,
     pointer_free: HtmlElement,
@@ -3241,6 +3434,9 @@ impl Hud {
             sculpt_size_value: element(document, "sculpt-size-value")?,
             sculpt_smoothness: element(document, "sculpt-smoothness")?,
             sculpt_smoothness_value: element(document, "sculpt-smoothness-value")?,
+            sculpt_material: element(document, "sculpt-material")?,
+            sculpt_subtitle: element(document, "sculpt-subtitle")?,
+            sculpt_swatch: element(document, "sculpt-swatch")?,
             sculpt_undo: element(document, "sculpt-undo")?,
             sculpt_redo: element(document, "sculpt-redo")?,
             brush_cursor: element(document, "brush-cursor")?,
@@ -3257,6 +3453,9 @@ impl Hud {
             brush_value: element(document, "brush-value")?,
             smoothness: element(document, "smoothness")?,
             smooth_value: element(document, "smooth-value")?,
+            material_select: element(document, "material-mode")?,
+            material_editor: MaterialEditorControls::new(document, "material")?,
+            sculpt_material_editor: MaterialEditorControls::new(document, "sculpt-material")?,
             smooth_toggle: element(document, "smooth-toggle-text")?,
             brick_legend: element(document, "brick-legend")?,
             pointer_free: element(document, "pointer-free")?,
@@ -3267,6 +3466,51 @@ impl Hud {
             fullscreen: element(document, "fullscreen")?,
             canvas: element(document, "view")?,
         })
+    }
+
+    /// Update the sculpt shelf's header chrome for the selected material.
+    fn sync_sculpt_material(&self, preset: usize, custom: &Material) {
+        let (subtitle, albedo) = if preset == 0 {
+            ("Clay sphere".to_string(), None)
+        } else if preset == MATERIAL_CUSTOM {
+            ("Custom brush".to_string(), Some(custom.albedo))
+        } else {
+            match sdf_core::EDITOR_MATERIAL_PRESETS.get(preset - 1) {
+                Some((label, material)) => (format!("{label} brush"), Some(material.albedo)),
+                None => ("Clay sphere".to_string(), None),
+            }
+        };
+        self.sculpt_subtitle.set_inner_text(&subtitle);
+        match albedo {
+            Some([r, g, b]) => {
+                let lift = |channel: u8| -> u8 {
+                    (f64::from(channel) + (255.0 - f64::from(channel)) * 0.38).round() as u8
+                };
+                let edge = |channel: u8| -> u8 { (f64::from(channel) * 0.62).round() as u8 };
+                let background = format!(
+                    "radial-gradient(circle at 34% 28%, rgb({},{},{}), rgb({},{},{}) 57%, rgb({},{},{}))",
+                    lift(r),
+                    lift(g),
+                    lift(b),
+                    r,
+                    g,
+                    b,
+                    edge(r),
+                    edge(g),
+                    edge(b),
+                );
+                self.sculpt_swatch
+                    .style()
+                    .set_property("background", &background)
+                    .ok();
+            }
+            None => {
+                self.sculpt_swatch
+                    .style()
+                    .remove_property("background")
+                    .ok();
+            }
+        }
     }
 
     fn sync_brush_operation(&self, tool: EditTool) {
@@ -3297,6 +3541,64 @@ impl Hud {
     fn adapter(&self) -> Option<&HtmlElement> {
         self.adapter.as_ref()
     }
+}
+
+fn colour_hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+fn parse_colour(value: &str) -> Option<[u8; 3]> {
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    Some([
+        u8::from_str_radix(&hex[0..2], 16).ok()?,
+        u8::from_str_radix(&hex[2..4], 16).ok()?,
+        u8::from_str_radix(&hex[4..6], 16).ok()?,
+    ])
+}
+
+fn request_material_metalness(input: &mut Input, value: f64) {
+    input.material_metalness_request = Some(value);
+}
+
+fn request_material_roughness(input: &mut Input, value: f64) {
+    input.material_roughness_request = Some(value);
+}
+
+fn wire_material_range(
+    range: &HtmlInputElement,
+    input: &Rc<RefCell<Input>>,
+    request: fn(&mut Input, f64),
+) {
+    let source = range.clone();
+    let input = Rc::clone(input);
+    let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+        if let Ok(percent) = source.value().parse::<f64>() {
+            request(&mut input.borrow_mut(), percent / 100.0);
+        }
+    });
+    let _ = range.add_event_listener_with_callback("input", closure.as_ref().unchecked_ref());
+    closure.forget();
+}
+
+fn wire_material_editor(editor: &MaterialEditorControls, input: &Rc<RefCell<Input>>) {
+    {
+        let source = editor.color.clone();
+        let input = Rc::clone(input);
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            if let Some(colour) = parse_colour(&source.value()) {
+                input.borrow_mut().material_color_request = Some(colour);
+            }
+        });
+        let _ = editor
+            .color
+            .add_event_listener_with_callback("input", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+    wire_material_range(&editor.metalness, input, request_material_metalness);
+    wire_material_range(&editor.roughness, input, request_material_roughness);
 }
 
 fn element<T: JsCast>(document: &Document, id: &str) -> Result<T, JsValue> {

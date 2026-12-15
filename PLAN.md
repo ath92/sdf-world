@@ -348,6 +348,8 @@ This is an accepted lossy trade, not a correctness promise.
 
 Materials are not the first problem. Start with a clay material and a per-edit material ID if needed. Do not bake RGB into bricks. A material lookup can come from the edit list at the hit once shading work starts. Volumetric material stamping is a later feature.
 
+**Update (2026-12-14):** per-edit metalness/roughness materials with smooth geometric blending are now implemented for the clipmap path; see [`docs/materials-plan.md`](docs/materials-plan.md) §12. World-space paint remains the base albedo. Material mixtures are baked at 4³ samples per brick in a lazily allocated half-resolution atlas rather than evaluated per hit; smooth unions blend materials with the geometry weight, and scenes with no explicit materials keep the legacy shading path. Opacity is not implemented and remains a separate renderer problem.
+
 ---
 
 ## 5. Brickmap and shared atlas

@@ -86,6 +86,8 @@ pub(crate) struct GpuTapeInfo {
     pub(crate) const_offset: u32,
     pub(crate) output_reg: u32,
     pub(crate) registers: u32,
+    /// Palette material id + 1 for a per-edit record; zero for per-brick ranges.
+    pub(crate) material: u32,
 }
 
 /// How a brickmap hit is resolved.
@@ -472,6 +474,7 @@ impl BrickmapRenderer {
                         const_offset,
                         output_reg: tape.output() as u32,
                         registers: tape.register_count() as u32,
+                        material: 0,
                     });
                 }
                 let mut slot_infos = Vec::with_capacity(plan.slots().max(1));
@@ -496,6 +499,7 @@ impl BrickmapRenderer {
                 const_offset: 0,
                 output_reg: 0,
                 registers: 1,
+                material: 0,
             });
         }
         // Exact refinement reads the pruned tapes, so it is off for edit lists:
@@ -946,6 +950,7 @@ impl BrickmapRenderer {
                     const_offset,
                     output_reg: tape.output() as u32,
                     registers: tape.register_count() as u32,
+                    material: 0,
                 },
             ));
             slots.push(slot);

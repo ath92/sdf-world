@@ -13,6 +13,7 @@ use crate::math::Vec3;
 use crate::scene::Node;
 
 mod cake_world;
+mod materials;
 pub mod mesh_csg;
 mod sculpt;
 pub mod three_uprights;
@@ -21,6 +22,9 @@ pub use cake_world::{
     CLIPMAP_EXTENT as CAKE_WORLD_CLIPMAP_EXTENT, FLY_SPEED as CAKE_WORLD_FLY_SPEED,
     NAME as CAKE_WORLD_NAME, STREAM_BASE_EXTENT as CAKE_WORLD_STREAM_BASE_EXTENT,
     STREAM_LEVELS as CAKE_WORLD_STREAM_LEVELS,
+};
+pub use materials::{
+    NAME as MATERIAL_SHOWCASE_NAME, POSE as MATERIAL_SHOWCASE_POSE, material_showcase,
 };
 pub use sculpt::{
     CLAY as SCULPT_CLAY, FOCUS_BIAS as SCULPT_FOCUS_BIAS, NAME as SCULPT_NAME,

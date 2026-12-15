@@ -6,8 +6,8 @@
     <meta name="color-scheme" content="dark" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
-    <link rel="stylesheet" href="./style.css?v=20" />
-    <link rel="stylesheet" href="./sculpt.css?v=2" />
+    <link rel="stylesheet" href="./style.css?v=21" />
+    <link rel="stylesheet" href="./sculpt.css?v=4" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -40,6 +40,31 @@
             <option value="4" selected>Smooth subtract</option>
             <option value="5">Cut pipe</option>
           </select>
+        </label>
+        <label class="control">
+          <span>Material</span>
+          <select id="material-mode">
+            <option value="0">Inherit</option>
+            <option value="1">Brushed metal</option>
+            <option value="2">Polished metal</option>
+            <option value="3">Copper</option>
+            <option value="4">Matte plastic</option>
+            <option value="5">Custom</option>
+          </select>
+        </label>
+        <label class="control">
+          <span>Color</span>
+          <input id="material-color" type="color" value="#e4ddd0" aria-label="Custom material color" />
+        </label>
+        <label class="control range">
+          <span>Metal</span>
+          <input id="material-metalness" type="range" min="0" max="100" step="1" value="0" />
+          <output id="material-metalness-value" class="value">0%</output>
+        </label>
+        <label class="control range">
+          <span>Rough</span>
+          <input id="material-roughness" type="range" min="0" max="100" step="1" value="65" />
+          <output id="material-roughness-value" class="value">65%</output>
         </label>
         <label class="control range">
           <span>Brush</span>
@@ -84,10 +109,10 @@
     <section id="sculpt-ui" aria-label="Sculpt controls">
       <div class="sculpt-panel">
         <div class="sculpt-head">
-          <span class="sculpt-swatch" aria-hidden="true"></span>
+          <span id="sculpt-swatch" class="sculpt-swatch" aria-hidden="true"></span>
           <div>
             <h1 class="sculpt-title">Sculpt</h1>
-            <div class="sculpt-subtitle">Clay sphere</div>
+            <div id="sculpt-subtitle" class="sculpt-subtitle">Clay sphere</div>
           </div>
         </div>
         <div class="sculpt-group">
@@ -97,6 +122,31 @@
             <button id="sculpt-subtract" class="sculpt-op" type="button" aria-pressed="false">− Subtract</button>
           </div>
         </div>
+        <label class="sculpt-field">
+          <span class="sculpt-label">Material <span class="sculpt-note">for + Add dabs</span></span>
+          <select id="sculpt-material" class="sculpt-select">
+            <option value="0">Clay · inherit</option>
+            <option value="1">Brushed metal</option>
+            <option value="2">Polished metal</option>
+            <option value="3">Copper</option>
+            <option value="4">Matte plastic</option>
+            <option value="5">Custom</option>
+          </select>
+        </label>
+        <label class="sculpt-color-field">
+          <span class="sculpt-label">Color</span>
+          <input id="sculpt-material-color" class="sculpt-color" type="color" value="#e4ddd0" aria-label="Custom material color" />
+        </label>
+        <label class="sculpt-range">
+          <span class="sculpt-label">Metal</span>
+          <input id="sculpt-material-metalness" type="range" min="0" max="100" step="1" value="0" />
+          <output id="sculpt-material-metalness-value" class="sculpt-value">0%</output>
+        </label>
+        <label class="sculpt-range">
+          <span class="sculpt-label">Rough</span>
+          <input id="sculpt-material-roughness" type="range" min="0" max="100" step="1" value="65" />
+          <output id="sculpt-material-roughness-value" class="sculpt-value">65%</output>
+        </label>
         <label class="sculpt-range">
           <span class="sculpt-label">Size</span>
           <input id="sculpt-size" type="range" min="5" max="80" step="1" value="25" />
@@ -163,8 +213,6 @@
     </div>
 
     <script type="module">
-      import init, { start } from './pkg/sdf_web.js';
-
       const overlay = document.getElementById('overlay');
       const overlayText = document.getElementById('overlay-text');
       const fail = (error) => {
@@ -175,7 +223,17 @@
       };
 
       try {
-        await init();
+        // Version the module and wasm URLs from a manifest the build script
+        // writes, so a normal reload picks up a fresh bundle instead of a
+        // cached old wasm/js pair after rebuilding.
+        const build = await fetch('./pkg/build.json', { cache: 'no-store' });
+        if (!build.ok) {
+          throw new Error('browser bundle is missing pkg/build.json; run scripts/build_web.sh');
+        }
+        const { version } = await build.json();
+        const stamp = encodeURIComponent(version);
+        const { default: init, start } = await import(`./pkg/sdf_web.js?v=${stamp}`);
+        await init({ module_or_path: new URL(`./pkg/sdf_web_bg.wasm?v=${stamp}`, import.meta.url) });
         await start();
       } catch (error) {
         fail(error);

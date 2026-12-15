@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::edit::{EditError, EditList, EditOp};
 use crate::edit_index::EditIndex;
+use crate::material::{MAX_MATERIALS, Material, MaterialError, MaterialId};
 use crate::math::Aabb;
 use crate::scene::Node;
 
@@ -55,6 +56,9 @@ pub struct EditChange {
     pub new_aabb: Option<Aabb>,
     /// True when this was the last edit of the composed list.
     pub last: bool,
+    /// True when only an edit's material changed. Geometry proofs cannot prove
+    /// material output unchanged, so this change uses the conservative path.
+    pub material_changed: bool,
 }
 
 impl EditChange {
@@ -69,7 +73,10 @@ impl EditChange {
     /// A trailing union or subtraction can use interval dominance when the
     /// operator stays the same.
     pub fn is_local(self) -> bool {
-        self.last && supports_dominance(self.op) && self.old_op.is_none_or(|op| op == self.op)
+        self.last
+            && !self.material_changed
+            && supports_dominance(self.op)
+            && self.old_op.is_none_or(|op| op == self.op)
     }
 }
 
@@ -127,6 +134,9 @@ pub struct RevisionPrep {
 ///
 /// Without the target list, only a single trailing change can be proven local.
 pub fn scope_for(changes: &[EditChange]) -> RevisionScope {
+    if changes.iter().any(|change| change.material_changed) {
+        return RevisionScope::Conservative;
+    }
     match changes {
         [] => RevisionScope::Unchanged,
         [change] if change.is_local() => RevisionScope::Local,
@@ -155,6 +165,9 @@ pub fn scope_for_list(
     list: &EditList,
     authored_len: usize,
 ) -> RevisionScope {
+    if changes.iter().any(|change| change.material_changed) {
+        return RevisionScope::Conservative;
+    }
     match changes {
         [] => RevisionScope::Unchanged,
         [change] if change.is_local() => RevisionScope::Local,
@@ -269,7 +282,11 @@ impl SceneRevision {
             && self.list.edits()[..self.base_len]
                 .iter()
                 .zip(base.edits())
-                .all(|(left, right)| left.op == right.op && left.node == right.node)
+                .all(|(left, right)| {
+                    left.op == right.op
+                        && left.node == right.node
+                        && left.material == right.material
+                })
             && valid_handles(self.authored.iter().copied())
     }
 
@@ -333,6 +350,7 @@ struct AuthoredEdit {
     handle: EditHandle,
     op: EditOp,
     node: Node,
+    material: Option<MaterialId>,
 }
 
 fn valid_handles(handles: impl IntoIterator<Item = EditHandle>) -> bool {
@@ -347,11 +365,12 @@ enum UndoAction {
     Remove(EditHandle),
     /// Undo of a remove: put the edit back at its old position.
     Reinsert { index: usize, edit: AuthoredEdit },
-    /// Undo of a replace: restore the previous operator and node.
+    /// Undo of a replace: restore the previous operator, node, and material.
     Restore {
         handle: EditHandle,
         op: EditOp,
         node: Node,
+        material: Option<MaterialId>,
     },
 }
 
@@ -373,6 +392,8 @@ pub struct EditSession {
     index: EditIndex,
     /// Dense edit positions whose boxes changed since the last freeze.
     dirty_positions: Vec<usize>,
+    /// Scene-level immutable material palette, including session-added entries.
+    materials: Vec<Material>,
     /// An add, remove, or reinsert reorders the list, so refitting cannot work.
     index_topology_dirty: bool,
 }
@@ -395,10 +416,12 @@ impl EditSession {
     }
 
     fn from_parts(base: Node, base_list: EditList) -> Self {
+        let materials = base_list.materials().to_vec();
         Self {
             base,
             index: EditIndex::build(&base_list),
             base_list,
+            materials,
             edits: Vec::new(),
             history: Vec::new(),
             pending: Vec::new(),
@@ -423,8 +446,9 @@ impl EditSession {
     /// revision. Renderers use this so a build never re-flattens the scene.
     pub fn composed_list(&self) -> EditList {
         let mut list = self.base_list.clone();
+        list.set_materials(self.materials.clone());
         for edit in &self.edits {
-            list.push(edit.op, edit.node.clone());
+            list.push_with_material(edit.op, edit.node.clone(), edit.material);
         }
         list
     }
@@ -497,7 +521,12 @@ impl EditSession {
     ) -> bool {
         let edits: Vec<_> = edits
             .into_iter()
-            .map(|(handle, op, node)| AuthoredEdit { handle, op, node })
+            .map(|(handle, op, node)| AuthoredEdit {
+                handle,
+                op,
+                node,
+                material: None,
+            })
             .collect();
         if !valid_handles(edits.iter().map(|edit| edit.handle)) {
             return false;
@@ -530,8 +559,10 @@ impl EditSession {
                 handle: *handle,
                 op: edit.op,
                 node: edit.node.clone(),
+                material: edit.material,
             })
             .collect();
+        self.materials = revision.list.materials().to_vec();
         self.history.clear();
         self.pending.clear();
         self.number = revision.number;
@@ -553,6 +584,16 @@ impl EditSession {
 
     /// Append an edit and return its stable handle.
     pub fn add(&mut self, op: EditOp, node: Node) -> EditHandle {
+        self.add_with_material(op, node, None)
+    }
+
+    /// Append an edit carrying an optional palette material.
+    pub fn add_with_material(
+        &mut self,
+        op: EditOp,
+        node: Node,
+        material: Option<MaterialId>,
+    ) -> EditHandle {
         let handle = self.next_handle;
         self.next_handle = self
             .next_handle
@@ -560,7 +601,12 @@ impl EditSession {
             .expect("edit handles exhausted");
         let aabb = influence(op, &node);
         let position = self.edits.len();
-        self.edits.push(AuthoredEdit { handle, op, node });
+        self.edits.push(AuthoredEdit {
+            handle,
+            op,
+            node,
+            material,
+        });
         self.index_topology_dirty = true;
         self.history.push(UndoAction::Remove(handle));
         self.record(EditChange {
@@ -572,8 +618,37 @@ impl EditSession {
             old_aabb: None,
             new_aabb: Some(aabb),
             last: true,
+            material_changed: false,
         });
         handle
+    }
+
+    /// Add an immutable material to the session palette, deduplicating equal
+    /// entries. The id stays valid across revisions because the palette is
+    /// cloned into every composed list.
+    pub fn add_material(&mut self, material: Material) -> Result<MaterialId, MaterialError> {
+        material.validate()?;
+        if let Some(id) = self.materials.iter().position(|entry| *entry == material) {
+            return Ok(id as MaterialId);
+        }
+        if self.materials.len() >= MAX_MATERIALS {
+            return Err(MaterialError::Full);
+        }
+        let id = self.materials.len() as MaterialId;
+        self.materials.push(material);
+        Ok(id)
+    }
+
+    pub fn materials(&self) -> &[Material] {
+        &self.materials
+    }
+
+    /// Material of one authored handle, if it has one.
+    pub fn edit_material(&self, handle: EditHandle) -> Option<Option<MaterialId>> {
+        self.edits
+            .iter()
+            .find(|edit| edit.handle == handle)
+            .map(|edit| edit.material)
     }
 
     /// Remove a handle. Its former fold position is ignored: the fold is a
@@ -590,6 +665,7 @@ impl EditSession {
                 handle,
                 op: edit.op,
                 node: edit.node.clone(),
+                material: edit.material,
             },
         });
         self.record(EditChange {
@@ -601,6 +677,7 @@ impl EditSession {
             old_aabb: Some(influence(edit.op, &edit.node)),
             new_aabb: None,
             last: index == self.edits.len(),
+            material_changed: false,
         });
         true
     }
@@ -633,11 +710,13 @@ impl EditSession {
         let old_op = self.edits[index].op;
         let old_node = self.edits[index].node.clone();
         let old_aabb = influence(old_op, &old_node);
+        let material = self.edits[index].material;
         if record_undo {
             self.history.push(UndoAction::Restore {
                 handle,
                 op: old_op,
                 node: old_node,
+                material,
             });
         }
         self.edits[index].op = op;
@@ -652,6 +731,43 @@ impl EditSession {
             old_aabb: Some(old_aabb),
             new_aabb: Some(influence(op, &node)),
             last: index + 1 == self.edits.len(),
+            material_changed: false,
+        });
+        true
+    }
+
+    /// Change only an edit's material. This is a replace change marked
+    /// `material_changed`, so planning takes the conservative path instead of
+    /// reusing bricks whose material data is now stale.
+    pub fn replace_material(&mut self, handle: EditHandle, material: Option<MaterialId>) -> bool {
+        let Some(index) = self.edits.iter().position(|edit| edit.handle == handle) else {
+            return false;
+        };
+        if self.edits[index].material == material {
+            return false;
+        }
+        let old = self.edits[index].material;
+        let old_op = self.edits[index].op;
+        let old_node = self.edits[index].node.clone();
+        let old_aabb = influence(old_op, &old_node);
+        self.history.push(UndoAction::Restore {
+            handle,
+            op: old_op,
+            node: old_node,
+            material: old,
+        });
+        self.edits[index].material = material;
+        self.note_replace(index);
+        self.record(EditChange {
+            kind: ChangeKind::Replace,
+            handle,
+            position: index,
+            op: old_op,
+            old_op: Some(old_op),
+            old_aabb: Some(old_aabb),
+            new_aabb: Some(old_aabb),
+            last: index + 1 == self.edits.len(),
+            material_changed: true,
         });
         true
     }
@@ -689,15 +805,23 @@ impl EditSession {
                     old_aabb: None,
                     new_aabb: Some(influence(op, &node)),
                     last: index + 1 == self.edits.len(),
+                    material_changed: false,
                 });
             }
-            UndoAction::Restore { handle, op, node } => {
+            UndoAction::Restore {
+                handle,
+                op,
+                node,
+                material,
+            } => {
                 let Some(index) = self.edits.iter().position(|edit| edit.handle == handle) else {
                     return false;
                 };
                 let current = influence(self.edits[index].op, &self.edits[index].node);
+                let material_changed = self.edits[index].material != material;
                 self.edits[index].op = op;
                 self.edits[index].node = node.clone();
+                self.edits[index].material = material;
                 self.note_replace(index);
                 self.record(EditChange {
                     kind: ChangeKind::Replace,
@@ -708,6 +832,7 @@ impl EditSession {
                     old_aabb: Some(current),
                     new_aabb: Some(influence(op, &node)),
                     last: index + 1 == self.edits.len(),
+                    material_changed,
                 });
             }
         }
@@ -727,6 +852,7 @@ impl EditSession {
                     handle,
                     op: edit.op,
                     node: edit.node.clone(),
+                    material: edit.material,
                 },
             });
         }
@@ -739,6 +865,7 @@ impl EditSession {
             old_aabb: Some(influence(edit.op, &edit.node)),
             new_aabb: None,
             last: index == self.edits.len(),
+            material_changed: false,
         });
         true
     }
@@ -775,6 +902,7 @@ impl EditSession {
             old_aabb: existing.old_aabb.or(change.old_aabb),
             new_aabb: change.new_aabb,
             last: change.last,
+            material_changed: existing.material_changed || change.material_changed,
         };
     }
 
@@ -835,8 +963,9 @@ impl EditSession {
     /// The composed authoring graph, for static backends and validation.
     pub fn scene(&self) -> Node {
         let mut list = self.base_list.clone();
+        list.set_materials(self.materials.clone());
         for edit in &self.edits {
-            list.push(edit.op, edit.node.clone());
+            list.push_with_material(edit.op, edit.node.clone(), edit.material);
         }
         list.to_node()
     }

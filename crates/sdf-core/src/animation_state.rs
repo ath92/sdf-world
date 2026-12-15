@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::edit::{EditList, EditOp};
+use crate::material::MaterialId;
 use crate::math::Aabb;
 use crate::revision::{
     ChangeKind, EditChange, EditHandle, RevisionPrep, RevisionRef, SceneRevision, influence,
@@ -43,11 +44,21 @@ pub const MAX_UNDO_HISTORY: usize = 256;
 pub struct EditSpec {
     pub op: EditOp,
     pub node: Node,
+    pub material: Option<MaterialId>,
 }
 
 impl EditSpec {
     pub fn new(op: EditOp, node: Node) -> Self {
-        Self { op, node }
+        Self {
+            op,
+            node,
+            material: None,
+        }
+    }
+
+    pub fn with_material(mut self, material: Option<MaterialId>) -> Self {
+        self.material = material;
+        self
     }
 
     /// Blend-expanded world influence.
@@ -237,7 +248,9 @@ impl AuthoredState {
         let Some(spec) = self.specs.get_mut(&handle) else {
             return false;
         };
-        let fresh = EditSpec::new(op, node);
+        // Moving/replacing an edit keeps the material it already had; material
+        // composition is a separate command.
+        let fresh = EditSpec::new(op, node).with_material(spec.material);
         if *spec == fresh {
             return false;
         }
@@ -294,7 +307,7 @@ impl AuthoredState {
         let mut list = base.clone();
         for handle in &self.order {
             if let Some(spec) = self.specs.get(handle) {
-                list.push(spec.op, spec.node.clone());
+                list.push_with_material(spec.op, spec.node.clone(), spec.material);
             }
         }
         list
@@ -332,6 +345,7 @@ pub fn diff_authored(published: &AuthoredState, target: &AuthoredState) -> Vec<E
                 old_aabb: None,
                 new_aabb,
                 last: position + 1 == target.order.len(),
+                material_changed: false,
             }),
             Some(old) if old != fresh => changes.push(EditChange {
                 kind: ChangeKind::Replace,
@@ -342,6 +356,7 @@ pub fn diff_authored(published: &AuthoredState, target: &AuthoredState) -> Vec<E
                 old_aabb: Some(old.influence()),
                 new_aabb,
                 last: position + 1 == target.order.len(),
+                material_changed: old.material != fresh.material,
             }),
             Some(_) => {}
         }
@@ -375,6 +390,7 @@ pub fn diff_authored(published: &AuthoredState, target: &AuthoredState) -> Vec<E
             old_aabb: Some(spec.influence()),
             new_aabb: None,
             last: position == target.order.len(),
+            material_changed: false,
         });
     }
     changes
@@ -507,9 +523,10 @@ impl RevisionDriver {
             .zip(&revision.authored)
         {
             state.order.push(*handle);
-            state
-                .specs
-                .insert(*handle, EditSpec::new(edit.op, edit.node.clone()));
+            state.specs.insert(
+                *handle,
+                EditSpec::new(edit.op, edit.node.clone()).with_material(edit.material),
+            );
             state.next_handle = state.next_handle.max(handle + 1);
         }
         let mut driver = Self::new(base_list);

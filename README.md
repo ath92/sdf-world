@@ -31,6 +31,7 @@ That keeps kilometre-scale flight cheap and makes the world editable: stamp or c
 - **Multi-level clipmap LOD.** Nine nested 64³ pointer grids, 16 m base extent, doubling per level to a ~2 km draw distance, drawing from one shared R8 atlas (512³ for the 2 km world; 768³ when native fine-detail patches are resident). Ring ownership drops bricks covered by finer levels.
 - **Camera-following streaming.** A whole-brick recenter plans and bakes only the entering edge band, then publishes the new stack atomically. The old stack stays on screen until every new brick is ready.
 - **Editable world.** An ordered edit list plus an AABB tree produce per-brick active lists. Sphere add/cut and smooth union/subtract bake only the affected bricks; a moving cut-pipe lets you carve as you walk.
+- **Per-edit materials.** Albedo, metalness, and roughness can be attached to edits, with presets or a custom material edited from color and metalness/roughness controls. Smooth unions blend materials with the same geometric weight as the surface, and hard unions keep a crisp material edge. Scenes without explicit materials keep the clay/paint path; opacity remains a separate, deferred renderer feature.
 - **Native and browser.** `sdf-app` uses winit + egui. `sdf-web` runs the same clipmap renderer through wasm + WebGPU, with a browser edit-planning worker and between-frame streaming.
 - **Built-in test worlds.** Two generated benchmark worlds, a playable cake world, 24 deterministic golden scenes, and periodic-Menger stress cases.
 
@@ -133,8 +134,9 @@ On touch devices, drag with one finger to look around, pinch with two fingers to
 | `large_world_2km` | Generated 2 × 2 km world: ground, hills, caves, ~400 structures with door and window cutouts, railings, bridges, and scatter rocks. 1,503 edits, nine clipmap levels, ~2 km draw. |
 | `fbm_world_500m` | A 500 m island whose terrain is one 10-octave `FbmTerrain` primitive, using Inigo Quilez's fBMSDF construction. 387 edits, eight levels from a 16 m base, plus native fine-detail patches. |
 | `cake_world` | A 94 m cut-open layer cake with four houses, biscuit paths, candy, and shell materials that continue through cut surfaces. Browser default, with a walk-on-the-frosting spawn. |
-| `sculpt` | A ZBrush-inspired clay workspace: one large matte clay sphere, a brush shelf for size, smoothness, add/subtract, and stroke-level undo/redo, and a ring cursor. |
+| `sculpt` | A ZBrush-inspired clay workspace: one large matte clay sphere, a brush shelf for size, smoothness, add/subtract, material presets for additive dabs, and stroke-level undo/redo, and a ring cursor. |
 | `three_uprights` | A walkable stone atrium inspired by Escher’s *Relativity*, with three gravity directions and a staircase shared by two of them. |
+| `materials` | Material showcase: brushed metal and matte plastic smooth-unioned into clay, a hard-union polished sphere, and two explicit materials blended together. |
 | `golden:*` | 24 deterministic CSG scenes (Menger sponges, trefoil knot, thin shell, orb cluster, ...) used by CPU/GPU parity and performance tests. |
 | `example:*` | Extra stress scenes and demos, including periodic-repeat Menger sponges (`menger_mod2`, `menger_mod3`) and the clay sculpt workspace (`sculpt`). |
 | presets | `sphere`, `box`, `torus`, `csg`, and `smooth`, available in both viewers and the CLI. |
@@ -244,6 +246,7 @@ WEB_PORTABILITY.md  Web-portability contract and decision log
 | 500 m fBMSDF terrain world | [`docs/fbm-world-scene.md`](docs/fbm-world-scene.md) |
 | Selective-detail design and historical measurements | [`docs/selective-detail.md`](docs/selective-detail.md) |
 | Sun-shadow implementation | [`docs/sun-shadows-plan.md`](docs/sun-shadows-plan.md) |
+| Materials, smooth material blending, opacity feasibility | [`docs/materials-plan.md`](docs/materials-plan.md) |
 | Brickmap design and bake-value oracles | [`docs/brickmap-design.md`](docs/brickmap-design.md) |
 | Web-portability contract | [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) |
 | Research notes and references | [`research/notes.md`](research/notes.md) |

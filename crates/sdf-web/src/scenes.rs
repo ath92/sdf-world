@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use sdf_core::examples::{CAKE_WORLD_NAME, SCULPT_NAME, three_uprights};
+use sdf_core::examples::{CAKE_WORLD_NAME, MATERIAL_SHOWCASE_NAME, SCULPT_NAME, three_uprights};
 use sdf_core::fbm_world::{
     CLIPMAP_BASE_EXTENT as FBM_BASE_EXTENT, CLIPMAP_LEVELS as FBM_LEVELS, FbmWorld, FbmWorldParams,
 };
@@ -21,6 +21,7 @@ static CATALOG: OnceLock<Vec<SceneEntry>> = OnceLock::new();
 pub enum SceneId {
     LargeWorld,
     FbmWorld,
+    Materials,
     CakeMesh,
     MeshCsg(crate::mesh_csg::Fixture),
     Preset(Preset),
@@ -62,6 +63,10 @@ pub fn catalog() -> &'static [SceneEntry] {
             SceneEntry {
                 id: SceneId::FbmWorld,
                 label: "fbm_world_500m",
+            },
+            SceneEntry {
+                id: SceneId::Materials,
+                label: "Materials",
             },
             SceneEntry {
                 id: SceneId::CakeMesh,
@@ -129,6 +134,7 @@ impl SceneId {
         match self {
             Self::LargeWorld => "large_world_2km",
             Self::FbmWorld => "fbm_world_500m",
+            Self::Materials => MATERIAL_SHOWCASE_NAME,
             Self::CakeMesh => crate::mesh_csg::CAKE_MESH_NAME,
             Self::MeshCsg(fixture) => fixture.name(),
             Self::Preset(preset) => preset.label(),
@@ -145,6 +151,9 @@ impl SceneId {
         }
         if matches!(name, "large_world" | "large_world_2km" | "world") {
             return Some(Self::LargeWorld);
+        }
+        if matches!(name, MATERIAL_SHOWCASE_NAME | "material") {
+            return Some(Self::Materials);
         }
         if matches!(
             name,
@@ -239,6 +248,15 @@ pub fn load(id: SceneId) -> Result<LoadedScene, String> {
                     stream_region_levels: 1,
                     fly_speed: 6.0,
                 }),
+            })
+        }
+        SceneId::Materials => {
+            let list = sdf_core::examples::material_showcase();
+            let node = list.to_node();
+            Ok(LoadedScene {
+                node,
+                list,
+                world: None,
             })
         }
         SceneId::Preset(preset) => {
