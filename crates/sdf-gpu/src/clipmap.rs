@@ -31,6 +31,7 @@ use sdf_core::platform::{Clock, Platform};
 use sdf_core::revision::{RevisionRef, RevisionScope, SceneRevision};
 
 use crate::gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
+use crate::hit_material;
 use crate::material::{MaterialBuffer, MaterialPaletteBuffer};
 use sdf_core::{Aabb, Camera, EditIndex, EditList, GBuffer, Image, Node, RenderSettings, Vec3};
 
@@ -334,6 +335,28 @@ pub struct ClipmapRenderConfig {
     pub step_scale: f32,
     /// Where the hit normal comes from.
     pub normals: ClipmapNormalSource,
+}
+
+/// Spatial sampling density for baked material channels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClipmapMaterialSampling {
+    /// Four samples per brick axis.
+    #[default]
+    Reduced,
+    /// Eight samples per brick axis, aligned with the geometry samples.
+    Geometry,
+    /// Evaluate the published CSG material at the ray hit.
+    Hit,
+}
+
+impl ClipmapMaterialSampling {
+    fn samples(self) -> u32 {
+        match self {
+            Self::Reduced => 4,
+            Self::Geometry => 8,
+            Self::Hit => 0,
+        }
+    }
 }
 
 /// World-anchored fine detail kept resident at a minimum quality.
@@ -734,7 +757,10 @@ pub struct ClipmapRenderer {
     material_palette: MaterialPaletteBuffer,
     /// True once the material atlas holds this scene's material samples.
     material_enabled: bool,
-    /// Per-brick 4³ material samples. RGB = sRGB coverage-weighted albedo sum,
+    material_samples: u32,
+    hit_material_sampling: bool,
+    hit_materials: wgpu::Buffer,
+    /// Per-brick material samples. RGB = sRGB coverage-weighted albedo sum,
     /// A = coverage; the second texture holds metalness/roughness/opacity sums.
     material_a: wgpu::Texture,
     material_a_view: wgpu::TextureView,
@@ -868,6 +894,7 @@ impl ClipmapRenderer {
             &DetailPlan::default(),
             None,
             None,
+            ClipmapMaterialSampling::default(),
         )
     }
 
@@ -882,6 +909,7 @@ impl ClipmapRenderer {
         detail: &DetailPlan,
         detail_map: Option<&[u32]>,
         pinned: Option<PinnedDetail>,
+        material_sampling: ClipmapMaterialSampling,
     ) -> Result<Self, String> {
         if config.width == 0 || config.height == 0 {
             return Err("clipmap output size must be non-zero".to_string());
@@ -935,10 +963,12 @@ impl ClipmapRenderer {
 
         // --- shaders -----------------------------------------------------
         let bake_source = format!(
-            "{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}",
             include_str!("fbm_terrain.wgsl"),
             include_str!("tape_eval.wgsl"),
             include_str!("bake_tape_eval.wgsl"),
+            include_str!("tape_range.wgsl"),
+            include_str!("material_fold.wgsl"),
             include_str!("clipmap_bake.wgsl")
         );
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -987,6 +1017,7 @@ impl ClipmapRenderer {
                 sampled_texture_entry_3d(16, false),
                 sampled_texture_entry_3d(17, true),
                 sampled_texture_entry_3d(18, true),
+                storage_entry(hit_material::BINDING, true),
             ],
         });
         let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1083,11 +1114,21 @@ impl ClipmapRenderer {
         });
         let normal_atlas_view = normal_atlas.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Material samples are stored per brick at 4³ corners, so the atlas is
-        // half the distance atlas side. A 1³ placeholder keeps the bind group
-        // shape fixed until a materialized revision arrives.
-        let material_enabled = list.has_explicit_materials();
-        let material_atlas_side = if material_enabled { atlas_width / 2 } else { 1 };
+        // A 1³ placeholder keeps the bind group shape fixed until a
+        // materialized revision arrives.
+        let material_samples = material_sampling.samples();
+        let material_enabled = material_samples != 0 && list.has_explicit_materials();
+        let hit_material_sampling = material_sampling == ClipmapMaterialSampling::Hit;
+        let hit_materials = if hit_material_sampling && list.has_explicit_materials() {
+            hit_material::build(device, list, &EditCorpus::pack(list)?)?
+        } else {
+            hit_material::empty(device)
+        };
+        let material_atlas_side = if material_enabled {
+            (atlas_width / 8) * material_samples
+        } else {
+            1
+        };
         let (material_a, material_a_view, material_b, material_b_view) =
             create_material_atlas(device, material_atlas_side, material_enabled);
         let material_palette = MaterialPaletteBuffer::new(device);
@@ -1509,6 +1550,10 @@ impl ClipmapRenderer {
                     binding: 18,
                     resource: wgpu::BindingResource::TextureView(&material_b_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: hit_material::BINDING,
+                    resource: hit_materials.as_entire_binding(),
+                },
             ],
         });
 
@@ -1538,6 +1583,7 @@ impl ClipmapRenderer {
             + atlas_bytes
             + normal_atlas_bytes
             + material_atlas_bytes
+            + hit_materials.size()
             + staging_bytes
             + (meta_count * size_of::<GpuBrickMeta>()) as u64
             + brick_update_bytes
@@ -1595,6 +1641,9 @@ impl ClipmapRenderer {
             materials,
             material_palette,
             material_enabled,
+            material_samples,
+            hit_material_sampling,
+            hit_materials,
             material_a,
             material_a_view,
             material_b,
@@ -1727,14 +1776,52 @@ impl ClipmapRenderer {
         config: ClipmapRenderConfig,
         platform: &'static dyn Platform,
     ) -> Result<Self, String> {
+        Self::new_baked_list(
+            device,
+            queue,
+            list,
+            plan,
+            config,
+            Some(platform),
+            ClipmapMaterialSampling::default(),
+        )
+    }
+
+    /// Bake an ordered edit list at the selected material density. Passing a
+    /// platform keeps the baked clipmap live for camera movement and edits.
+    pub fn new_baked_list(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        list: &EditList,
+        plan: ClipmapPlan,
+        config: ClipmapRenderConfig,
+        stream_platform: Option<&'static dyn Platform>,
+        material_sampling: ClipmapMaterialSampling,
+    ) -> Result<Self, String> {
         let index = EditIndex::build(list);
-        let revision = Arc::new(SceneRevision::from_list(0, list.clone()));
-        let stream =
-            ClipmapStream::from_plan_with_platform(&plan, config.atlas_capacity(), platform)
-                .map_err(|error| format!("clipmap stream: {error}"))?;
-        let mut renderer = Self::new(device, queue, list, &index, plan, config)?;
+        let stream = stream_platform
+            .map(|platform| {
+                ClipmapStream::from_plan_with_platform(&plan, config.atlas_capacity(), platform)
+                    .map_err(|error| format!("clipmap stream: {error}"))
+            })
+            .transpose()?;
+        let mut renderer = Self::new_inner(
+            device,
+            queue,
+            list,
+            &index,
+            plan,
+            config,
+            &DetailPlan::default(),
+            None,
+            None,
+            material_sampling,
+        )?;
         renderer.build()?;
-        renderer.install_stream(stream, revision)?;
+        if let Some(stream) = stream {
+            let revision = Arc::new(SceneRevision::from_list(0, list.clone()));
+            renderer.install_stream(stream, revision)?;
+        }
         Ok(renderer)
     }
 
@@ -1911,6 +1998,7 @@ impl ClipmapRenderer {
                 &detail_plan,
                 Some(detail.map()),
                 pinned,
+                ClipmapMaterialSampling::default(),
             )?;
             renderer.build()?;
             renderer.install_stream(stream, revision.clone())?;
@@ -1931,6 +2019,7 @@ impl ClipmapRenderer {
             &detail_plan,
             None,
             pinned,
+            ClipmapMaterialSampling::default(),
         )?;
         renderer.build()?;
         for batch in &detail_plan.batches {
@@ -2329,8 +2418,11 @@ impl ClipmapRenderer {
             .list
             .validate_materials()
             .map_err(|error| format!("scene materials: {error}"))?;
-        if revision.list.has_explicit_materials() && !self.material_enabled {
-            self.enable_materials()?;
+        if self.material_samples != 0
+            && revision.list.has_explicit_materials()
+            && !self.material_enabled
+        {
+            self.enable_materials();
         }
         self.material_palette
             .write(&self.queue, revision.list.materials())
@@ -4042,7 +4134,8 @@ impl ClipmapRenderer {
         let meta_size = size_of::<GpuBrickMeta>() as u64;
         let row_bytes = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let normal_size = row_bytes * 8 * 8;
-        let material_size = row_bytes * 4 * 4;
+        let material_samples = self.material_samples;
+        let material_size = row_bytes * u64::from(material_samples).pow(2);
         let align = |value: u64| value.next_multiple_of(row_bytes);
         let mut offset = align(meta_size * ALIAS_COPY_BRICKS as u64);
         let normal_start = if self.normal_atlas_enabled {
@@ -4103,7 +4196,7 @@ impl ClipmapRenderer {
             layout: wgpu::TexelCopyBufferLayout {
                 offset: start + material_size * index as u64,
                 bytes_per_row: Some(row_bytes as u32),
-                rows_per_image: Some(4),
+                rows_per_image: Some(material_samples),
             },
         };
         let brick_extent = wgpu::Extent3d {
@@ -4112,9 +4205,9 @@ impl ClipmapRenderer {
             depth_or_array_layers: 8,
         };
         let material_extent = wgpu::Extent3d {
-            width: 4,
-            height: 4,
-            depth_or_array_layers: 4,
+            width: material_samples,
+            height: material_samples,
+            depth_or_array_layers: material_samples,
         };
         for chunk in slots.chunks(ALIAS_COPY_BRICKS) {
             for (index, &(source, _)) in chunk.iter().enumerate() {
@@ -4187,17 +4280,7 @@ impl ClipmapRenderer {
         texture: &'a wgpu::Texture,
         slot: u32,
     ) -> wgpu::TexelCopyTextureInfo<'a> {
-        let per_axis = self.atlas_side / 8;
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d {
-                x: slot % per_axis * 8,
-                y: (slot / per_axis) % per_axis * 8,
-                z: (slot / (per_axis * per_axis)) * 8,
-            },
-            aspect: wgpu::TextureAspect::All,
-        }
+        self.slot_texture_copy(texture, slot, 8)
     }
 
     fn material_texture_copy<'a>(
@@ -4205,14 +4288,23 @@ impl ClipmapRenderer {
         texture: &'a wgpu::Texture,
         slot: u32,
     ) -> wgpu::TexelCopyTextureInfo<'a> {
+        self.slot_texture_copy(texture, slot, self.material_samples)
+    }
+
+    fn slot_texture_copy<'a>(
+        &self,
+        texture: &'a wgpu::Texture,
+        slot: u32,
+        samples: u32,
+    ) -> wgpu::TexelCopyTextureInfo<'a> {
         let per_axis = self.atlas_side / 8;
         wgpu::TexelCopyTextureInfo {
             texture,
             mip_level: 0,
             origin: wgpu::Origin3d {
-                x: slot % per_axis * 4,
-                y: (slot / per_axis) % per_axis * 4,
-                z: (slot / (per_axis * per_axis)) * 4,
+                x: slot % per_axis * samples,
+                y: (slot / per_axis) % per_axis * samples,
+                z: (slot / (per_axis * per_axis)) * samples,
             },
             aspect: wgpu::TextureAspect::All,
         }
@@ -4235,6 +4327,7 @@ impl ClipmapRenderer {
                 }
             }
         }
+        let hit_materials = self.pending_hit_materials()?;
         let core_started = Instant::now();
         let mut published = self
             .stream
@@ -4243,6 +4336,14 @@ impl ClipmapRenderer {
             .publish()
             .map_err(|error| format!("clipmap publish: {error}"))?;
         let core_ms = core_started.elapsed().as_secs_f64() * 1000.0;
+        if let Some(hit_materials) = hit_materials.filter(|_| published.edited) {
+            let size = hit_materials.size();
+            self.stats.persistent_bytes =
+                self.stats.persistent_bytes - self.hit_materials.size() + size;
+            published.upload_bytes += size;
+            self.hit_materials = hit_materials;
+            self.trace_bind_group = self.create_trace_bind_group();
+        }
 
         let mut upload_ms = 0.0_f64;
         let mut occupancy_ms = 0.0_f64;
@@ -4547,7 +4648,7 @@ impl ClipmapRenderer {
         Ok(())
     }
 
-    /// Bake-time selector for the per-corner normal atlas.
+    /// Bake-time normal enable flag and material sample count per brick axis.
     fn normal_bake_info(&self) -> [u32; 4] {
         [
             u32::from(self.normal_atlas_enabled),
@@ -4556,12 +4657,12 @@ impl ClipmapRenderer {
             } else {
                 0
             },
-            u32::from(self.material_enabled),
             if self.material_enabled {
-                self.atlas_side / 2
+                self.material_samples
             } else {
                 0
             },
+            0,
         ]
     }
 
@@ -4569,14 +4670,8 @@ impl ClipmapRenderer {
     /// explicit material. Existing bricks were baked into zeroed material
     /// texels, which means coverage 0 (inherit the base), so they need no
     /// rebake. New bricks and the published revision write real samples.
-    fn enable_materials(&mut self) -> Result<(), String> {
-        if self.material_enabled {
-            return Ok(());
-        }
-        let side = self.atlas_side / 2;
-        if side == 0 {
-            return Err("atlas is too small for material samples".into());
-        }
+    fn enable_materials(&mut self) {
+        let side = (self.atlas_side / 8) * self.material_samples;
         let (a, a_view, b, b_view) = create_material_atlas(&self.device, side, true);
         self.material_a = a;
         self.material_a_view = a_view;
@@ -4600,7 +4695,6 @@ impl ClipmapRenderer {
         }
         self.bake_bind_groups = groups;
         self.bake_gpu_bind_groups = None;
-        Ok(())
     }
 
     /// Rebuild trace bindings from the renderer's owned resources.
@@ -4700,8 +4794,45 @@ impl ClipmapRenderer {
                     binding: 18,
                     resource: wgpu::BindingResource::TextureView(&self.material_b_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: hit_material::BINDING,
+                    resource: self.hit_materials.as_entire_binding(),
+                },
             ],
         })
+    }
+
+    /// Stage the new shading corpus before committing the geometry, and bind
+    /// it only when that edit revision becomes visible.
+    fn pending_hit_materials(&self) -> Result<Option<wgpu::Buffer>, String> {
+        if !self.hit_material_sampling {
+            return Ok(None);
+        }
+        let Some(target) = self
+            .stream
+            .as_ref()
+            .and_then(ClipmapStream::pending_revision)
+        else {
+            return Ok(None);
+        };
+        if self
+            .revision
+            .as_ref()
+            .is_some_and(|revision| Arc::ptr_eq(revision, target))
+        {
+            return Ok(None);
+        }
+        if !target.list.has_explicit_materials() {
+            return Ok(Some(hit_material::empty(&self.device)));
+        }
+        let packed = self
+            .stream_bake
+            .as_ref()
+            .filter(|bake| Arc::ptr_eq(&bake.revision_identity, target));
+        if let Some(bake) = packed {
+            return hit_material::build(&self.device, &target.list, &bake.corpus).map(Some);
+        }
+        hit_material::build(&self.device, &target.list, &EditCorpus::pack(&target.list)?).map(Some)
     }
 
     fn refresh_stream_stats(&mut self) {
@@ -5130,8 +5261,8 @@ impl ClipmapRenderer {
         self.read_brick_bytes(&self.normal_atlas, slot, 4)
     }
 
-    /// Read one brick's 4³ material samples: `(albedo+coverage, surface sums)`,
-    /// each a sequence of 64 RGBA8 texels in `x + 4*(y + 4*z)` order.
+    /// Read one brick's material samples: `(albedo+coverage, surface sums)`,
+    /// each a cube of RGBA8 texels with x varying fastest.
     ///
     /// This is the readback the CPU material-fold oracle compares against.
     pub fn read_material_brick(&self, slot: u32) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -5139,55 +5270,9 @@ impl ClipmapRenderer {
             return Err("clipmap has no material atlas".into());
         }
         Ok((
-            self.read_material_bytes(&self.material_a, slot)?,
-            self.read_material_bytes(&self.material_b, slot)?,
+            self.read_slot_bytes(&self.material_a, slot, self.material_samples, 4)?,
+            self.read_slot_bytes(&self.material_b, slot, self.material_samples, 4)?,
         ))
-    }
-
-    fn read_material_bytes(&self, texture: &wgpu::Texture, slot: u32) -> Result<Vec<u8>, String> {
-        let bytes_per_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sdf-clipmap-material-readback"),
-            size: u64::from(bytes_per_row) * 4 * 4,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("sdf-clipmap-material-copy"),
-            });
-        encoder.copy_texture_to_buffer(
-            self.material_texture_copy(texture, slot),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(4),
-                },
-            },
-            wgpu::Extent3d {
-                width: 4,
-                height: 4,
-                depth_or_array_layers: 4,
-            },
-        );
-        self.queue.submit(Some(encoder.finish()));
-        let data = self.map_buffer(&buffer)?;
-        let mut samples = Vec::with_capacity(64 * 4);
-        for z in 0..4u32 {
-            for y in 0..4u32 {
-                let row = ((z * 4 + y) * bytes_per_row) as usize;
-                for x in 0..4u32 {
-                    let offset = row + (x * 4) as usize;
-                    samples.extend_from_slice(&data[offset..offset + 4]);
-                }
-            }
-        }
-        drop(data);
-        buffer.unmap();
-        Ok(samples)
     }
 
     fn read_brick_bytes(
@@ -5196,10 +5281,20 @@ impl ClipmapRenderer {
         slot: u32,
         texel_bytes: usize,
     ) -> Result<Vec<u8>, String> {
+        self.read_slot_bytes(texture, slot, 8, texel_bytes)
+    }
+
+    fn read_slot_bytes(
+        &self,
+        texture: &wgpu::Texture,
+        slot: u32,
+        side: u32,
+        texel_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
         let bytes_per_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-clipmap-brick-readback"),
-            size: u64::from(bytes_per_row) * 8 * 8,
+            size: u64::from(bytes_per_row) * u64::from(side).pow(2),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -5209,26 +5304,26 @@ impl ClipmapRenderer {
                 label: Some("sdf-clipmap-brick-copy"),
             });
         encoder.copy_texture_to_buffer(
-            self.brick_texture_copy(texture, slot),
+            self.slot_texture_copy(texture, slot, side),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(8),
+                    rows_per_image: Some(side),
                 },
             },
             wgpu::Extent3d {
-                width: 8,
-                height: 8,
-                depth_or_array_layers: 8,
+                width: side,
+                height: side,
+                depth_or_array_layers: side,
             },
         );
         self.queue.submit(Some(encoder.finish()));
         let data = self.map_buffer(&buffer)?;
-        let mut samples = Vec::with_capacity(512 * texel_bytes);
+        let mut samples = Vec::with_capacity(side.pow(3) as usize * texel_bytes);
         for row in data.chunks_exact(bytes_per_row as usize) {
-            samples.extend_from_slice(&row[..8 * texel_bytes]);
+            samples.extend_from_slice(&row[..side as usize * texel_bytes]);
         }
         drop(data);
         buffer.unmap();
@@ -5409,6 +5504,7 @@ impl ClipmapRenderer {
                 "sdf-clipmap-trace",
                 self.atlas_side,
                 self.macro_occupancy,
+                self.hit_material_sampling,
                 &constants,
             )
         })
@@ -5544,6 +5640,7 @@ impl ClipmapRenderer {
                 "sdf-clipmap-present",
                 self.atlas_side,
                 self.macro_occupancy,
+                self.hit_material_sampling,
                 &constants,
             )
         });
@@ -5590,6 +5687,7 @@ impl ClipmapRenderer {
             "sdf-clipmap-trace-work",
             self.atlas_side,
             self.macro_occupancy,
+            self.hit_material_sampling,
             &constants,
         );
         self.render_inner(
@@ -5619,6 +5717,7 @@ impl ClipmapRenderer {
         label: &str,
         atlas_side: u32,
         macro_occupancy: bool,
+        hit_material_sampling: bool,
         constants: &[(&str, f64)],
     ) -> wgpu::ComputePipeline {
         let mut constants = constants.to_vec();
@@ -5631,18 +5730,37 @@ impl ClipmapRenderer {
         if macro_occupancy {
             constants.push(("MACRO_OCCUPANCY", 1.0));
         }
+        let trace_source = concat!(
+            include_str!("material.wgsl"),
+            "\n",
+            include_str!("cut_pipe.wgsl"),
+            "\n",
+            include_str!("clipmap_trace.wgsl"),
+        );
+        let source = if hit_material_sampling {
+            crate::sampled_field_shader(
+                &format!(
+                    "{trace_source}\n{}\n{}\n{}\n{}\n{}",
+                    include_str!("fbm_terrain.wgsl"),
+                    include_str!("tape_range.wgsl"),
+                    include_str!("material_fold.wgsl"),
+                    include_str!("hit_material.wgsl"),
+                    include_str!("sampled_field.wgsl").replace("FIELD_DATA", "hit_constants"),
+                ),
+                &[],
+            )
+        } else {
+            format!(
+                "{trace_source}\n
+                fn hit_material_enabled() -> bool {{ return false; }}
+                fn evaluate_hit_material(p: vec3<f32>, voxel: f32) -> SurfaceMaterial {{
+                    return SurfaceMaterial(0.0, vec3<f32>(0.0), 0.0, 0.0, 0.0);
+                }}"
+            )
+        };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("material.wgsl"),
-                    "\n",
-                    include_str!("cut_pipe.wgsl"),
-                    "\n",
-                    include_str!("clipmap_trace.wgsl")
-                )
-                .into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),

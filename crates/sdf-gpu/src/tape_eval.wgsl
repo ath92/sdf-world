@@ -6,29 +6,11 @@
 //   12 Min, 13 Max, 14 SmoothMin, 15 SmoothMax, 16 Copy, 17 Floor,
 //   18 FbmTerrain (see fbm_terrain.wgsl).
 
-const MAX_REGS: u32 = 128u;
-
 // Packed instruction stream: two u32 words per instruction.
 //   word0 = op | dst << 8 | a << 16 | b << 24
 //   word1 = imm (constant index)
 @group(0) @binding(1) var<storage, read> instrs: array<u32>;
 @group(0) @binding(2) var<storage, read> constants: array<f32>;
-
-fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
-    if (k <= 0.0) {
-        return min(a, b);
-    }
-    let h = max(k - abs(a - b), 0.0) / k;
-    return min(a, b) - h * h * k * 0.25;
-}
-
-fn smooth_max(a: f32, b: f32, k: f32) -> f32 {
-    if (k <= 0.0) {
-        return max(a, b);
-    }
-    let h = max(k - abs(a - b), 0.0) / k;
-    return max(a, b) + h * h * k * 0.25;
-}
 
 fn eval_tape(p: vec3<f32>, output_reg: u32) -> f32 {
     var regs: array<f32, MAX_REGS>;

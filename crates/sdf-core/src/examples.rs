@@ -16,6 +16,7 @@ mod cake_world;
 mod materials;
 pub mod mesh_csg;
 mod sculpt;
+mod sculpt_examples;
 pub mod three_uprights;
 
 pub use cake_world::{
@@ -31,6 +32,8 @@ pub use sculpt::{
     RADIUS as SCULPT_RADIUS, STREAM_BASE_EXTENT as SCULPT_STREAM_BASE_EXTENT,
     STREAM_LEVELS as SCULPT_STREAM_LEVELS,
 };
+
+pub use sculpt_examples::{SCULPT_EXAMPLE_SCALE, SCULPT_EXAMPLES, SculptExample, sculpt_example};
 
 fn cake_world() -> &'static (Node, Vec<MaterialRegion>) {
     static CAKE: OnceLock<(Node, Vec<MaterialRegion>)> = OnceLock::new();
@@ -59,6 +62,9 @@ pub fn example_materials(name: &str) -> &'static [MaterialRegion] {
 
 /// An example's authored opening camera, if one is specified.
 pub fn example_pose(name: &str) -> Option<CameraPose> {
+    if let Some(example) = sculpt_example(name) {
+        return Some(example.pose);
+    }
     match name {
         CAKE_WORLD_NAME => Some(cake_world::POSE),
         SCULPT_NAME => Some(sculpt::POSE),
@@ -136,7 +142,7 @@ fn menger_cross(size: f64) -> Node {
 
 /// Example scenes, named for `--scene example:<name>` and the viewer catalog.
 pub fn example_scenes() -> Vec<(&'static str, Node)> {
-    vec![
+    let mut scenes = vec![
         (
             "menger_mod2",
             // Same sponge as `golden:menger2` (400 cubes).
@@ -150,5 +156,11 @@ pub fn example_scenes() -> Vec<(&'static str, Node)> {
         (CAKE_WORLD_NAME, cake_world().0.clone()),
         (SCULPT_NAME, sculpt().0.clone()),
         (three_uprights::NAME, three_uprights().0.clone()),
-    ]
+    ];
+    scenes.extend(
+        SCULPT_EXAMPLES
+            .iter()
+            .map(|example| (example.name, (example.build)().to_node())),
+    );
+    scenes
 }

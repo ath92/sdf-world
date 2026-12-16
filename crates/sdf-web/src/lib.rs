@@ -38,18 +38,19 @@ use scenes::SceneId;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, atlas_capacity};
 use sdf_core::examples::{
     CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME,
-    CAKE_WORLD_STREAM_BASE_EXTENT, CAKE_WORLD_STREAM_LEVELS, SCULPT_FOCUS_BIAS, SCULPT_NAME,
-    SCULPT_STREAM_BASE_EXTENT, SCULPT_STREAM_LEVELS, example_materials, example_pose,
-    example_walk_pose, three_uprights,
+    CAKE_WORLD_STREAM_BASE_EXTENT, CAKE_WORLD_STREAM_LEVELS, SCULPT_EXAMPLE_SCALE,
+    SCULPT_FOCUS_BIAS, SCULPT_STREAM_BASE_EXTENT, SCULPT_STREAM_LEVELS, example_materials,
+    example_pose, example_walk_pose, three_uprights,
 };
 use sdf_core::player::{CutPipe, PlayerPhysics};
 use sdf_core::revision::EditSession;
 use sdf_core::{
-    Aabb, Camera, Coverage, EditHandle, EditIndex, EditList, EditOp, Material, MaterialId, Node,
+    Aabb, Camera, Coverage, EditHandle, EditList, EditOp, Material, MaterialId, Node,
     RenderSettings, Vec3,
 };
 use sdf_gpu::{
-    ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, DebugView, atlas_side_for_limits,
+    ClipmapMaterialSampling, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, DebugView,
+    atlas_side_for_limits,
 };
 use shooter::Shooter;
 use wasm_bindgen::JsCast;
@@ -129,12 +130,15 @@ impl ViewOutput {
 
 /// Brush radii for the 1-9 preset keys, matching the slider's 0.05 m grid.
 const BRUSH_PRESETS: [f64; 9] = [0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00, 4.00];
-/// The sculpt shelf works on a 1.2 m sphere, so its presets span 5–80 cm.
+/// Brush presets for the bounded sculptures, from small details to broad strokes.
 const SCULPT_BRUSH_PRESETS: [f64; 9] = [0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.50, 0.65, 0.80];
 /// Fine-level cells an edit must touch before Sculpt publishes it coarse-first.
 /// One eighth of the 64³ level keeps ordinary 25–30 cm brushes atomic and
 /// targets the larger brushes whose fine bake dominates the frame.
 const SCULPT_PROGRESSIVE_EDIT_MIN_CELLS: usize = 32_768;
+/// The wider opening views of the examples need a larger near level to
+/// include details near both the top and the base.
+const SCULPT_EXAMPLE_STREAM_BASE_EXTENT: f64 = 3.2 * SCULPT_EXAMPLE_SCALE;
 /// Material-picker value for the editable custom material, after the presets.
 const MATERIAL_CUSTOM: usize = sdf_core::EDITOR_MATERIAL_PRESETS.len() + 1;
 /// Starting point for a custom material before the user edits a preset.
@@ -142,6 +146,10 @@ const DEFAULT_CUSTOM_MATERIAL: Material = Material::new([228, 221, 208], 0.0, 0.
 
 const DEFAULT_QUALITY: usize = 1;
 const WORLD_ATLAS_SIDE: u32 = 512;
+// Brushes can cover more of the fine clipmap on the blank clay sphere than
+// on the physically larger examples, so reserve more slots for stroke undo.
+const SCULPT_CLAY_ATLAS_SIDE: u32 = 320;
+const SCULPT_EXAMPLE_ATLAS_SIDE: u32 = 256;
 const DEFAULT_STREAM_BUDGET: usize = 512;
 const FRAME_DELAY_MS: i32 = 16;
 const TURN_TRACE_HEIGHT: u32 = 540;
@@ -155,10 +163,6 @@ const BACKGROUND_PLAN_CAP: Duration = Duration::from_millis(4);
 const FRAME_RESERVE: Duration = Duration::from_millis(2);
 const SPRAY_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 const STROKE_BATCH_SIZE: usize = 2;
-
-fn is_sculpt_scene(scene: SceneId) -> bool {
-    scene == SceneId::Example(SCULPT_NAME)
-}
 
 #[wasm_bindgen]
 pub async fn start() -> Result<(), JsValue> {
@@ -520,12 +524,13 @@ impl App {
                 scene,
                 SceneId::MeshCsg(_) | SceneId::CakeMesh | SceneId::Materials
             )
-            && !is_sculpt_scene(scene);
+            && !scene.is_sculpt();
         let input = Rc::new(RefCell::new(Input::new(walking)));
-        input.borrow_mut().set_sculpt_mode(is_sculpt_scene(scene));
+        input.borrow_mut().set_sculpt_mode(scene.is_sculpt());
         web_sys::console::log_1(&JsValue::from_str("SDF World: press H to toggle the UI."));
 
-        populate_scene_select(&document, &hud.scene_select)?;
+        populate_scene_select(&document, &hud.scene_select, false)?;
+        populate_scene_select(&document, &hud.sculpt_scene_select, true)?;
         populate_quality_select(&document, &hud.quality_select)?;
         for (index, landing) in three_uprights::LANDINGS.iter().enumerate() {
             let option = document
@@ -535,7 +540,7 @@ impl App {
             option.set_text(landing.label);
             hud.landing_select.append_child(&option)?;
         }
-        hud.scene_select.set_value(&scene.index().to_string());
+        hud.sync_scene_selects(scene);
         hud.quality_select.set_value(&quality.to_string());
         hud.shadows.set_checked(shadows);
 
@@ -658,7 +663,7 @@ impl App {
     }
 
     fn is_sculpt(&self) -> bool {
-        is_sculpt_scene(self.scene)
+        self.scene.is_sculpt()
     }
 
     fn place_landing(&mut self, index: usize) {
@@ -942,7 +947,7 @@ impl App {
         }
         if frame.pinch_pixels != 0.0 && frame.viewport_height > 0.0 {
             if self.is_sculpt() {
-                // Sculpt zoom keeps the sphere centred instead of flying the
+                // Sculpt zoom keeps the subject centred instead of flying the
                 // camera through it.
                 let factor =
                     (-frame.pinch_pixels / frame.viewport_height * PINCH_TRAVEL_SCALE).exp();
@@ -2418,7 +2423,7 @@ impl App {
             _ => "",
         };
         let cake_world = example == CAKE_WORLD_NAME || scene == SceneId::CakeMesh;
-        let sculpt = example == SCULPT_NAME;
+        let sculpt = scene.is_sculpt();
         let three_uprights = example == three_uprights::NAME;
         let streaming = self.stream_enabled && (world.is_some() || cake_world || sculpt);
         let walk_pose = example_walk_pose(example);
@@ -2448,6 +2453,11 @@ impl App {
         // The sculpt workspace is a bounded object: bias the fine clipmap
         // levels toward the surface in front of the camera so brush detail is
         // sampled near the tool, not around the eye.
+        let sculpt_base_extent = if scene.is_sculpt_example() {
+            SCULPT_EXAMPLE_STREAM_BASE_EXTENT
+        } else {
+            SCULPT_STREAM_BASE_EXTENT
+        };
         let sculpt_focus = sculpt.then(|| {
             let (eye, target) = if scene_changed {
                 pose.map_or((self.camera.eye(), self.camera.target), |pose| {
@@ -2456,8 +2466,7 @@ impl App {
             } else {
                 (self.camera.eye(), self.camera.target)
             };
-            eye + (target - eye).normalize_or_zero()
-                * (SCULPT_STREAM_BASE_EXTENT * SCULPT_FOCUS_BIAS)
+            eye + (target - eye).normalize_or_zero() * (sculpt_base_extent * SCULPT_FOCUS_BIAS)
         });
         let (clipmap_config, focus) = match &world {
             Some(world) => (
@@ -2487,7 +2496,7 @@ impl App {
             ),
             None if sculpt && streaming => (
                 ClipmapConfig {
-                    base_extent: SCULPT_STREAM_BASE_EXTENT,
+                    base_extent: sculpt_base_extent,
                     levels: SCULPT_STREAM_LEVELS,
                     coverage: Coverage::RingRegions(1),
                     ..ClipmapConfig::default()
@@ -2516,6 +2525,10 @@ impl App {
             fixture.atlas_side()
         } else if world.is_some() {
             WORLD_ATLAS_SIDE
+        } else if scene.is_sculpt_example() {
+            SCULPT_EXAMPLE_ATLAS_SIDE
+        } else if sculpt {
+            SCULPT_CLAY_ATLAS_SIDE
         } else {
             384
         };
@@ -2554,28 +2567,24 @@ impl App {
             normals,
         };
 
-        let renderer = if streaming {
-            ClipmapRenderer::new_streaming_list_with_platform(
-                &self.gpu.device,
-                &self.gpu.queue,
-                &loaded.list,
-                plan,
-                render_config,
-                &sdf_platform_web::WEB,
-            )?
+        let hit_materials =
+            sculpt && input::query_param("sculpt_material").as_deref() != Some("baked");
+        let material_sampling = if hit_materials {
+            ClipmapMaterialSampling::Hit
+        } else if sculpt {
+            ClipmapMaterialSampling::Geometry
         } else {
-            let index = EditIndex::build(&loaded.list);
-            let mut renderer = ClipmapRenderer::new(
-                &self.gpu.device,
-                &self.gpu.queue,
-                &loaded.list,
-                &index,
-                plan,
-                render_config,
-            )?;
-            renderer.build()?;
-            renderer
+            ClipmapMaterialSampling::Reduced
         };
+        let renderer = ClipmapRenderer::new_baked_list(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &loaded.list,
+            plan,
+            render_config,
+            streaming.then_some(&sdf_platform_web::WEB),
+            material_sampling,
+        )?;
         let mut renderer = if input::query_param("camera_fill").as_deref() == Some("0") {
             renderer
         } else {
@@ -2670,7 +2679,9 @@ impl App {
         } else {
             "field (atlas exceeds device buffer limit)"
         };
-        let material_note = if stats.materials {
+        let material_note = if hit_materials {
+            " · materials at hit".to_string()
+        } else if stats.materials {
             format!(
                 " · materials {:.0} MiB",
                 stats.material_atlas_bytes as f64 / (1024.0 * 1024.0)
@@ -2734,6 +2745,7 @@ impl App {
             }
         }
         self.scene = scene;
+        self.hud.sync_scene_selects(scene);
         if sculpt {
             // The modeling workspace opens directly: no Start click, no
             // pointer capture, and the cursor stays a visible brush ring.
@@ -3064,8 +3076,15 @@ fn pick_pose<'a>(
     }
 }
 
-fn populate_scene_select(document: &Document, select: &HtmlSelectElement) -> Result<(), JsValue> {
+fn populate_scene_select(
+    document: &Document,
+    select: &HtmlSelectElement,
+    sculpt_only: bool,
+) -> Result<(), JsValue> {
     for (index, entry) in scenes::catalog().iter().enumerate() {
+        if sculpt_only && !entry.id.is_sculpt() {
+            continue;
+        }
         let option = document
             .create_element("option")?
             .dyn_into::<web_sys::HtmlOptionElement>()?;
@@ -3125,17 +3144,15 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
             .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
-        let select = hud.scene_select.clone();
+    for select in [&hud.scene_select, &hud.sculpt_scene_select] {
+        let source = select.clone();
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            if let Ok(index) = select.value().parse::<usize>() {
+            if let Ok(index) = source.value().parse::<usize>() {
                 input.borrow_mut().scene_request = Some(index);
             }
         });
-        let _ = hud
-            .scene_select
-            .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
+        let _ = select.add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
         closure.forget();
     }
     {
@@ -3372,6 +3389,7 @@ struct Hud {
     brush_subtract: HtmlInputElement,
     viewer_ui: HtmlElement,
     sculpt_ui: HtmlElement,
+    sculpt_scene_select: HtmlSelectElement,
     sculpt_add: HtmlButtonElement,
     sculpt_subtract: HtmlButtonElement,
     sculpt_size: HtmlInputElement,
@@ -3428,6 +3446,7 @@ impl Hud {
             brush_subtract: element(document, "brush-subtract")?,
             viewer_ui: element(document, "viewer-ui")?,
             sculpt_ui: element(document, "sculpt-ui")?,
+            sculpt_scene_select: element(document, "sculpt-scene")?,
             sculpt_add: element(document, "sculpt-add")?,
             sculpt_subtract: element(document, "sculpt-subtract")?,
             sculpt_size: element(document, "sculpt-size")?,
@@ -3468,16 +3487,22 @@ impl Hud {
         })
     }
 
+    fn sync_scene_selects(&self, scene: SceneId) {
+        let index = scene.index().to_string();
+        self.scene_select.set_value(&index);
+        self.sculpt_scene_select.set_value(&index);
+    }
+
     /// Update the sculpt shelf's header chrome for the selected material.
     fn sync_sculpt_material(&self, preset: usize, custom: &Material) {
         let (subtitle, albedo) = if preset == 0 {
-            ("Clay sphere".to_string(), None)
+            ("Inherit surface".to_string(), None)
         } else if preset == MATERIAL_CUSTOM {
             ("Custom brush".to_string(), Some(custom.albedo))
         } else {
             match sdf_core::EDITOR_MATERIAL_PRESETS.get(preset - 1) {
                 Some((label, material)) => (format!("{label} brush"), Some(material.albedo)),
-                None => ("Clay sphere".to_string(), None),
+                None => ("Inherit surface".to_string(), None),
             }
         };
         self.sculpt_subtitle.set_inner_text(&subtitle);
