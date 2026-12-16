@@ -6,7 +6,9 @@
 
 use std::sync::OnceLock;
 
-use sdf_core::examples::{CAKE_WORLD_NAME, MATERIAL_SHOWCASE_NAME, SCULPT_NAME, three_uprights};
+use sdf_core::examples::{
+    CAKE_WORLD_NAME, MATERIAL_SHOWCASE_NAME, SCULPT_NAME, sculpt_example, three_uprights,
+};
 use sdf_core::fbm_world::{
     CLIPMAP_BASE_EXTENT as FBM_BASE_EXTENT, CLIPMAP_LEVELS as FBM_LEVELS, FbmWorld, FbmWorldParams,
 };
@@ -109,7 +111,9 @@ pub fn catalog() -> &'static [SceneEntry] {
                 label: if name == three_uprights::NAME {
                     "Three Uprights"
                 } else if name == SCULPT_NAME {
-                    "Sculpt"
+                    "Sculpt: Clay Sphere"
+                } else if let Some(example) = sculpt_example(name) {
+                    example.label
                 } else {
                     name
                 },
@@ -130,6 +134,14 @@ fn example_names() -> &'static [&'static str] {
 }
 
 impl SceneId {
+    pub fn is_sculpt(self) -> bool {
+        self == Self::Example(SCULPT_NAME) || self.is_sculpt_example()
+    }
+
+    pub fn is_sculpt_example(self) -> bool {
+        matches!(self, Self::Example(name) if sculpt_example(name).is_some())
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::LargeWorld => "large_world_2km",
@@ -282,6 +294,14 @@ pub fn load(id: SceneId) -> Result<LoadedScene, String> {
             })
         }
         SceneId::Example(name) => {
+            if let Some(example) = sculpt_example(name) {
+                let list = (example.build)();
+                return Ok(LoadedScene {
+                    node: list.to_node(),
+                    list,
+                    world: None,
+                });
+            }
             let node = example_scenes()
                 .into_iter()
                 .find(|(candidate, _)| *candidate == name)

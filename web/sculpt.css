@@ -1,4 +1,4 @@
-/* Sculpt workspace: one clay object, a brush shelf, and a ring cursor. */
+/* Sculpt workspace, brush shelf, and ring cursor. */
 
 #view[data-sculpt-mode] ~ #viewer-ui,
 #view[data-sculpt-mode] ~ #landings,
@@ -408,19 +408,75 @@
 
 @media (max-width: 720px), (any-pointer: coarse) {
   .sculpt-panel {
-    top: auto;
-    right: 10px;
-    bottom: calc(10px + env(safe-area-inset-bottom));
-    left: 10px;
-    width: auto;
-    padding: 12px 14px;
-  }
-
-  .sculpt-head {
-    margin-bottom: 10px;
+    max-height: calc(100dvh - 40px);
+    overflow: auto;
   }
 
   .sculpt-hint {
     display: none;
+  }
+}
+
+@media (max-width: 720px) and (orientation: portrait), (any-pointer: coarse) and (orientation: portrait) {
+  :root {
+    --sculpt-shelf-height: min(270px, 42dvh);
+    --sculpt-shelf-bottom: calc(10px + env(safe-area-inset-bottom));
+  }
+
+  #view[data-sculpt-mode]:has(~ #sculpt-ui:not([hidden])) {
+    height: calc(100dvh - var(--sculpt-shelf-height) - var(--sculpt-shelf-bottom));
+  }
+
+  .sculpt-panel {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-content: start;
+    gap: 8px 12px;
+    top: auto;
+    right: 10px;
+    bottom: var(--sculpt-shelf-bottom);
+    left: 10px;
+    width: auto;
+    height: var(--sculpt-shelf-height);
+    padding: 12px 14px;
+  }
+
+  .sculpt-heading,
+  .sculpt-color-field,
+  .sculpt-actions {
+    grid-column: 1 / -1;
+  }
+
+  .sculpt-heading {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .sculpt-head,
+  .sculpt-field,
+  .sculpt-group,
+  .sculpt-color-field,
+  .sculpt-range {
+    margin-bottom: 0;
+  }
+
+  .sculpt-scene-field {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .sculpt-note {
+    display: none;
+  }
+
+  .sculpt-range {
+    grid-template-columns: 44px minmax(0, 1fr) 36px;
+    gap: 5px;
+  }
+
+  .sculpt-actions {
+    margin-top: 0;
+    padding-top: 7px;
   }
 }

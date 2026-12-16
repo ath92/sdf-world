@@ -84,8 +84,8 @@ struct Hit {
 @group(0) @binding(9) var occupancy: texture_3d<u32>;
 
 @group(0) @binding(16) var pipe_field: texture_3d<f32>;
-// Per-brick material samples: 4³ corners per brick, half the distance atlas
-// side. A 1³ placeholder means the scene has no explicit materials.
+// Material samples share the distance atlas's brick slots. A 1³ placeholder
+// means the scene has no explicit materials.
 @group(0) @binding(17) var material_a: texture_3d<f32>;
 @group(0) @binding(18) var material_b: texture_3d<f32>;
 
@@ -339,20 +339,6 @@ fn material_enabled() -> bool {
     return textureDimensions(material_a).x > 1u;
 }
 
-/// Material-atlas texel origin of a brick slot: same brick lattice as the
-/// distance atlas, four texels per axis per brick.
-fn material_origin(slot: u32) -> vec3<i32> {
-    if (ATLAS_BRICK_SHIFT != 0u) {
-        let s = ATLAS_BRICK_SHIFT;
-        let mask = (1u << s) - 1u;
-        let cell = vec3<u32>(slot & mask, (slot >> s) & mask, slot >> (2u * s));
-        return vec3<i32>(cell * 4u);
-    }
-    let per_axis = i32(params.atlas_info.y);
-    let s = i32(slot);
-    return vec3<i32>(s % per_axis, (s / per_axis) % per_axis, s / (per_axis * per_axis)) * 4;
-}
-
 fn load_material(c: vec3<i32>) -> SurfaceMaterial {
     let limit = vec3<i32>(textureDimensions(material_a)) - vec3<i32>(1);
     let p = clamp(c, vec3<i32>(0), limit);
@@ -383,12 +369,13 @@ fn sample_material(hit: Hit) -> SurfaceMaterial {
     if (!material_enabled() || hit.slot == EMPTY || hit.mat_h <= 0.0) {
         return empty;
     }
-    // Material samples sit at local field coordinates 0, 7/3, 14/3, 7.
+    let samples_per_axis = i32(textureDimensions(material_a).x / params.atlas_info.y);
+    let last = samples_per_axis - 1;
     let local = clamp((hit.p - hit.mat_origin) / hit.mat_h, vec3<f32>(0.0), vec3<f32>(7.0));
-    let m = local * (3.0 / 7.0);
-    let base = clamp(vec3<i32>(floor(m)), vec3<i32>(0), vec3<i32>(2));
+    let m = local * (f32(last) / 7.0);
+    let base = min(vec3<i32>(floor(m)), vec3<i32>(last - 1));
     let f = clamp(m - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
-    let org = material_origin(hit.slot);
+    let org = (slot_origin(hit.slot) / 8) * samples_per_axis;
     let x0 = base.x;
     let y0 = base.y;
     let z0 = base.z;
@@ -1378,8 +1365,13 @@ fn shade_material_surface(
     ndl: f32,
     fill: f32,
 ) -> vec3<f32> {
-    let mat = sample_material(hit);
     let p = hit.p + params.focus.xyz;
+    var mat: SurfaceMaterial;
+    if (hit.mat_h > 0.0 && hit_material_enabled()) {
+        mat = evaluate_hit_material(p, hit.mat_h);
+    } else {
+        mat = sample_material(hit);
+    }
     let painted = painted_albedo(p);
     let base = select(vec3<f32>(0.78, 0.73, 0.64), painted.rgb, painted.a > 0.5);
     let albedo = base * (1.0 - mat.coverage) + mat.albedo;
@@ -1442,7 +1434,7 @@ fn shade_material(hit: Hit, shadow_strength: f32) -> vec3<f32> {
 }
 
 fn shade_lit(hit: Hit, shadow_strength: f32) -> vec3<f32> {
-    if (material_enabled()) {
+    if (material_enabled() || hit_material_enabled()) {
         return shade_material(hit, shadow_strength);
     }
     return shade(hit, shadow_strength);

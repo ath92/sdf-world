@@ -334,10 +334,11 @@ impl BrickmapRenderer {
         let atlas_bytes = u64::from(atlas_width).pow(3);
 
         let bake_source = format!(
-            "{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}",
             include_str!("fbm_terrain.wgsl"),
             include_str!("tape_eval.wgsl"),
             include_str!("bake_tape_eval.wgsl"),
+            include_str!("tape_range.wgsl"),
             include_str!("brickmap_bake.wgsl")
         );
         let trace_source = format!(

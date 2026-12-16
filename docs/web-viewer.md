@@ -154,9 +154,13 @@ The trace uses a metallic-roughness model: direct sun GGX specular with the
 existing shadow visibility, plus a procedural sky/studio environment reflection.
 There are no screen-space reflections or GI, and transparent materials are not
 rendered yet. Scenes without explicit materials keep the legacy shading path.
-The material atlas is two RGBA8 3D textures with 4³ samples per brick (half the
-distance-atlas side): 128 MiB for a 512³ atlas, 54 MiB for the browser's 384³
-showcase atlas, and no allocation until a material is authored. The HUD reports
+The material atlas uses two RGBA8 3D textures. The regular clipmap bakes 4³
+material samples per brick, using 128 MiB with a 512³ distance atlas or 54 MiB
+with the browser showcase's 384³ atlas. Sculpt's baked comparison mode uses
+the geometry's 8³ sample positions per brick. The three sculpt examples use a
+256³ atlas (128 MiB for baked materials), and Clay Sphere uses a 320³ atlas
+to leave more slots for edits and undo. The material textures are allocated
+when a baked scene or edit first supplies explicit materials. The HUD reports
 the material-atlas size.
 
 ## Sculpt
@@ -167,12 +171,29 @@ Open `?scene=sculpt` (aliases: `clay`, `zbrush`) for a ZBrush-inspired clay
 workspace. It opens directly without a Start click or pointer capture. The
 scene starts as one large matte clay sphere with a streaming clipmap focused
 on the visible surface, a neutral studio sweep instead of the daylight sky,
-and the game HUD is replaced by a brush shelf.
+and the game HUD is replaced by a brush shelf. Use its **Scene** picker to start
+fresh with one of these editable sculptures:
+
+| Scene | Direct link |
+| --- | --- |
+| Clay Sphere | `?scene=sculpt` |
+| Terracotta Portrait | `?scene=sculpt_portrait` |
+| Pip the Rover | `?scene=sculpt_rover` |
+| Snow Cone Cottage | `?scene=sculpt_snow_cone` |
+
+Switching scenes starts from the selected sculpture's authored state and clears
+the current strokes and undo history.
+
+Sculpt evaluates the published CSG material at each surface hit. Hard unions
+select one material and smooth unions blend materials with the CSG blend
+weight. Geometry comes from the streaming clipmap. Hit-point evaluation adds
+shading work as the number of colored edits grows. Append
+`&sculpt_material=baked` to compare with the baked material atlas.
 
 | Input | Action |
 |---|---|
-| Drag on the clay | Sculpt with the current Add/Subtract brush |
-| Drag off the clay | Orbit |
+| Drag on the sculpture | Sculpt with the current Add/Subtract brush |
+| Drag off the sculpture | Orbit |
 | Right-drag / Shift+left-drag | Pan |
 | W/A/S/D or arrows | Move |
 | Q / E | Move down / up |
@@ -180,38 +201,38 @@ and the game HUD is replaced by a brush shelf.
 | Wheel | Zoom |
 | Alt (hold) | Temporarily invert Add ↔ Subtract |
 | Add / Subtract | Choose what the brush does |
-| Material select | Material for new **+ Add** dabs: Clay/inherit · Brushed metal · Polished metal · Copper · Matte plastic · Custom |
+| Material select | Material for new **+ Add** dabs: Inherit surface · Brushed metal · Polished metal · Copper · Matte plastic · Custom |
 | Color / Metal / Rough | Edit the active material's albedo, metalness, and roughness; changes fork the preset/inherit values into Custom |
 | Size slider / `[` `]` | Brush radius, 5–80 cm |
 | Smooth slider | Blend width as a percentage of the radius |
 | `X` | Swap Add ↔ Subtract |
 | Undo / `Z` | Undo the last stroke |
 | Redo / `Shift+Z` | Reapply the last undone stroke |
-| `R` / `G` | Reset camera / frame the sphere |
+| `R` / `G` | Reset camera / frame the sculpture |
 | `H` | Show or hide the sculpt shelf and hint |
 
 A press that starts on empty canvas becomes an orbit drag, so a stroke that
-misses the clay never starts stamping halfway through a rotation. A stroke
+misses the sculpture never starts stamping halfway through a rotation. A stroke
 snapshots the surface when it starts: dragging lays dabs along that surface at
 a spacing set by the brush radius, and holding still paints one dab instead of
 climbing its own bulge. At 0 % smoothness the brush uses hard union or
 subtraction; otherwise it passes `k = radius × smoothness` to the smooth ops,
 as in the other editable scenes. The Material select and Color / Metal / Rough controls follow the same material
 editor as the world viewer; the selected material applies to additive dabs, so
-a metal or plastic stroke smooth-unions into the clay, while subtract dabs
+a metal or plastic stroke smooth-unions into the sculpture, while subtract dabs
 carve the material already there. Editing any material value while a preset or
-Clay/inherit is selected forks it into the Custom entry. The sculpt header's
+Inherit surface is selected forks it into the Custom entry. The sculpt header's
 swatch and subtitle preview the selected material. The ring cursor shows the projected
-brush radius at the surface under the pointer, dims off the clay, and turns
+brush radius at the surface under the pointer, dims off the sculpture, and turns
 warm when the brush is subtracting. On touch devices, one finger follows the same
-sculpt-or-orbit rule, while two fingers orbit and pinch-zoom around the sphere.
+sculpt-or-orbit rule, while two fingers orbit and pinch-zoom around the sculpture.
 Each press-drag-release is one undo step even when it lays many dabs; Redo is
 cleared by the next new stroke. The shelf's Undo and Redo buttons mirror `Z`
 and `Shift+Z`.
 
 Large edits publish coarse-first. When the camera is settled and a local stamp
 would rebake at least 32,768 fine cells (roughly a 40 cm brush and up at the
-opening view), the transaction updates the fallback levels and immediately
+Clay Sphere opening view), the transaction updates the fallback levels and immediately
 publishes them while
 marking the affected L0 cells unresolved. The tracer shows the new edit through
 L1 at once, and the ordinary region scheduler refills L0 while you keep

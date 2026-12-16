@@ -2,8 +2,11 @@
 
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
 use sdf_core::revision::EditSession;
-use sdf_core::{Camera, EditIndex, EditList, EditOp, Material, Node, RenderSettings, Vec3};
-use sdf_gpu::{ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext};
+use sdf_core::{Camera, EditList, EditOp, Material, Node, RenderSettings, Vec3};
+use sdf_gpu::{
+    ClipmapMaterialSampling, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, DebugView,
+    GpuContext,
+};
 
 fn context() -> GpuContext {
     GpuContext::new().expect("GPU context")
@@ -19,10 +22,14 @@ fn settings(width: u32, height: u32) -> RenderSettings {
     }
 }
 
-fn render(list: &EditList, width: u32, height: u32) -> sdf_gpu::GpuFrame {
+fn render(
+    list: &EditList,
+    width: u32,
+    height: u32,
+    sampling: ClipmapMaterialSampling,
+) -> sdf_gpu::GpuFrame {
     let ctx = context();
     let scene = list.to_node();
-    let index = EditIndex::build(list);
     let clipmap = Clipmap::around(
         ClipmapConfig {
             base_extent: 8.0,
@@ -41,9 +48,19 @@ fn render(list: &EditList, width: u32, height: u32) -> sdf_gpu::GpuFrame {
         step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
         normals: Default::default(),
     };
-    let mut renderer = ClipmapRenderer::new(ctx.device(), ctx.queue(), list, &index, plan, config)
-        .expect("renderer");
-    renderer.build().expect("build");
+    let renderer = ClipmapRenderer::new_baked_list(
+        ctx.device(),
+        ctx.queue(),
+        list,
+        plan,
+        config,
+        None,
+        sampling,
+    )
+    .expect("renderer");
+    if sampling == ClipmapMaterialSampling::Hit {
+        assert_eq!(renderer.material_atlas_bytes(), 0);
+    }
     let camera = Camera::new(
         Vec3::new(2.6, 2.2, 3.4),
         Vec3::new(0.2, 0.0, 0.0),
@@ -76,8 +93,8 @@ fn scene(material: bool) -> EditList {
 
 #[test]
 fn gpu_material_scene_bakes_and_renders() {
-    let plain = render(&scene(false), 160, 120);
-    let material = render(&scene(true), 160, 120);
+    let plain = render(&scene(false), 160, 120, ClipmapMaterialSampling::Reduced);
+    let material = render(&scene(true), 160, 120, ClipmapMaterialSampling::Reduced);
     assert!(material.gbuffer.hit.iter().any(|hit| *hit != 0));
     assert_ne!(
         plain.image.pixels, material.image.pixels,
@@ -86,7 +103,70 @@ fn gpu_material_scene_bakes_and_renders() {
 }
 
 #[test]
+fn gpu_hit_material_keeps_hard_seams_and_blends_smooth_unions() {
+    let render_union = |op| {
+        let mut list = EditList::default();
+        let blue = list
+            .add_material(Material::new([2, 2, 235], 0.0, 0.95))
+            .unwrap();
+        let red = list
+            .add_material(Material::new([235, 2, 2], 0.0, 0.95))
+            .unwrap();
+        list.push_with_material(
+            EditOp::Union,
+            Node::translate(Vec3::new(-0.49, 0.0, 0.0), Node::sphere(0.9)),
+            Some(blue),
+        );
+        list.push_with_material(
+            op,
+            Node::translate(Vec3::new(0.62, 0.0, 0.25), Node::sphere(0.85)),
+            Some(red),
+        );
+        render(&list, 160, 120, ClipmapMaterialSampling::Hit)
+    };
+    let hard = render_union(EditOp::Union);
+    let smooth = render_union(EditOp::SmoothUnion { k: 0.48 });
+    let count_colours = |frame: &sdf_gpu::GpuFrame| {
+        frame
+            .image
+            .pixels
+            .chunks_exact(3)
+            .zip(&frame.gbuffer.hit)
+            .filter(|(_, hit)| **hit != 0)
+            .fold([0; 3], |mut counts, (pixel, _)| {
+                let [r, g, b] = [pixel[0] as i16, pixel[1] as i16, pixel[2] as i16];
+                counts[0] += usize::from(r > b + 40);
+                counts[1] += usize::from(b > r + 40);
+                counts[2] += usize::from(r > g + 35 && b > g + 35);
+                counts
+            })
+    };
+    let [red, blue, mixed] = count_colours(&hard);
+    assert!(
+        red > 100 && blue > 100,
+        "both solid colours should be visible"
+    );
+    assert_eq!(
+        mixed, 0,
+        "a hard union must not interpolate material colours"
+    );
+    assert!(
+        count_colours(&smooth)[2] > 100,
+        "a smooth union must leave a visible blend of the two colours"
+    );
+}
+
+#[test]
 fn gpu_streaming_material_revision_enables_the_material_atlas() {
+    check_streaming_material_replacement(ClipmapMaterialSampling::Geometry);
+}
+
+#[test]
+fn gpu_streaming_hit_material_follows_the_published_revision() {
+    check_streaming_material_replacement(ClipmapMaterialSampling::Hit);
+}
+
+fn check_streaming_material_replacement(sampling: ClipmapMaterialSampling) {
     let ctx = GpuContext::new().expect("GPU context");
     let base = Node::intersection([
         Node::sphere(12.0),
@@ -111,9 +191,17 @@ fn gpu_streaming_material_revision_enables_the_material_atlas() {
         step_scale: 1.0 / base.lipschitz().max(1.0) as f32,
         normals: ClipmapNormalSource::Field,
     };
-    let mut renderer =
-        ClipmapRenderer::new_streaming(ctx.device(), ctx.queue(), &base, plan, config)
-            .expect("streaming renderer");
+    let list = EditList::from_node(&base).expect("edit list");
+    let mut renderer = ClipmapRenderer::new_baked_list(
+        ctx.device(),
+        ctx.queue(),
+        &list,
+        plan,
+        config,
+        Some(&sdf_platform_native::NATIVE),
+        sampling,
+    )
+    .expect("streaming renderer");
     assert!(!renderer.stats().materials);
     assert_eq!(renderer.stats().material_atlas_bytes, 0);
 
@@ -148,8 +236,12 @@ fn gpu_streaming_material_revision_enables_the_material_atlas() {
     }
     assert!(published, "material revision never published");
     let stats = renderer.stats();
-    assert!(stats.materials, "material atlas was not enabled lazily");
-    assert!(stats.material_atlas_bytes > 0);
+    if sampling == ClipmapMaterialSampling::Geometry {
+        assert!(stats.materials, "material atlas was not enabled lazily");
+        assert_eq!(stats.material_atlas_bytes, 2 * 4 * 256u64.pow(3));
+    } else {
+        assert_eq!(stats.material_atlas_bytes, 0);
+    }
     let camera = Camera::new(eye, Vec3::ZERO, Vec3::Y, 45.0_f64.to_radians());
     renderer
         .render(&camera, &settings(128, 96), DebugView::Shaded)
@@ -203,6 +295,11 @@ fn gpu_streaming_material_revision_enables_the_material_atlas() {
 
 #[test]
 fn gpu_material_bake_matches_the_cpu_fold() {
+    check_material_bake(ClipmapMaterialSampling::Reduced, 4);
+    check_material_bake(ClipmapMaterialSampling::Geometry, 8);
+}
+
+fn check_material_bake(sampling: ClipmapMaterialSampling, samples_per_axis: u32) {
     let ctx = GpuContext::new().expect("GPU context");
     let mut list = EditList::new(Node::sphere(2.0));
     let metal = list
@@ -215,7 +312,6 @@ fn gpu_material_bake_matches_the_cpu_fold() {
         Some(metal),
     );
     let scene = list.to_node();
-    let index = EditIndex::build(&list);
     let clipmap = Clipmap::around(
         ClipmapConfig {
             base_extent: 8.0,
@@ -234,14 +330,21 @@ fn gpu_material_bake_matches_the_cpu_fold() {
         step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
         normals: ClipmapNormalSource::Field,
     };
-    let mut renderer = ClipmapRenderer::new(ctx.device(), ctx.queue(), &list, &index, plan, config)
-        .expect("renderer");
-    renderer.build().expect("build");
+    let renderer = ClipmapRenderer::new_baked_list(
+        ctx.device(),
+        ctx.queue(),
+        &list,
+        plan,
+        config,
+        None,
+        sampling,
+    )
+    .expect("renderer");
     let (origin, brick_size) = renderer.level_frame(0).expect("level 0");
     let h = brick_size / 7.0;
 
     // Find a level-0 brick under a point in the smooth-union blend. The first
-    // few points straddle the seam, so the brick's 4³ samples must include
+    // few points straddle the seam, so the brick's samples must include
     // partial coverage rather than only 0/1.
     let mut found = None;
     for point in [
@@ -269,6 +372,9 @@ fn gpu_material_bake_matches_the_cpu_fold() {
     let (a, b) = renderer
         .read_material_brick(slot)
         .expect("material readback");
+    let side = samples_per_axis;
+    let bytes = side.pow(3) as usize * 4;
+    assert_eq!((a.len(), b.len()), (bytes, bytes));
     let brick_min = origin
         + Vec3::new(
             f64::from(coords.0),
@@ -277,11 +383,10 @@ fn gpu_material_bake_matches_the_cpu_fold() {
         ) * brick_size;
     let mut max_coverage = 0.0f64;
     let mut min_coverage = 1.0f64;
-    let mut checked = 0usize;
-    for z in 0..4u32 {
-        for y in 0..4u32 {
-            for x in 0..4u32 {
-                let corner = (x + 4 * (y + 4 * z)) as usize;
+    for z in 0..side {
+        for y in 0..side {
+            for x in 0..side {
+                let corner = (x + side * (y + side * z)) as usize;
                 let gpu = |buf: &[u8]| -> [f64; 4] {
                     let i = corner * 4;
                     [
@@ -294,7 +399,8 @@ fn gpu_material_bake_matches_the_cpu_fold() {
                 let ma = gpu(&a);
                 let mb = gpu(&b);
                 let point = brick_min
-                    + Vec3::new(f64::from(x), f64::from(y), f64::from(z)) * (7.0 / 3.0) * h;
+                    + Vec3::new(f64::from(x), f64::from(y), f64::from(z))
+                        * (7.0 * h / f64::from(side - 1));
                 let cpu = list.eval_material(point);
                 max_coverage = max_coverage.max(cpu.coverage);
                 min_coverage = min_coverage.min(cpu.coverage);
@@ -327,11 +433,9 @@ fn gpu_material_bake_matches_the_cpu_fold() {
                         "albedo channel {channel}: CPU {cpu_channel:.4} vs GPU {gpu_linear:.4} at corner {corner}"
                     );
                 }
-                checked += 1;
             }
         }
     }
-    assert_eq!(checked, 64);
     assert!(
         min_coverage > 0.05 && max_coverage < 0.95 && max_coverage - min_coverage > 0.05,
         "the sampled brick does not cover a material-blend gradient ({min_coverage:.3}..{max_coverage:.3})"

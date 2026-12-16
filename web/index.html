@@ -108,12 +108,18 @@
 
     <section id="sculpt-ui" aria-label="Sculpt controls">
       <div class="sculpt-panel">
-        <div class="sculpt-head">
-          <span id="sculpt-swatch" class="sculpt-swatch" aria-hidden="true"></span>
-          <div>
-            <h1 class="sculpt-title">Sculpt</h1>
-            <div id="sculpt-subtitle" class="sculpt-subtitle">Clay sphere</div>
+        <div class="sculpt-heading">
+          <div class="sculpt-head">
+            <span id="sculpt-swatch" class="sculpt-swatch" aria-hidden="true"></span>
+            <div>
+              <h1 class="sculpt-title">Sculpt</h1>
+              <div id="sculpt-subtitle" class="sculpt-subtitle">Inherit surface</div>
+            </div>
           </div>
+          <label class="sculpt-field sculpt-scene-field">
+            <span class="sculpt-label">Scene</span>
+            <select id="sculpt-scene" class="sculpt-select"></select>
+          </label>
         </div>
         <div class="sculpt-group">
           <span class="sculpt-label">Brush</span>
@@ -125,7 +131,7 @@
         <label class="sculpt-field">
           <span class="sculpt-label">Material <span class="sculpt-note">for + Add dabs</span></span>
           <select id="sculpt-material" class="sculpt-select">
-            <option value="0">Clay · inherit</option>
+            <option value="0">Inherit surface</option>
             <option value="1">Brushed metal</option>
             <option value="2">Polished metal</option>
             <option value="3">Copper</option>

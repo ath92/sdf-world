@@ -11,7 +11,7 @@ struct BakeParams {
     // grid_info.y because a clipmap bakes one level at a time while the active
     // edit ranges stay global.
     bake_info: vec4<u32>,
-    // Per-corner normal atlas: enabled, atlas side, material enabled, material side.
+    // Normal atlas enabled, normal atlas side, material samples per brick axis, padding.
     normal_info: vec4<u32>,
 };
 
@@ -31,16 +31,11 @@ struct BrickMeta {
 // the hit instead of differencing the R8 field.
 @group(0) @binding(13) var normal_out: texture_storage_3d<rgba8unorm, write>;
 
-// Material samples are per brick at 4³ corners. `material_a` stores the
+// Material samples are per brick. `material_a` stores the
 // sRGB-encoded, coverage-weighted explicit albedo sum in RGB and coverage in
 // A. `material_b` stores the coverage-weighted metalness, roughness, and
 // reserved opacity sums. The palette is a uniform because the bake already
 // uses the baseline eight storage buffers.
-struct GpuMaterial {
-    albedo: vec4<f32>,
-    surface: vec4<f32>,
-};
-
 struct MaterialPalette {
     materials: array<GpuMaterial, 256>,
 };
@@ -49,56 +44,12 @@ struct MaterialPalette {
 @group(0) @binding(18) var material_b: texture_storage_3d<rgba8unorm, write>;
 @group(0) @binding(19) var<uniform> material_palette: MaterialPalette;
 
-struct MaterialState {
-    coverage: f32,
-    albedo: vec3<f32>,
-    metalness: f32,
-    roughness: f32,
-    opacity: f32,
-};
-
-fn empty_material() -> MaterialState {
-    return MaterialState(0.0, vec3<f32>(0.0), 0.0, 0.0, 0.0);
-}
-
 fn edit_material_id(edit: u32, info_base: u32) -> u32 {
     return pruned_info[info_base + edit].material;
 }
 
 fn material_for(id: u32) -> GpuMaterial {
     return material_palette.materials[id - 1u];
-}
-
-fn replace_material(state: MaterialState, material: GpuMaterial) -> MaterialState {
-    return MaterialState(
-        1.0,
-        material.albedo.rgb,
-        material.surface.x,
-        material.surface.y,
-        material.albedo.a,
-    );
-}
-
-fn smooth_union_material(
-    state: MaterialState,
-    material: GpuMaterial,
-    acc: f32,
-    d: f32,
-    k: f32,
-) -> MaterialState {
-    var w: f32;
-    if (k <= 0.0) {
-        w = select(0.0, 1.0, d < acc);
-    } else {
-        w = clamp(0.5 + 0.5 * (acc - d) / k, 0.0, 1.0);
-    }
-    return MaterialState(
-        state.coverage + w * (1.0 - state.coverage),
-        mix(state.albedo, material.albedo.rgb, w),
-        mix(state.metalness, material.surface.x, w),
-        mix(state.roughness, material.surface.y, w),
-        mix(state.opacity, material.albedo.a, w),
-    );
 }
 
 fn linear_to_srgb(value: vec3<f32>) -> vec3<f32> {
@@ -169,109 +120,38 @@ fn eval_job_fold_gpu(p: vec3<f32>, first: u32, count: u32) -> f32 {
     return acc;
 }
 
-// Material folds mirror the distance folds. Only union/smooth-union edits with
-// a material change the material state; subtract/intersect leave it unchanged.
-fn eval_active_fold_material(p: vec3<f32>, slot: u32, slot_count: u32) -> MaterialState {
-    var acc = 1e30;
-    var state = empty_material();
-    let range = pruned_info[slot];
-    for (var i: u32 = 0u; i < range.instr_count; i = i + 1u) {
-        let base = (range.instr_offset + i) * 2u;
-        let id = pruned_instrs[base];
-        let opk = pruned_instrs[base + 1u];
-        let op = opk & 0xFFu;
-        let k = pruned_consts[opk >> 8u];
-        let d = eval_edit_tape(p, id, slot_count);
-        let mat_id = edit_material_id(id, slot_count);
-        if (op == 0u) {
-            if (mat_id != 0u && d < acc) {
-                state = replace_material(state, material_for(mat_id));
-            }
-            acc = min(acc, d);
-        } else if (op == 1u) {
-            acc = max(acc, -d);
-        } else if (op == 2u) {
-            acc = max(acc, d);
-        } else if (op == 3u) {
-            if (mat_id != 0u) {
-                state = smooth_union_material(state, material_for(mat_id), acc, d, k);
-            }
-            acc = smooth_min(acc, d, k);
-        } else if (op == 4u) {
-            acc = smooth_max(acc, -d, k);
-        } else {
-            acc = smooth_max(acc, d, k);
-        }
-    }
-    return state;
+fn fold_material_sample(
+    current: MaterialSample,
+    p: vec3<f32>,
+    id: u32,
+    opk: u32,
+    info_base: u32,
+) -> MaterialSample {
+    return fold_material_distance(
+        current,
+        eval_edit_tape(p, id, info_base),
+        opk & 0xFFu,
+        pruned_consts[opk >> 8u],
+        edit_material_id(id, info_base),
+    );
 }
 
-fn eval_job_fold_material(p: vec3<f32>, first: u32, count: u32, info_base: u32) -> MaterialState {
-    var acc = 1e30;
-    var state = empty_material();
+fn eval_job_fold_material(p: vec3<f32>, first: u32, count: u32, info_base: u32) -> MaterialSample {
+    var sample = MaterialSample(1e30, empty_material());
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let base = (first + i) * 2u;
-        let id = pruned_instrs[base];
-        let opk = pruned_instrs[base + 1u];
-        let op = opk & 0xFFu;
-        let k = pruned_consts[opk >> 8u];
-        let d = eval_edit_tape(p, id, info_base);
-        let mat_id = edit_material_id(id, info_base);
-        if (op == 0u) {
-            if (mat_id != 0u && d < acc) {
-                state = replace_material(state, material_for(mat_id));
-            }
-            acc = min(acc, d);
-        } else if (op == 1u) {
-            acc = max(acc, -d);
-        } else if (op == 2u) {
-            acc = max(acc, d);
-        } else if (op == 3u) {
-            if (mat_id != 0u) {
-                state = smooth_union_material(state, material_for(mat_id), acc, d, k);
-            }
-            acc = smooth_min(acc, d, k);
-        } else if (op == 4u) {
-            acc = smooth_max(acc, -d, k);
-        } else {
-            acc = smooth_max(acc, d, k);
-        }
+        sample = fold_material_sample(sample, p, pruned_instrs[base], pruned_instrs[base + 1u], info_base);
     }
-    return state;
+    return sample;
 }
 
-fn eval_job_fold_gpu_material(p: vec3<f32>, first: u32, count: u32) -> MaterialState {
-    var acc = 1e30;
-    var state = empty_material();
+fn eval_job_fold_gpu_material(p: vec3<f32>, first: u32, count: u32) -> MaterialSample {
+    var sample = MaterialSample(1e30, empty_material());
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let base = (first + i) * 2u;
-        let id = gpu_refs[base];
-        let opk = gpu_refs[base + 1u];
-        let op = opk & 0xFFu;
-        let k = pruned_consts[opk >> 8u];
-        let d = eval_edit_tape(p, id, 0u);
-        let mat_id = edit_material_id(id, 0u);
-        if (op == 0u) {
-            if (mat_id != 0u && d < acc) {
-                state = replace_material(state, material_for(mat_id));
-            }
-            acc = min(acc, d);
-        } else if (op == 1u) {
-            acc = max(acc, -d);
-        } else if (op == 2u) {
-            acc = max(acc, d);
-        } else if (op == 3u) {
-            if (mat_id != 0u) {
-                state = smooth_union_material(state, material_for(mat_id), acc, d, k);
-            }
-            acc = smooth_min(acc, d, k);
-        } else if (op == 4u) {
-            acc = smooth_max(acc, -d, k);
-        } else {
-            acc = smooth_max(acc, d, k);
-        }
+        sample = fold_material_sample(sample, p, gpu_refs[base], gpu_refs[base + 1u], 0u);
     }
-    return state;
+    return sample;
 }
 
 fn eval_brick_tape(p: vec3<f32>, slot: u32) -> f32 {
@@ -282,6 +162,17 @@ fn eval_brick_tape(p: vec3<f32>, slot: u32) -> f32 {
         return eval_active_fold(p, slot, params.grid_info.y);
     }
     return eval_pruned_tape(p, slot);
+}
+
+fn eval_brick_material(p: vec3<f32>, slot: u32, first: u32, count: u32) -> MaterialSample {
+    if (params.bake_info.x == 3u) {
+        return eval_job_fold_material(p, first, count, params.bake_info.w);
+    }
+    if (params.bake_info.x == 1u) {
+        let range = pruned_info[slot];
+        return eval_job_fold_material(p, range.instr_offset, range.instr_count, params.grid_info.y);
+    }
+    return MaterialSample(eval_brick_tape(p, slot), empty_material());
 }
 
 var<workgroup> samples: array<f32, 512>;
@@ -378,38 +269,27 @@ fn main(
 
     let frame = brick_frame(cell);
     asset_sample_spacing = frame.h;
-    let tx = lid.x;
-    let ty = lid.y;
-    let tz = lid.z;
-    let x0 = tx * 4u;
+    let material_samples = params.normal_info.z;
     for (var j: u32 = 0u; j < 4u; j = j + 1u) {
-        let lx = x0 + j;
-        let p = frame.min + vec3<f32>(f32(lx), f32(ty), f32(tz)) * frame.h;
-        if (params.bake_info.x == 3u) {
-            samples[lx + 8u * (ty + 8u * tz)] =
-                eval_job_fold(p, ref_first, ref_count, params.bake_info.w);
+        let corner = vec3<u32>(lid.x * 4u + j, lid.y, lid.z);
+        let point = frame.min + vec3<f32>(corner) * frame.h;
+        let index = corner.x + 8u * (corner.y + 8u * corner.z);
+        if (material_samples == 8u) {
+            let sample = eval_brick_material(point, slot, ref_first, ref_count);
+            samples[index] = sample.distance;
+            write_material_sample(slot, corner, sample.material);
+        } else if (params.bake_info.x == 3u) {
+            samples[index] = eval_job_fold(point, ref_first, ref_count, params.bake_info.w);
         } else {
-            samples[lx + 8u * (ty + 8u * tz)] = eval_brick_tape(p, slot);
+            samples[index] = eval_brick_tape(point, slot);
         }
     }
     bake_finish(slot, cell, frame, lid);
-    if (params.normal_info.z == 1u && lid.x == 0u) {
-        var state = empty_material();
-        if (params.bake_info.x == 3u) {
-            state = eval_job_fold_material(
-                material_sample_position(frame, lid),
-                ref_first,
-                ref_count,
-                params.bake_info.w,
-            );
-        } else if (params.bake_info.x == 1u) {
-            state = eval_active_fold_material(
-                material_sample_position(frame, lid),
-                slot,
-                params.grid_info.y,
-            );
-        }
-        write_material_sample(slot, lid, state);
+    if (material_samples == 4u && lid.x == 0u) {
+        let corner = reduced_material_corner(lid);
+        let point = frame.min + vec3<f32>(corner) * (7.0 / 3.0) * frame.h;
+        let sample = eval_brick_material(point, slot, ref_first, ref_count);
+        write_material_sample(slot, corner, sample.material);
     }
 }
 
@@ -499,36 +379,23 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
 
 }
 
-/// World position of the 4³ material sample assigned to this invocation.
-fn material_sample_position(frame: BrickFrame, lid: vec3<u32>) -> vec3<f32> {
+/// One invocation per corner of the reduced 4³ material grid.
+fn reduced_material_corner(lid: vec3<u32>) -> vec3<u32> {
     let index = lid.y + lid.z * 8u;
-    let mx = index % 4u;
-    let my = (index / 4u) % 4u;
-    let mz = index / 16u;
-    return frame.min
-        + vec3<f32>(f32(mx), f32(my), f32(mz)) * (7.0 / 3.0) * frame.h;
+    return cell_coords(index, 4u);
 }
 
-fn write_material_sample(slot: u32, lid: vec3<u32>, state: MaterialState) {
-    let index = lid.y + lid.z * 8u;
-    let mx = index % 4u;
-    let my = (index / 4u) % 4u;
-    let mz = index / 16u;
+fn write_material_sample(slot: u32, corner: vec3<u32>, state: MaterialState) {
     let atlas_bricks = params.grid_info.w / 8u;
-    let slice_x = slot % atlas_bricks;
-    let slice_y = (slot / atlas_bricks) % atlas_bricks;
-    let slice_z = slot / (atlas_bricks * atlas_bricks);
-    let mat_x = slice_x * 4u + mx;
-    let mat_y = slice_y * 4u + my;
-    let mat_z = slice_z * 4u + mz;
+    let atlas_corner = cell_coords(slot, atlas_bricks) * params.normal_info.z + corner;
     textureStore(
         material_a,
-        vec3<i32>(i32(mat_x), i32(mat_y), i32(mat_z)),
+        vec3<i32>(atlas_corner),
         vec4<f32>(linear_to_srgb(state.albedo), state.coverage),
     );
     textureStore(
         material_b,
-        vec3<i32>(i32(mat_x), i32(mat_y), i32(mat_z)),
+        vec3<i32>(atlas_corner),
         vec4<f32>(state.metalness, state.roughness, state.opacity, 0.0),
     );
 }
@@ -552,22 +419,24 @@ fn gpu_main(
     let ref_count = gpu_jobs[base + 3u];
     let frame = brick_frame(cell);
     asset_sample_spacing = frame.h;
-    let tx = lid.x;
-    let ty = lid.y;
-    let tz = lid.z;
-    let x0 = tx * 4u;
+    let material_samples = params.normal_info.z;
     for (var j: u32 = 0u; j < 4u; j = j + 1u) {
-        let lx = x0 + j;
-        let p = frame.min + vec3<f32>(f32(lx), f32(ty), f32(tz)) * frame.h;
-        samples[lx + 8u * (ty + 8u * tz)] = eval_job_fold_gpu(p, ref_first, ref_count);
+        let corner = vec3<u32>(lid.x * 4u + j, lid.y, lid.z);
+        let point = frame.min + vec3<f32>(corner) * frame.h;
+        let index = corner.x + 8u * (corner.y + 8u * corner.z);
+        if (material_samples == 8u) {
+            let sample = eval_job_fold_gpu_material(point, ref_first, ref_count);
+            samples[index] = sample.distance;
+            write_material_sample(slot, corner, sample.material);
+        } else {
+            samples[index] = eval_job_fold_gpu(point, ref_first, ref_count);
+        }
     }
     bake_finish(slot, cell, frame, lid);
-    if (params.normal_info.z == 1u && lid.x == 0u) {
-        let state = eval_job_fold_gpu_material(
-            material_sample_position(frame, lid),
-            ref_first,
-            ref_count,
-        );
-        write_material_sample(slot, lid, state);
+    if (material_samples == 4u && lid.x == 0u) {
+        let corner = reduced_material_corner(lid);
+        let point = frame.min + vec3<f32>(corner) * (7.0 / 3.0) * frame.h;
+        let sample = eval_job_fold_gpu_material(point, ref_first, ref_count);
+        write_material_sample(slot, corner, sample.material);
     }
 }

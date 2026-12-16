@@ -99,11 +99,21 @@ impl MaterialBuffer {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct GpuMaterial {
+pub(crate) struct GpuMaterial {
     /// Linear RGB and opacity.
     albedo: [f32; 4],
     /// Metalness, roughness, then two reserved values.
     surface: [f32; 4],
+}
+
+impl From<&Material> for GpuMaterial {
+    fn from(material: &Material) -> Self {
+        let albedo = material.albedo_linear().as_vec3();
+        Self {
+            albedo: [albedo.x, albedo.y, albedo.z, material.opacity],
+            surface: [material.metalness, material.roughness, 0.0, 0.0],
+        }
+    }
 }
 
 /// The immutable per-revision material palette read by the bake shaders.
@@ -153,12 +163,7 @@ impl MaterialPaletteBuffer {
         }
         let mut packed = vec![GpuMaterial::zeroed(); MAX_MATERIALS];
         for (slot, material) in packed.iter_mut().zip(materials) {
-            let [r, g, b] = material.albedo;
-            let linear = |value: u8| (f64::from(value) / 255.0).powf(2.2) as f32;
-            *slot = GpuMaterial {
-                albedo: [linear(r), linear(g), linear(b), material.opacity],
-                surface: [material.metalness, material.roughness, 0.0, 0.0],
-            };
+            *slot = material.into();
         }
         queue.write_buffer(&self.0, 0, bytemuck::cast_slice(&packed));
         Ok(())
