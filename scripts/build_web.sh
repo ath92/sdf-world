@@ -4,6 +4,7 @@
 #   scripts/build_web.sh            # release wasm + wasm-bindgen bundle
 #   scripts/build_web.sh --dev      # faster compile, much slower runtime
 #   scripts/build_web.sh --serve    # build, then serve web/ on :8080
+#   scripts/build_web.sh --locked   # use Cargo.lock without updating it
 #
 # Requires the wasm32-unknown-unknown target and wasm-bindgen-cli 0.2.100
 # (the version pinned by wgpu's wasm-bindgen dependency).
@@ -14,12 +15,14 @@ cd "$root"
 
 profile="release"
 serve=0
+cargo_args=(build -p sdf-web --target wasm32-unknown-unknown)
 for arg in "$@"; do
   case "$arg" in
     --dev) profile="dev" ;;
     --serve) serve=1 ;;
+    --locked) cargo_args+=(--locked) ;;
     -h|--help)
-      sed -n '2,9p' "$0"
+      sed -n '2,10p' "$0"
       exit 0
       ;;
     *)
@@ -34,8 +37,8 @@ if ! command -v wasm-bindgen >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> cargo build -p sdf-web --profile $profile --target wasm32-unknown-unknown"
-cargo build -p sdf-web --profile "$profile" --target wasm32-unknown-unknown
+echo "==> cargo ${cargo_args[*]} --profile $profile"
+cargo "${cargo_args[@]}" --profile "$profile"
 
 if [[ "$profile" == "release" ]]; then
   artefact="target/wasm32-unknown-unknown/release/sdf_web.wasm"
