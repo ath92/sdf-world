@@ -134,7 +134,7 @@ On touch devices, drag with one finger to look around, pinch with two fingers to
 | `large_world_2km` | Generated 2 × 2 km world: ground, hills, caves, ~400 structures with door and window cutouts, railings, bridges, and scatter rocks. 1,503 edits, nine clipmap levels, ~2 km draw. |
 | `fbm_world_500m` | A 500 m island whose terrain is one 10-octave `FbmTerrain` primitive, using Inigo Quilez's fBMSDF construction. 387 edits, eight levels from a 16 m base, plus native fine-detail patches. |
 | `cake_world` | A 94 m cut-open layer cake with four houses, biscuit paths, candy, and shell materials that continue through cut surfaces. Browser default, with a walk-on-the-frosting spawn. |
-| `sculpt` | A ZBrush-inspired clay workspace: one large matte clay sphere, a brush shelf for size, smoothness, add/subtract, material presets for additive dabs, and stroke-level undo/redo, and a ring cursor. |
+| `sculpt` | A ZBrush-inspired clay workspace: one large matte clay sphere, a brush shelf for size, smoothness, add/subtract, material presets for additive tubes, and stroke-level undo/redo, and a ring cursor. |
 | `three_uprights` | A walkable stone atrium inspired by Escher’s *Relativity*, with three gravity directions and a staircase shared by two of them. |
 | `materials` | Material showcase: brushed metal and matte plastic smooth-unioned into clay, a hard-union polished sphere, and two explicit materials blended together. |
 | `golden:*` | 24 deterministic CSG scenes (Menger sponges, trefoil knot, thin shell, orb cluster, ...) used by CPU/GPU parity and performance tests. |
@@ -229,7 +229,7 @@ WEB_PORTABILITY.md  Web-portability contract and decision log
 - **Performance** — On the reference M4 Pro, the browser build sustains about 57 fps static and 45–49 fps flying on the 2 km world at 720p, with a ~5 s first build. For native reference, a camera-only walk in the same world at 720p runs at ~8 ms p50 and 11 ms p95. See the [browser measurements](docs/web-viewer.md#measured).
 - **Lossy by design:** the product hit path has no exact per-pixel tape refinement. The teacher, dense grid, and exact brickmap are retained as oracles for bake and parity tests, not as the product image-quality gate.
 - **Browser constraints:** scene generation and initial clipmap planning are synchronous on the main thread. The comfortable tier is 720p.
-- **Editing scope:** the brush is a sphere with flat or smooth union/subtract; the cut pipe is a fixed capsule cutter. There are no box brushes, mesh import, or rigid-body physics/collision meshes yet. Undo is per stamp.
+- **Editing scope:** general editing brushes are spheres with flat or smooth union/subtract, the sculpt workspace uses joined capsule tubes with one undo entry per stroke, and the cut pipe is a fixed capsule cutter. There are no box or curve brushes, mesh import, or rigid-body physics/collision meshes yet.
 - **Verification scope:** Metal is the verified GPU backend. Vulkan/DX12 compile through wgpu but are not performance targets. CPU-only CI covers correctness and wasm compilation, not rendering parity.
 
 ## Documentation

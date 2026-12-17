@@ -1,11 +1,13 @@
-import init, { BrowserPlanner } from './pkg/sdf_web.js';
-
 let planner;
 let memory;
 self.onmessage = async ({ data }) => {
   try {
     if (typeof data === 'string') {
-      memory = (await init()).memory;
+      // The planner reconstructs the base scene, so it needs the viewer's bundle version.
+      const versionQuery = self.location.search;
+      const { default: init, BrowserPlanner } = await import(`./pkg/sdf_web.js${versionQuery}`);
+      const wasm = new URL(`./pkg/sdf_web_bg.wasm${versionQuery}`, import.meta.url);
+      memory = (await init({ module_or_path: wasm })).memory;
       planner = new BrowserPlanner(data);
       self.postMessage('ready');
       return;

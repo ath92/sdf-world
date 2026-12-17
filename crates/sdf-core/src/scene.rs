@@ -119,6 +119,12 @@ impl Node {
                         tag(hash, 1);
                         f(hash, radius);
                     }
+                    Primitive::Capsule { a, b, radius } => {
+                        tag(hash, 20);
+                        v3(hash, a);
+                        v3(hash, b);
+                        f(hash, radius);
+                    }
                     Primitive::RoundedBox {
                         half_extents,
                         rounding,
@@ -248,6 +254,11 @@ impl Node {
 
     pub fn sphere(radius: f64) -> Self {
         Self::Primitive(Primitive::sphere(radius))
+    }
+
+    /// A sphere of `radius` swept along the segment from `a` to `b`.
+    pub fn capsule(a: Vec3, b: Vec3, radius: f64) -> Self {
+        Self::Primitive(Primitive::capsule(a, b, radius))
     }
 
     pub fn rounded_box(half_extents: Vec3, rounding: f64) -> Self {

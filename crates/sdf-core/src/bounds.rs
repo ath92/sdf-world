@@ -42,6 +42,7 @@ fn farthest_corner(domain: &Aabb, point: Vec3) -> f64 {
 fn inradius(primitive: &Primitive) -> f64 {
     match *primitive {
         Primitive::Sphere { radius } => radius,
+        Primitive::Capsule { radius, .. } => radius,
         Primitive::RoundedBox { half_extents, .. } => half_extents.min_element(),
         Primitive::Cylinder {
             radius,
@@ -65,6 +66,43 @@ fn primitive_interval(primitive: &Primitive, domain: &Aabb, centre: Vec3) -> Int
             // Exact: distance to the centre minus the radius.
             let low = box_distance(domain, &Aabb::from_center_half(centre, Vec3::ZERO)) - radius;
             Interval::new(low, farthest_corner(domain, centre) - radius)
+        }
+        Primitive::Capsule { a, b, radius } => {
+            if !domain.is_finite() {
+                return Interval::infinite();
+            }
+            // The capsule is contained in its own AABB, so distance to that box
+            // is a lower bound. A centre probe plus 1-Lipschitzness tightens it
+            // when the query box is near or inside the shape. The field is
+            // convex, so its maximum over the box is at a corner.
+            let field = |p: Vec3| {
+                let ba = *b - *a;
+                let denom = ba.length_squared();
+                let h = if denom > 0.0 {
+                    ((p - *a).dot(ba) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (p - (*a + ba * h)).length() - *radius
+            };
+            let aabb = Aabb::new(a.min(*b), a.max(*b)).expand(*radius);
+            // The capsule's largest inscribed ball has radius `radius`, so
+            // distance to the box minus that radius is a lower bound everywhere,
+            // including when the query box overlaps the capsule's own box.
+            let box_low = box_distance(domain, &aabb) - *radius;
+            let probe = domain.center();
+            let value = field(probe);
+            let reach = farthest_corner(domain, probe);
+            let mut high = f64::NEG_INFINITY;
+            for x in [domain.min.x, domain.max.x] {
+                for y in [domain.min.y, domain.max.y] {
+                    for z in [domain.min.z, domain.max.z] {
+                        high = high.max(field(Vec3::new(x, y, z)));
+                    }
+                }
+            }
+            let low = box_low.max(value - reach);
+            Interval::new(low.min(high), high)
         }
         Primitive::RoundedBox { .. } => {
             // The field is nondecreasing in each absolute coordinate, even

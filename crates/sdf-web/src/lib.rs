@@ -132,6 +132,10 @@ impl ViewOutput {
 const BRUSH_PRESETS: [f64; 9] = [0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00, 4.00];
 /// Brush presets for the bounded sculptures, from small details to broad strokes.
 const SCULPT_BRUSH_PRESETS: [f64; 9] = [0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.50, 0.65, 0.80];
+/// Centerline nodes are emitted this many projected brush radii apart. The
+/// capsule segments fill the distance between them, so this only controls how
+/// closely the polyline follows the surface; it is not an overlap requirement.
+const SCULPT_TUBE_SEGMENT_FRACTION: f64 = 0.35;
 /// Fine-level cells an edit must touch before Sculpt publishes it coarse-first.
 /// One eighth of the 64³ level keeps ordinary 25–30 cm brushes atomic and
 /// targets the larger brushes whose fine bake dominates the frame.
@@ -165,7 +169,7 @@ const SPRAY_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 const STROKE_BATCH_SIZE: usize = 2;
 
 #[wasm_bindgen]
-pub async fn start() -> Result<(), JsValue> {
+pub async fn start(edit_worker_url: Option<String>) -> Result<(), JsValue> {
     console_error_panic_hook::set_once();
     init_logging();
 
@@ -213,10 +217,11 @@ pub async fn start() -> Result<(), JsValue> {
             return Ok(());
         }
     };
-    let worker_enabled = input::query_param("perf_edit_worker").as_deref() != Some("0");
+    let edit_worker_url = (input::query_param("perf_edit_worker").as_deref() != Some("0"))
+        .then(|| edit_worker_url.unwrap_or_else(|| "edit_worker.js".into()));
     if let Some(adapter_line) = hud.adapter() {
         let name = gpu.adapter_name.trim();
-        let planning = if worker_enabled {
+        let planning = if edit_worker_url.is_some() {
             "edit worker for streaming worlds"
         } else {
             "single-threaded planning"
@@ -228,7 +233,7 @@ pub async fn start() -> Result<(), JsValue> {
         });
     }
 
-    let app = App::new(gpu, canvas, document, hud, worker_enabled, normals)?;
+    let app = App::new(gpu, canvas, document, hud, edit_worker_url, normals)?;
     let app = Rc::new_cyclic(|this| {
         RefCell::new(App {
             self_ref: this.clone(),
@@ -387,18 +392,49 @@ struct BrushStamp {
 
 /// One continuous press-drag-release gesture in the sculpt workspace.
 ///
-/// Dabs stay ordinary ordered edits, but the stroke keeps their handles so one
-/// gesture can later be selected, transformed, hidden, or undone as a unit.
+/// A tube is one ordered edit: all joined capsules live in a single node and
+/// the Add/Subtract fold, material, and undo entry are stroke-level.
 struct SculptStroke {
     id: u32,
     handles: Vec<EditHandle>,
 }
 
 /// A stroke removed by undo. The node copies are only kept until either redo
-/// consumes them or the next new dab invalidates the redo stack.
+/// consumes them or the next new stroke invalidates the redo stack.
 struct SculptRedo {
     id: u32,
-    dabs: Vec<(EditOp, Node, Option<MaterialId>)>,
+    edits: Vec<(EditOp, Node, Option<MaterialId>)>,
+}
+
+/// The camera and canvas mapping a stroke was started with. Screen samples are
+/// interpreted with this view even if the camera changes before the stroke ends.
+#[derive(Clone, Copy)]
+struct SculptView {
+    camera: Camera,
+    output: ViewOutput,
+    canvas: (f64, f64),
+}
+
+/// Geometry and history state of the stroke currently owned by the pointer.
+struct ActiveSculptStroke {
+    id: u32,
+    handle: EditHandle,
+    op: EditOp,
+    radius: f64,
+    /// Screen-space distance between committed centerline nodes.
+    spacing_px: f64,
+    view: SculptView,
+    /// The surface snapshot the whole stroke sculpts against.
+    base: Node,
+    lipschitz: f64,
+    /// Joined capsule endpoints. A zero-length segment is a round dab.
+    segments: Vec<(Vec3, Vec3)>,
+    /// Last committed centerline point and screen position. A miss clears both
+    /// so the next hit begins a new tube component instead of bridging air.
+    last_surface: Option<Vec3>,
+    last_screen: Option<(f64, f64)>,
+    /// Last pointer position that was raycast, used to ignore sub-pixel jitter.
+    last_sample: Option<(f64, f64)>,
 }
 
 struct App {
@@ -443,7 +479,7 @@ struct App {
     camera_work_pending: bool,
     turn_quality_enabled: bool,
     turn_quality_until: Option<Instant>,
-    worker_enabled: bool,
+    edit_worker_url: Option<String>,
     edit_worker: Option<BrowserEditWorker>,
     perf: Option<Perf>,
     stream_fence: Option<StreamFence>,
@@ -464,17 +500,9 @@ struct App {
     /// A sculpt gesture that started on the surface keeps ownership of the
     /// pointer until release; one that missed falls back to orbiting.
     sculpt_stroke: bool,
-    /// Last sculpt dab position and its projected radius in CSS pixels. A held
-    /// stroke waits for the pointer to travel before laying the next dab, so
-    /// holding still does not stack a tower of spheres.
-    sculpt_last_stamp: Option<(f64, f64)>,
-    sculpt_radius_px: f64,
-    /// Surface snapshot at the start of the current sculpt stroke. Dabs are
-    /// placed on that surface so one stroke forms a ridge or groove instead of
-    /// climbing its own fresh bulge.
-    sculpt_base: Option<(Node, f64)>,
     next_sculpt_stroke: u32,
-    sculpt_current: Option<SculptStroke>,
+    /// The active tube stroke, if the pointer owns one.
+    sculpt_current: Option<ActiveSculptStroke>,
     sculpt_strokes: Vec<SculptStroke>,
     sculpt_redo: Vec<SculptRedo>,
     last_brush_miss: Option<(u64, sdf_core::Ray)>,
@@ -497,7 +525,7 @@ impl App {
         canvas: &'static HtmlCanvasElement,
         document: Document,
         hud: Hud,
-        worker_enabled: bool,
+        edit_worker_url: Option<String>,
         normals: ClipmapNormalSource,
     ) -> Result<Self, JsValue> {
         let scene = input::query_param("scene")
@@ -600,7 +628,7 @@ impl App {
             camera_work_pending: false,
             turn_quality_enabled: input::query_param("perf_turn_scale").as_deref() != Some("0"),
             turn_quality_until: None,
-            worker_enabled,
+            edit_worker_url,
             edit_worker: None,
             perf,
             stream_fence,
@@ -618,9 +646,6 @@ impl App {
                 && input::query_param("perf_stroke_wait").as_deref() != Some("0"),
             pending_stamps: Vec::new(),
             sculpt_stroke: false,
-            sculpt_last_stamp: None,
-            sculpt_radius_px: 0.0,
-            sculpt_base: None,
             next_sculpt_stroke: 1,
             sculpt_current: None,
             sculpt_strokes: Vec::new(),
@@ -1628,30 +1653,312 @@ impl App {
     }
 
     fn finish_sculpt_stroke(&mut self) {
-        if let Some(stroke) = self.sculpt_current.take() {
-            if !stroke.handles.is_empty() {
-                self.sculpt_strokes.push(stroke);
-            }
+        if let Some(active) = self.sculpt_current.take() {
+            self.sculpt_strokes.push(SculptStroke {
+                id: active.id,
+                handles: vec![active.handle],
+            });
         }
     }
 
-    /// Add freshly queued dabs to the open sculpt stroke. A new dab invalidates
-    /// the redo stack, as in every other editor.
-    fn record_sculpt_dabs(&mut self, handles: &[EditHandle]) {
-        if handles.is_empty() {
+    fn can_queue_sculpt_edit(&self) -> bool {
+        self.session.is_some()
+            && self
+                .renderer
+                .as_ref()
+                .and_then(ClipmapRenderer::stream)
+                .is_some_and(|stream| stream.can_queue_revision())
+    }
+
+    /// Start a tube stroke by adding its first (zero-length) capsule as the
+    /// single edit for the gesture. A press that misses the clay never starts
+    /// a stroke, so the gesture remains an orbit drag.
+    fn start_sculpt_stroke(&mut self, x: f64, y: f64, invert: bool) -> bool {
+        let tool = if invert {
+            self.edit_tool.swapped()
+        } else {
+            self.edit_tool
+        };
+        let Some(op) = tool.op(self.brush, self.smoothness) else {
+            self.status = "edit is off".into();
+            return false;
+        };
+        if !self.can_queue_sculpt_edit() {
+            self.status = "edit rejected: the stream queue is full".into();
+            return false;
+        }
+        let perf_start = self.perf.as_ref().map(Perf::now);
+        let view = self.sculpt_view();
+        let Some(ray) = self.pick_ray_for(&view, x, y) else {
+            self.status = format!(
+                "brush position {x:.0},{y:.0} is outside the rendered view on the {}x{} canvas",
+                self.canvas.client_width(),
+                self.canvas.client_height()
+            );
+            return false;
+        };
+        let latest = self
+            .renderer
+            .as_ref()
+            .and_then(ClipmapRenderer::stream)
+            .and_then(|stream| {
+                stream
+                    .last_queued_revision()
+                    .or_else(|| stream.pending_revision())
+                    .or_else(|| stream.published_revision())
+            });
+        let Some(revision) = latest else {
+            self.status = "live editing needs a streaming clipmap".into();
+            return false;
+        };
+        let lipschitz = revision.lipschitz.max(1.0);
+        let Some((_, centre)) = trace_scene(&ray, lipschitz, |point| revision.scene.eval(point))
+        else {
+            self.status = "edit: the brush ray missed".into();
+            return false;
+        };
+
+        let radius = self.brush;
+        let radius_px = self.brush_radius_px(centre).max(0.5);
+        let spacing_px = (radius_px * SCULPT_TUBE_SEGMENT_FRACTION).max(2.0);
+        let material = if matches!(op, EditOp::Union | EditOp::SmoothUnion { .. }) {
+            self.selected_material()
+        } else {
+            None
+        };
+        let node = Node::capsule(centre, centre, radius);
+        let base = (revision.scene.clone(), lipschitz);
+        let (handle, revision) = {
+            let Some(session) = self.session.as_mut() else {
+                self.status = "live editing needs a streaming clipmap".into();
+                return false;
+            };
+            let material_id = match material {
+                Some(material) => match session.add_material(material) {
+                    Ok(id) => Some(id),
+                    Err(_) => {
+                        self.status = "edit rejected: the material palette is full".into();
+                        return false;
+                    }
+                },
+                None => None,
+            };
+            let handle = session.add_with_material(op, node, material_id);
+            (handle, session.freeze())
+        };
+        let revision_number = revision.number;
+        let Some(renderer) = self.renderer.as_mut() else {
+            return false;
+        };
+        let queue_started = Instant::now();
+        let queued = renderer.queue_revision(revision);
+        self.queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
+        if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+            perf.edit(
+                "edit-enqueue",
+                start,
+                None,
+                revision_number,
+                queued,
+                self.queue_ms,
+            );
+        }
+        if !queued {
+            if let Some(session) = self.session.as_mut() {
+                session.undo();
+            }
+            self.status = "edit rejected: renderer is not streaming".into();
+            return false;
+        }
+
+        let id = self.next_sculpt_stroke;
+        self.next_sculpt_stroke = id.wrapping_add(1);
+        self.sculpt_redo.clear();
+        self.sculpt_current = Some(ActiveSculptStroke {
+            id,
+            handle,
+            op,
+            radius,
+            spacing_px,
+            view,
+            base: base.0,
+            lipschitz: base.1,
+            segments: vec![(centre, centre)],
+            last_surface: Some(centre),
+            last_screen: Some((x, y)),
+            last_sample: Some((x, y)),
+        });
+        self.status = format!(
+            "{} tube · r {:.2} m",
+            match op {
+                EditOp::Subtract => "cut",
+                EditOp::SmoothSubtract { .. } => "smooth cut",
+                EditOp::Union => "add",
+                EditOp::SmoothUnion { .. } => "smooth add",
+                _ => "brush",
+            },
+            radius
+        );
+        true
+    }
+
+    /// Raycast one screen sample onto the stroke's base-surface snapshot.
+    fn sculpt_surface_hit(&self, active: &ActiveSculptStroke, x: f64, y: f64) -> Option<Vec3> {
+        let ray = self.pick_ray_for(&active.view, x, y)?;
+        trace_scene(&ray, active.lipschitz, |point| active.base.eval(point)).map(|(_, point)| point)
+    }
+
+    /// Replace the tube edit's geometry and queue the resulting revision.
+    fn replace_sculpt_tube(&mut self, handle: EditHandle, op: EditOp, node: Node) -> bool {
+        if !self.can_queue_sculpt_edit() {
+            return false;
+        }
+        let perf_start = self.perf.as_ref().map(Perf::now);
+        let revision = {
+            let Some(session) = self.session.as_mut() else {
+                return false;
+            };
+            if !session.replace_transient(handle, op, node) {
+                return true;
+            }
+            session.freeze()
+        };
+        let revision_number = revision.number;
+        let Some(renderer) = self.renderer.as_mut() else {
+            return false;
+        };
+        let queue_started = Instant::now();
+        let queued = renderer.queue_revision(revision);
+        self.queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
+        if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+            perf.edit(
+                "edit-enqueue",
+                start,
+                None,
+                revision_number,
+                queued,
+                self.queue_ms,
+            );
+        }
+        if !queued {
+            self.status = "edit rejected: renderer is not streaming".into();
+        }
+        queued
+    }
+
+    /// Extend the active tube with ordered pointer samples. Segments share
+    /// endpoints, so the tube is continuous regardless of sampling rate. The
+    /// spacing only decides how often new centerline nodes are committed.
+    ///
+    /// `finish` forces a last capsule to the final pointer sample (if it still
+    /// hits the base surface) but never starts a new component after a miss.
+    fn extend_sculpt_samples(&mut self, samples: &[(f64, f64)], finish: bool) -> bool {
+        let Some(mut active) = self.sculpt_current.take() else {
+            return false;
+        };
+        if samples.is_empty() || (!finish && !self.can_queue_sculpt_edit()) {
+            self.sculpt_current = Some(active);
+            return false;
+        }
+        let mut segments = active.segments.clone();
+        let mut last_surface = active.last_surface;
+        let mut last_screen = active.last_screen;
+        let mut last_sample = active.last_sample;
+        let mut changed = false;
+
+        for (index, &(x, y)) in samples.iter().enumerate() {
+            let force = finish && index + 1 == samples.len();
+            if let Some((px, py)) = last_sample {
+                let moved = (x - px).hypot(y - py);
+                if moved < if force { 0.25 } else { 1.0 } {
+                    continue;
+                }
+            }
+            last_sample = Some((x, y));
+            let Some(point) = self.sculpt_surface_hit(&active, x, y) else {
+                // Break the chain instead of connecting the two sides of empty
+                // space with a capsule through the air.
+                last_surface = None;
+                last_screen = None;
+                continue;
+            };
+            let Some((sx, sy)) = last_screen else {
+                if !finish {
+                    segments.push((point, point));
+                    last_surface = Some(point);
+                    last_screen = Some((x, y));
+                    changed = true;
+                }
+                continue;
+            };
+            let distance = (x - sx).hypot(y - sy);
+            if force || distance >= active.spacing_px {
+                let previous = last_surface.unwrap_or(point);
+                if (point - previous).length() > 1e-9 {
+                    segments.push((previous, point));
+                    changed = true;
+                }
+                last_surface = Some(point);
+                last_screen = Some((x, y));
+            }
+        }
+
+        if changed {
+            let node = sculpt_tube_node(&segments, active.radius);
+            if self.replace_sculpt_tube(active.handle, active.op, node) {
+                active.segments = segments;
+                active.last_surface = last_surface;
+                active.last_screen = last_screen;
+                active.last_sample = last_sample;
+            }
+        } else {
+            active.last_surface = last_surface;
+            active.last_screen = last_screen;
+            active.last_sample = last_sample;
+        }
+        self.sculpt_current = Some(active);
+        changed
+    }
+
+    /// Sculpt's pointer pipeline: one live tube edit per gesture.
+    fn paint_sculpt(&mut self, frame: &input::FrameInput) {
+        if matches!(self.edit_tool, EditTool::Off | EditTool::CutPipe) {
+            self.sculpt_stroke = false;
+            self.finish_sculpt_stroke();
             return;
         }
-        self.sculpt_redo.clear();
-        if self.sculpt_current.is_none() {
-            let id = self.next_sculpt_stroke;
-            self.next_sculpt_stroke = id.wrapping_add(1);
-            self.sculpt_current = Some(SculptStroke {
-                id,
-                handles: Vec::new(),
-            });
-        }
-        if let Some(stroke) = self.sculpt_current.as_mut() {
-            stroke.handles.extend_from_slice(handles);
+        if let Some(press) = &frame.brush_press {
+            self.finish_sculpt_stroke();
+            self.sculpt_stroke =
+                self.start_sculpt_stroke(press.position.0, press.position.1, frame.invert);
+            if self.sculpt_stroke {
+                self.extend_sculpt_samples(&frame.brush_samples, false);
+            }
+        } else if frame.brush_held.is_some() || !frame.brush_samples.is_empty() {
+            if !self.sculpt_stroke {
+                return;
+            }
+            let samples = if frame.brush_samples.is_empty() {
+                frame
+                    .brush_held
+                    .map_or_else(Vec::new, |position| vec![position])
+            } else {
+                frame.brush_samples.clone()
+            };
+            self.extend_sculpt_samples(&samples, false);
+        } else if self.sculpt_stroke {
+            // The release event may have packed the last move and the lifted
+            // pointer into the same frame. Finish at the current cursor so the
+            // tube reaches the release point, then seal the single undo step.
+            if !frame.brush_samples.is_empty() {
+                self.extend_sculpt_samples(&frame.brush_samples, false);
+            }
+            let cursor = self.input.borrow().cursor();
+            if let Some(cursor) = cursor {
+                self.extend_sculpt_samples(&[cursor], true);
+            }
+            self.sculpt_stroke = false;
+            self.finish_sculpt_stroke();
         }
     }
 
@@ -1660,8 +1967,6 @@ impl App {
             self.undo_sculpt_stroke();
             return;
         }
-        self.sculpt_base = None;
-        self.sculpt_last_stamp = None;
         if self.pending_stamps.pop().is_some() {
             self.status = "undid buffered stamp".into();
             return;
@@ -1718,11 +2023,10 @@ impl App {
         }
     }
 
-    /// A sculpt stroke is one undo step, however many dabs it laid down.
+    /// A sculpt stroke is one edit and one undo step, however long its tube grew.
     fn undo_sculpt_stroke(&mut self) {
-        self.sculpt_base = None;
-        self.sculpt_last_stamp = None;
         self.finish_sculpt_stroke();
+        self.sculpt_stroke = false;
         let Some(stroke) = self.sculpt_strokes.last() else {
             self.status = "nothing to undo".into();
             return;
@@ -1738,7 +2042,7 @@ impl App {
             return;
         }
         let perf_start = self.perf.as_ref().map(Perf::now);
-        let (revision, dabs) = {
+        let (revision, edits) = {
             let Some(session) = self.session.as_mut() else {
                 self.status = "live editing needs a streaming clipmap".into();
                 return;
@@ -1747,14 +2051,14 @@ impl App {
                 self.status = "nothing to undo".into();
                 return;
             }
-            let mut dabs = Vec::with_capacity(handles.len());
+            let mut edits = Vec::with_capacity(handles.len());
             for handle in &handles {
                 let Some((op, node)) = session.edit(*handle) else {
                     self.status = "undo rejected: the stroke is not in the session".into();
                     return;
                 };
                 let material = session.edit_material(*handle).flatten();
-                dabs.push((op, node.clone(), material));
+                edits.push((op, node.clone(), material));
             }
             for _ in &handles {
                 if !session.undo() {
@@ -1762,7 +2066,7 @@ impl App {
                     return;
                 }
             }
-            (session.freeze(), dabs)
+            (session.freeze(), edits)
         };
         let Some(renderer) = self.renderer.as_mut() else {
             return;
@@ -1791,7 +2095,7 @@ impl App {
             .expect("the last sculpt stroke was checked above");
         self.sculpt_redo.push(SculptRedo {
             id: stroke.id,
-            dabs,
+            edits,
         });
         self.status = "undo stroke queued".into();
     }
@@ -1800,12 +2104,11 @@ impl App {
         if !self.is_sculpt() {
             return;
         }
-        self.sculpt_base = None;
-        self.sculpt_last_stamp = None;
         if self.sculpt_redo.is_empty() {
             self.status = "nothing to redo".into();
             return;
         }
+        self.sculpt_stroke = false;
         if !self
             .renderer
             .as_ref()
@@ -1830,8 +2133,8 @@ impl App {
                 .session
                 .as_mut()
                 .expect("the edit session was checked above");
-            let mut handles = Vec::with_capacity(entry.dabs.len());
-            for (op, node, material) in entry.dabs {
+            let mut handles = Vec::with_capacity(entry.edits.len());
+            for (op, node, material) in entry.edits {
                 handles.push(session.add_with_material(op, node, material));
             }
             (session.freeze(), handles)
@@ -1862,48 +2165,26 @@ impl App {
     }
 
     fn paint_brush(&mut self, frame: &input::FrameInput, now: Instant) {
-        let sculpt = self.is_sculpt();
+        if self.is_sculpt() {
+            self.paint_sculpt(frame);
+            return;
+        }
         if matches!(self.edit_tool, EditTool::Off | EditTool::CutPipe) {
             self.next_spray = None;
-            self.sculpt_stroke = false;
-            self.sculpt_last_stamp = None;
-            self.sculpt_base = None;
             self.flush_stamps();
-            if sculpt {
-                self.finish_sculpt_stroke();
-            }
             return;
         }
         let held = frame.brush_held.filter(|_| !frame.fast);
         if let Some(press) = &frame.brush_press {
             self.next_spray = held.map(|_| now + SPRAY_INTERVAL);
             self.flush_stamps();
-            if sculpt {
-                // Each press starts a new undo/selection unit. This also
-                // separates two gestures whose release and press landed in the
-                // same frame.
-                self.finish_sculpt_stroke();
-            }
             if self.pending_stamps.is_empty() {
                 let (x, y) = press.position;
-                let started = self.begin_pick(x, y, Some(press.timestamp), frame.invert);
-                if sculpt {
-                    // A press on empty space is an orbit gesture, not a miss
-                    // that might start stamping when the drag crosses the clay.
-                    self.sculpt_stroke = started;
-                    self.sculpt_last_stamp = started.then_some((x, y));
-                    if !started {
-                        self.next_spray = None;
-                        self.sculpt_base = None;
-                    }
-                }
+                self.begin_pick(x, y, Some(press.timestamp), frame.invert);
             } else {
                 self.status = "edit rejected: the stream queue is full".into();
             }
         } else if let Some((x, y)) = held {
-            if sculpt && !self.sculpt_stroke {
-                return;
-            }
             let Some(stream) = self.renderer.as_ref().and_then(ClipmapRenderer::stream) else {
                 return;
             };
@@ -1915,21 +2196,12 @@ impl App {
             let can_stamp = queue_empty
                 && (!self.wait_for_stroke_edit || !edit_in_flight)
                 && self.pending_stamps.len() < STROKE_BATCH_SIZE;
-            // The sculpt stroke lays dabs along pointer travel rather than on
-            // every timer tick. Holding still paints one dab, not a column.
-            let spacing_reached = !sculpt
-                || self.sculpt_last_stamp.is_none_or(|(last_x, last_y)| {
-                    (x - last_x).hypot(y - last_y) >= (self.sculpt_radius_px * 0.25).max(2.0)
-                });
-            if self.next_spray.is_some_and(|next| now >= next) && spacing_reached {
+            if self.next_spray.is_some_and(|next| now >= next) {
                 if can_stamp {
                     // Leave room for the stream to keep up and aim each new stamp
                     // at the current cursor instead of banking missed intervals.
                     self.next_spray = Some(now + SPRAY_INTERVAL);
-                    let stamped = self.begin_pick(x, y, None, frame.invert);
-                    if sculpt && stamped {
-                        self.sculpt_last_stamp = Some((x, y));
-                    }
+                    self.begin_pick(x, y, None, frame.invert);
                 } else if let Some(perf) = &self.perf {
                     let at = perf.now();
                     perf.span(
@@ -1951,13 +2223,7 @@ impl App {
             }
         } else {
             self.next_spray = None;
-            self.sculpt_stroke = false;
-            self.sculpt_last_stamp = None;
-            self.sculpt_base = None;
             self.flush_stamps();
-            if sculpt {
-                self.finish_sculpt_stroke();
-            }
         }
     }
 
@@ -1972,13 +2238,8 @@ impl App {
             return;
         }
         let stamps = std::mem::take(&mut self.pending_stamps);
-        match self.queue_stamps(&stamps) {
-            Some(handles) => {
-                if self.is_sculpt() {
-                    self.record_sculpt_dabs(&handles);
-                }
-            }
-            None => self.status = "stroke batch rejected".into(),
+        if self.queue_stamps(&stamps).is_none() {
+            self.status = "stroke batch rejected".into();
         }
     }
 
@@ -2042,19 +2303,15 @@ impl App {
         self.hud.sculpt_material_editor.sync(material);
     }
 
-    /// Aim through the displayed image at a position in CSS pixels.
-    fn pick_ray(&self, x: f64, y: f64) -> Option<sdf_core::Ray> {
-        let output = self.last_output;
+    /// Aim through an explicit camera/output mapping at a CSS-pixel position.
+    ///
+    /// Sculpt strokes capture this mapping when they start, so later camera or
+    /// viewport changes cannot reinterpret centerline samples from an earlier
+    /// frame.
+    fn pick_ray_for(&self, view: &SculptView, x: f64, y: f64) -> Option<sdf_core::Ray> {
+        let output = view.output;
         let (width, height) = output.size;
-        let canvas_width = self.canvas.client_width() as f64;
-        let canvas_height = self.canvas.client_height() as f64;
-        // While the pointer is locked there is no cursor position; stamp at
-        // the centre of the view like a first-person crosshair.
-        let (x, y) = if self.pointer_locked {
-            (canvas_width * 0.5, canvas_height * 0.5)
-        } else {
-            (x, y)
-        };
+        let (canvas_width, canvas_height) = view.canvas;
         if canvas_width <= 0.0 || canvas_height <= 0.0 {
             return None;
         }
@@ -2075,11 +2332,42 @@ impl App {
         }
         let px = ((x - origin_x) / shown_width * f64::from(width)).floor();
         let py = ((y - origin_y) / shown_height * f64::from(height)).floor();
-        Some(self.last_camera.ray(
+        Some(view.camera.ray(
             (px.min(f64::from(width - 1)) + 0.5) / f64::from(width),
             (py.min(f64::from(height - 1)) + 0.5) / f64::from(height),
             output.aspect,
         ))
+    }
+
+    /// Aim through the displayed image at a position in CSS pixels.
+    fn pick_ray(&self, x: f64, y: f64) -> Option<sdf_core::Ray> {
+        let canvas_width = self.canvas.client_width() as f64;
+        let canvas_height = self.canvas.client_height() as f64;
+        // While the pointer is locked there is no cursor position; stamp at
+        // the centre of the view like a first-person crosshair.
+        let (x, y) = if self.pointer_locked {
+            (canvas_width * 0.5, canvas_height * 0.5)
+        } else {
+            (x, y)
+        };
+        let view = SculptView {
+            camera: self.last_camera,
+            output: self.last_output,
+            canvas: (canvas_width, canvas_height),
+        };
+        self.pick_ray_for(&view, x, y)
+    }
+
+    /// The camera/view snapshot a new sculpt stroke is interpreted with.
+    fn sculpt_view(&self) -> SculptView {
+        SculptView {
+            camera: self.last_camera,
+            output: self.last_output,
+            canvas: (
+                self.canvas.client_width() as f64,
+                self.canvas.client_height() as f64,
+            ),
+        }
     }
 
     /// Trace the cursor ray for a brush stamp.
@@ -2133,21 +2421,13 @@ impl App {
             return false;
         }
         let started = Instant::now();
-        let sculpt = self.is_sculpt();
-        let stroke_pick = sculpt && pointer_timestamp.is_none();
-        let stroke_base = stroke_pick.then_some(self.sculpt_base.as_ref()).flatten();
-        let new_base = (sculpt && (pointer_timestamp.is_some() || self.sculpt_base.is_none()))
-            .then(|| (revision.scene.clone(), revision.lipschitz.max(1.0)));
-        let hit = match stroke_base {
-            Some((base, lipschitz)) => trace_scene(&ray, *lipschitz, |point| base.eval(point)),
-            None => trace_scene(&ray, revision.lipschitz.max(1.0), |point| {
-                self.pending_stamps
-                    .iter()
-                    .fold(revision.scene.eval(point), |acc, stamp| {
-                        stamp.op.fold(acc, stamp.node.eval(point))
-                    })
-            }),
-        };
+        let hit = trace_scene(&ray, revision.lipschitz.max(1.0), |point| {
+            self.pending_stamps
+                .iter()
+                .fold(revision.scene.eval(point), |acc, stamp| {
+                    stamp.op.fold(acc, stamp.node.eval(point))
+                })
+        });
         let pick_ms = started.elapsed().as_secs_f64() * 1000.0;
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
             let fine_slot = hit.and_then(|(_, point)| {
@@ -2193,12 +2473,6 @@ impl App {
             self.status = format!("edit: the brush ray missed ({pick_ms:.0} ms pick)");
             return false;
         };
-        if sculpt {
-            if let Some(base) = new_base {
-                self.sculpt_base = Some(base);
-            }
-            self.sculpt_radius_px = self.brush_radius_px(centre);
-        }
         self.apply_sphere(
             op,
             centre,
@@ -2231,22 +2505,13 @@ impl App {
             pointer_timestamp,
             material,
         };
-        let (accepted, handles) =
-            if self.batch_strokes && !self.is_sculpt() && pointer_timestamp.is_none() {
-                self.pending_stamps.push(stamp);
-                (true, None)
-            } else {
-                match self.queue_stamps(&[stamp]) {
-                    Some(handles) => (true, Some(handles)),
-                    None => (false, None),
-                }
-            };
+        let accepted = if self.batch_strokes && pointer_timestamp.is_none() {
+            self.pending_stamps.push(stamp);
+            true
+        } else {
+            self.queue_stamps(&[stamp]).is_some()
+        };
         if accepted {
-            if let Some(handles) = handles.as_deref() {
-                if self.is_sculpt() {
-                    self.record_sculpt_dabs(handles);
-                }
-            }
             self.note_stamp(op, centre, radius, pick_ms);
         } else {
             self.status = "edit rejected: the stream queue is full".into();
@@ -2366,8 +2631,6 @@ impl App {
         }
         self.pending_stamps.clear();
         self.sculpt_stroke = false;
-        self.sculpt_last_stamp = None;
-        self.sculpt_base = None;
         self.sculpt_current = None;
         self.sculpt_strokes.clear();
         self.sculpt_redo.clear();
@@ -2383,8 +2646,6 @@ impl App {
         self.input.borrow_mut().cancel_pointer();
         self.next_spray = None;
         self.sculpt_stroke = false;
-        self.sculpt_last_stamp = None;
-        self.sculpt_base = None;
         self.sculpt_current = None;
         self.sculpt_strokes.clear();
         self.sculpt_redo.clear();
@@ -2707,7 +2968,7 @@ impl App {
         self.streaming = streaming;
         self.camera_work_pending = false;
         self.edit_worker = None;
-        if self.worker_enabled && streaming {
+        if let Some(worker_url) = self.edit_worker_url.as_deref().filter(|_| streaming) {
             let edit_workers = input::query_param("perf_edit_workers")
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or_else(|| {
@@ -2734,6 +2995,7 @@ impl App {
                 }
             };
             match BrowserEditWorker::new(
+                worker_url,
                 scene,
                 generated_base_len,
                 edit_workers,
@@ -2966,10 +3228,7 @@ impl App {
             .sculpt_smoothness_value
             .set_inner_text(&format!("{smoothness:.0}%"));
         let undo_available = if self.is_sculpt() {
-            self.sculpt_current
-                .as_ref()
-                .is_some_and(|stroke| !stroke.handles.is_empty())
-                || !self.sculpt_strokes.is_empty()
+            self.sculpt_current.is_some() || !self.sculpt_strokes.is_empty()
         } else {
             !self.pending_stamps.is_empty()
                 || self
@@ -2984,12 +3243,7 @@ impl App {
         set_global(
             "__sdfStrokes",
             &JsValue::from_f64(
-                (self.sculpt_strokes.len()
-                    + usize::from(
-                        self.sculpt_current
-                            .as_ref()
-                            .is_some_and(|stroke| !stroke.handles.is_empty()),
-                    )) as f64,
+                (self.sculpt_strokes.len() + usize::from(self.sculpt_current.is_some())) as f64,
             ),
         );
         set_global(
@@ -3038,6 +3292,21 @@ impl App {
 /// map round trip (seconds in headless Chrome). The authored scene is small
 /// enough to trace on the CPU, is exactly what an edit is applied to, and stays
 /// synchronous.
+/// Build one stroke field from its joined capsules. The union is hard; the
+/// stroke-level edit applies the brush Add/Subtract and smoothness once, so
+/// joints never acquire their own smooth-union bulge.
+fn sculpt_tube_node(segments: &[(Vec3, Vec3)], radius: f64) -> Node {
+    let mut capsules: Vec<Node> = segments
+        .iter()
+        .map(|&(a, b)| Node::capsule(a, b, radius))
+        .collect();
+    match capsules.len() {
+        0 => Node::sphere(radius),
+        1 => capsules.pop().expect("checked length"),
+        _ => Node::Union(capsules),
+    }
+}
+
 fn trace_scene(
     ray: &sdf_core::Ray,
     lipschitz: f64,

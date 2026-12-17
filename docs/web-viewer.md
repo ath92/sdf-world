@@ -165,7 +165,7 @@ the material-atlas size.
 
 ## Sculpt
 
-![Sculpt workspace with the custom material editor and a custom metal dab](../artifacts/sculpt_material_editor.png)
+![Sculpt workspace with the custom material editor and a custom metal stroke](../artifacts/sculpt_material_editor.png)
 
 Open `?scene=sculpt` (aliases: `clay`, `zbrush`) for a ZBrush-inspired clay
 workspace. It opens directly without a Start click or pointer capture. The
@@ -201,7 +201,7 @@ shading work as the number of colored edits grows. Append
 | Wheel | Zoom |
 | Alt (hold) | Temporarily invert Add ↔ Subtract |
 | Add / Subtract | Choose what the brush does |
-| Material select | Material for new **+ Add** dabs: Inherit surface · Brushed metal · Polished metal · Copper · Matte plastic · Custom |
+| Material select | Material for new **+ Add** strokes: Inherit surface · Brushed metal · Polished metal · Copper · Matte plastic · Custom |
 | Color / Metal / Rough | Edit the active material's albedo, metalness, and roughness; changes fork the preset/inherit values into Custom |
 | Size slider / `[` `]` | Brush radius, 5–80 cm |
 | Smooth slider | Blend width as a percentage of the radius |
@@ -212,23 +212,30 @@ shading work as the number of colored edits grows. Append
 | `H` | Show or hide the sculpt shelf and hint |
 
 A press that starts on empty canvas becomes an orbit drag, so a stroke that
-misses the sculpture never starts stamping halfway through a rotation. A stroke
-snapshots the surface when it starts: dragging lays dabs along that surface at
-a spacing set by the brush radius, and holding still paints one dab instead of
-climbing its own bulge. At 0 % smoothness the brush uses hard union or
-subtraction; otherwise it passes `k = radius × smoothness` to the smooth ops,
-as in the other editable scenes. The Material select and Color / Metal / Rough controls follow the same material
-editor as the world viewer; the selected material applies to additive dabs, so
-a metal or plastic stroke smooth-unions into the sculpture, while subtract dabs
-carve the material already there. Editing any material value while a preset or
-Inherit surface is selected forks it into the Custom entry. The sculpt header's
-swatch and subtitle preview the selected material. The ring cursor shows the projected
-brush radius at the surface under the pointer, dims off the sculpture, and turns
-warm when the brush is subtracting. On touch devices, one finger follows the same
-sculpt-or-orbit rule, while two fingers orbit and pinch-zoom around the sculpture.
-Each press-drag-release is one undo step even when it lays many dabs; Redo is
-cleared by the next new stroke. The shelf's Undo and Redo buttons mirror `Z`
-and `Shift+Z`.
+misses the sculpture never starts halfway through a rotation. A stroke snapshots
+the surface when it starts, then lays a single constant-radius tube along that
+surface: each drag segment is a capsule whose endpoints are raycast onto the
+starting surface, and joined capsules share endpoints, so there are no gaps
+between pointer samples.
+The tube is one edit, with the internal capsule union hard and the selected
+Add/Subtract operation applied once to the whole stroke. A miss breaks the
+centerline so the next surface hit begins a new tube component rather than
+bridging empty space. Holding still paints one round dab, and a click is a
+zero-length capsule (a sphere). At 0 % smoothness the stroke uses hard union
+or subtraction; otherwise it passes `k = radius × smoothness` to the smooth op
+once, as in the other editable scenes. The Material select and Color / Metal /
+Rough controls follow the same material editor as the world viewer; the
+selected material applies to additive tubes, so a metal or plastic stroke
+smooth-unions into the sculpture, while subtract tubes carve the material
+already there. Editing any material value while a preset or Inherit surface is
+selected forks it into the Custom entry. The sculpt header's swatch and subtitle
+preview the selected material. The ring cursor shows the projected brush radius
+at the surface under the pointer, dims off the sculpture, and turns warm when
+the brush is subtracting. On touch devices, one finger follows the same
+sculpt-or-orbit rule, while two fingers orbit and pinch-zoom around the
+sculpture. Each press-drag-release is one undo step, however long the tube
+grows; Redo is cleared by the next new stroke. The shelf's Undo and Redo
+buttons mirror `Z` and `Shift+Z`.
 
 Large edits publish coarse-first. When the camera is settled and a local stamp
 would rebake at least 32,768 fine cells (roughly a 40 cm brush and up at the
@@ -838,8 +845,9 @@ The flight values are single-run measurements at the same starting pose.
 ## Limitations
 
 - Scene builds, camera planning and atlas packing run on the main thread.
-- The brush is a sphere with flat or smooth union/subtract: no box/capsule
-  brushes or clear-all yet. Undo is per stamp.
+- General editing brushes are spheres with flat or smooth union/subtract: no
+  box or curve brushes or clear-all yet. Sculpting uses a joined-capsule tube
+  stroke with one undo entry per gesture; other edit tools undo per stamp.
 - Live editing is available in `fbm_world`, `large_world`, `cake_world`, and
   `sculpt` with streaming enabled.
 - Changing the output resolution keeps the geometry but folds it into the new

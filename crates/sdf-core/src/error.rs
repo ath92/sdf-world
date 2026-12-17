@@ -9,6 +9,7 @@ use crate::math::Vec3;
 pub enum SceneError {
     NonFinite(&'static str),
     SphereRadius(f64),
+    CapsuleRadius(f64),
     BoxExtents(Vec3),
     BoxRounding(f64),
     Cylinder(f64, f64),
@@ -36,6 +37,7 @@ impl fmt::Display for SceneError {
         match self {
             Self::NonFinite(what) => write!(f, "{what} is not finite"),
             Self::SphereRadius(r) => write!(f, "sphere radius must be finite and > 0, got {r}"),
+            Self::CapsuleRadius(r) => write!(f, "capsule radius must be finite and > 0, got {r}"),
             Self::BoxExtents(e) => write!(f, "box half-extents must be finite and > 0, got {e:?}"),
             Self::BoxRounding(r) => write!(f, "box rounding must be finite and >= 0, got {r}"),
             Self::Cylinder(r, h) => {

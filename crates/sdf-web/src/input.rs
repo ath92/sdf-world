@@ -91,6 +91,9 @@ pub struct Input {
     brush_enabled: bool,
     sculpt_mode: bool,
     brush_presses: VecDeque<BrushPress>,
+    /// Ordered pointermove positions while a sculpt drag is active. The stroke
+    /// builder consumes every sample rather than only the frame's final cursor.
+    brush_samples: Vec<(f64, f64)>,
     started: bool,
     pointer_locked: bool,
     pointer_lock_error: bool,
@@ -142,6 +145,7 @@ impl Input {
         self.brush_enabled = enabled;
         if !enabled {
             self.brush_presses.clear();
+            self.brush_samples.clear();
             if matches!(
                 self.gesture,
                 Some(PointerGesture::Paint | PointerGesture::Sculpt)
@@ -180,6 +184,7 @@ impl Input {
 
     fn begin_pointer(&mut self, pointer: &PointerEvent) -> bool {
         self.shift_pressed_at = None;
+        self.brush_samples.clear();
         if !self.started {
             return false;
         }
@@ -308,6 +313,9 @@ impl Input {
         if self.pointer_id != Some(id) {
             return;
         }
+        if matches!(self.gesture, Some(PointerGesture::Sculpt)) && buttons & 1 != 0 {
+            self.brush_samples.push(position);
+        }
         // A chorded mouse release can arrive as pointermove.
         match self.gesture {
             Some(
@@ -356,7 +364,15 @@ impl Input {
     }
 
     fn release_pointer(&mut self, pointer: &PointerEvent) {
-        if matches!(self.gesture, Some(PointerGesture::TapOrSwivel { .. })) && pointer.button() == 0
+        if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
+            let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
+            if self.last_position != position {
+                self.brush_samples.push(position);
+                self.last_position = position;
+            }
+            self.cursor = Some(position);
+        } else if matches!(self.gesture, Some(PointerGesture::TapOrSwivel { .. }))
+            && pointer.button() == 0
         {
             let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
             self.swivel_pointer(position);
@@ -419,6 +435,7 @@ impl Input {
         self.two_finger_dx = 0.0;
         self.two_finger_dy = 0.0;
         self.brush_presses.clear();
+        self.brush_samples.clear();
         self.shift_pressed_at = None;
         self.look_dx = 0.0;
         self.look_dy = 0.0;
@@ -499,6 +516,7 @@ impl Input {
             slow: self.keys.contains("ControlLeft") || self.keys.contains("ControlRight"),
             viewport_height: self.viewport_height,
             brush_press: self.brush_presses.pop_front(),
+            brush_samples: std::mem::take(&mut self.brush_samples),
             brush_held: matches!(
                 self.gesture,
                 Some(PointerGesture::Paint | PointerGesture::Sculpt)
@@ -565,6 +583,8 @@ pub struct FrameInput {
     pub slow: bool,
     pub viewport_height: f64,
     pub brush_press: Option<BrushPress>,
+    /// Ordered pointer samples collected during this frame's sculpt drag.
+    pub brush_samples: Vec<(f64, f64)>,
     pub brush_held: Option<(f64, f64)>,
     /// Alt held in the sculpt workspace: flip the brush between add and subtract.
     pub invert: bool,
@@ -654,7 +674,28 @@ pub fn install(
             let Ok(pointer) = event.dyn_into::<PointerEvent>() else {
                 return;
             };
-            input.borrow_mut().move_pointer(
+            let mut state = input.borrow_mut();
+            // The browser can pack several physical samples into one pointermove.
+            // In the sculpt workspace those samples are the centerline of a drag,
+            // so preserve them instead of seeing only the frame's final point.
+            if state.sculpt_mode
+                && matches!(state.gesture, Some(PointerGesture::Sculpt))
+                && js_sys::Reflect::has(pointer.as_ref(), &JsValue::from_str("getCoalescedEvents"))
+                    .unwrap_or(false)
+            {
+                for value in PointerEvent::get_coalesced_events(&pointer).iter() {
+                    let Ok(sample) = value.dyn_into::<PointerEvent>() else {
+                        continue;
+                    };
+                    state.move_pointer(
+                        sample.pointer_id(),
+                        sample.buttons(),
+                        f64::from(sample.client_x()),
+                        f64::from(sample.client_y()),
+                    );
+                }
+            }
+            state.move_pointer(
                 pointer.pointer_id(),
                 pointer.buttons(),
                 pointer.client_x() as f64,

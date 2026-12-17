@@ -68,6 +68,7 @@ pub struct BrowserEditWorker {
 
 impl BrowserEditWorker {
     pub fn new(
+        url: &str,
         scene: SceneId,
         generated_base_len: usize,
         workers: usize,
@@ -80,7 +81,7 @@ impl BrowserEditWorker {
         let on_ready: Rc<dyn Fn()> = Rc::new(on_plan_ready);
         let mut slots: Vec<WorkerSlot> = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
-            let worker = match Worker::new_with_options("edit_worker.js", &options) {
+            let worker = match Worker::new_with_options(url, &options) {
                 Ok(worker) => worker,
                 Err(error) => {
                     for slot in &slots {
@@ -380,7 +381,8 @@ impl Drop for BrowserEditWorker {
 }
 
 /// The worker reconstructs the generated world once and receives only the
-/// authored sphere suffix and the current transaction's exact dirty cells.
+/// authored brush suffix (spheres or capsule tubes) and the current
+/// transaction's exact dirty cells.
 #[wasm_bindgen]
 pub struct BrowserPlanner {
     base: EditList,
@@ -470,16 +472,20 @@ fn encode_request(request: EditPlanRequest, generated: usize) -> Result<Vec<f64>
         suffix.len() as f64,
     ];
     for edit in suffix {
-        let (center, radius) =
-            sphere(&edit.node).ok_or("edit worker supports translated spheres")?;
-        data.extend([
-            f64::from(edit.op.kind()),
-            edit.op.blend(),
-            center.x,
-            center.y,
-            center.z,
-            radius,
-        ]);
+        data.extend([f64::from(edit.op.kind()), edit.op.blend()]);
+        if let Some((center, radius)) = sphere(&edit.node) {
+            data.push(0.0);
+            data.extend([center.x, center.y, center.z, radius]);
+        } else if let Some((radius, segments)) = tube(&edit.node) {
+            data.push(1.0);
+            data.push(radius);
+            data.push(segments.len() as f64);
+            for (a, b) in segments {
+                data.extend([a.x, a.y, a.z, b.x, b.y, b.z]);
+            }
+        } else {
+            return Err("edit worker supports translated spheres and capsule tubes");
+        }
     }
     data.push(match request.known {
         KnownOccupancy::Unknown => 0.0,
@@ -520,6 +526,36 @@ fn sphere(node: &Node) -> Option<(Vec3, f64)> {
     }
 }
 
+/// A capsule chain is the one non-sphere authored shape the worker needs: the
+/// sculpt tube. All capsules share the brush radius and their endpoints are
+/// already in world coordinates.
+fn tube(node: &Node) -> Option<(f64, Vec<(Vec3, Vec3)>)> {
+    let capsule = |node: &Node| match node {
+        Node::Primitive(Primitive::Capsule { a, b, radius }) => Some((*a, *b, *radius)),
+        _ => None,
+    };
+    match node {
+        Node::Primitive(Primitive::Capsule { .. }) => {
+            let (a, b, radius) = capsule(node)?;
+            Some((radius, vec![(a, b)]))
+        }
+        Node::Union(children) if !children.is_empty() => {
+            let mut radius = None;
+            let mut segments = Vec::with_capacity(children.len());
+            for child in children {
+                let (a, b, r) = capsule(child)?;
+                if radius.is_some_and(|known| known != r) {
+                    return None;
+                }
+                radius = Some(r);
+                segments.push((a, b));
+            }
+            radius.map(|radius| (radius, segments))
+        }
+        _ => None,
+    }
+}
+
 fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'static str> {
     let mut values = Words(values);
     let number = values.number()? as u64;
@@ -535,8 +571,6 @@ fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'
     for _ in 0..count {
         let kind = values.count()?;
         let k = values.number()?;
-        let center = values.vec3()?;
-        let radius = values.number()?;
         let op = match kind {
             0 => EditOp::Union,
             1 => EditOp::Subtract,
@@ -544,7 +578,33 @@ fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'
             4 => EditOp::SmoothSubtract { k },
             _ => return Err("unsupported brush operator"),
         };
-        list.push(op, Node::translate(center, Node::sphere(radius)));
+        let node = match values.count()? {
+            0 => {
+                let center = values.vec3()?;
+                let radius = values.number()?;
+                Node::translate(center, Node::sphere(radius))
+            }
+            1 => {
+                let radius = values.number()?;
+                let count = values.count()?;
+                let mut segments = Vec::with_capacity(count);
+                for _ in 0..count {
+                    segments.push((values.vec3()?, values.vec3()?));
+                }
+                if count == 1 {
+                    let (a, b) = segments[0];
+                    Node::capsule(a, b, radius)
+                } else {
+                    Node::union(
+                        segments
+                            .into_iter()
+                            .map(|(a, b)| Node::capsule(a, b, radius)),
+                    )
+                }
+            }
+            _ => return Err("unsupported edited shape"),
+        };
+        list.push(op, node);
     }
     let known = match values.number()? as u32 {
         0 => KnownOccupancy::Unknown,

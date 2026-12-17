@@ -822,6 +822,46 @@ impl Compiler {
                 let d = self.length3(q[0], q[1], q[2])?;
                 self.sub_const(d, radius)
             }
+            Primitive::Capsule { a, b, radius } => {
+                let ba = b - a;
+                let denom = ba.length_squared();
+                if denom <= 1e-24 {
+                    // Coincident endpoints are a sphere; avoid dividing by zero.
+                    let dx = self.sub_const(q[0], a.x)?;
+                    let dy = self.sub_const(q[1], a.y)?;
+                    let dz = self.sub_const(q[2], a.z)?;
+                    let d = self.length3(dx, dy, dz)?;
+                    return self.sub_const(d, radius);
+                }
+
+                // pa = q - a
+                let pa = [
+                    self.sub_const(q[0], a.x)?,
+                    self.sub_const(q[1], a.y)?,
+                    self.sub_const(q[2], a.z)?,
+                ];
+                // h = clamp(dot(pa, ba) / dot(ba, ba), 0, 1). dot3 consumes its
+                // operands, so give it copies while pa stays live.
+                let cx = self.builder.copy(pa[0])?;
+                let cy = self.builder.copy(pa[1])?;
+                let cz = self.builder.copy(pa[2])?;
+                let dot = self.dot3(cx, cy, cz, ba.x, ba.y, ba.z)?;
+                let inv = self.builder.const_reg(1.0 / denom)?;
+                let h = self.builder.binary(Op::Mul, dot, inv)?;
+                let h = self.clamp_const(h, 0.0, 1.0)?;
+
+                // q - (a + ba * h)
+                let mut off = [0u16; 3];
+                for axis in 0..3 {
+                    let c = self.builder.const_reg([ba.x, ba.y, ba.z][axis])?;
+                    let scaled = self.builder.emit(Op::Mul, h, c, 0)?;
+                    self.builder.free(c);
+                    off[axis] = self.builder.binary(Op::Sub, pa[axis], scaled)?;
+                }
+                self.builder.free(h);
+                let d = self.length3(off[0], off[1], off[2])?;
+                self.sub_const(d, radius)
+            }
             Primitive::RoundedBox {
                 half_extents,
                 rounding,

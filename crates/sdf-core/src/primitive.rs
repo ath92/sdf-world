@@ -271,6 +271,16 @@ pub enum Primitive {
     Sphere {
         radius: f64,
     },
+    /// A sphere of radius `radius` swept along the segment from `a` to `b`.
+    ///
+    /// A stroke built from joined capsules is a constant-radius tube. The
+    /// distance is exact, so segments can share endpoints without gaps or
+    /// overlap requirements; `a == b` is a sphere at that point.
+    Capsule {
+        a: Vec3,
+        b: Vec3,
+        radius: f64,
+    },
     RoundedBox {
         half_extents: Vec3,
         rounding: f64,
@@ -306,6 +316,11 @@ pub enum Primitive {
 impl Primitive {
     pub fn sphere(radius: f64) -> Self {
         Self::Sphere { radius }
+    }
+
+    /// A sphere of `radius` swept from `a` to `b` (a sphere when they coincide).
+    pub fn capsule(a: Vec3, b: Vec3, radius: f64) -> Self {
+        Self::Capsule { a, b, radius }
     }
 
     pub fn rounded_box(half_extents: Vec3, rounding: f64) -> Self {
@@ -350,6 +365,16 @@ impl Primitive {
     pub fn eval(&self, p: Vec3) -> f64 {
         match *self {
             Self::Sphere { radius } => p.length() - radius,
+            Self::Capsule { a, b, radius } => {
+                let ba = b - a;
+                let denom = ba.length_squared();
+                let h = if denom > 0.0 {
+                    ((p - a).dot(ba) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                (p - (a + ba * h)).length() - radius
+            }
             Self::RoundedBox {
                 half_extents,
                 rounding,
@@ -381,6 +406,7 @@ impl Primitive {
     pub fn aabb(&self) -> Aabb {
         match *self {
             Self::Sphere { radius } => Aabb::from_center_half(Vec3::ZERO, Vec3::splat(radius)),
+            Self::Capsule { a, b, radius } => Aabb::new(a.min(b), a.max(b)).expand(radius),
             Self::RoundedBox { half_extents, .. } => {
                 Aabb::from_center_half(Vec3::ZERO, half_extents)
             }
@@ -432,6 +458,14 @@ impl Primitive {
                 }
                 if radius <= 0.0 {
                     return Err(SceneError::SphereRadius(radius));
+                }
+            }
+            Self::Capsule { a, b, radius } => {
+                if !a.is_finite() || !b.is_finite() || !radius.is_finite() {
+                    return Err(SceneError::NonFinite("capsule endpoints or radius"));
+                }
+                if radius <= 0.0 {
+                    return Err(SceneError::CapsuleRadius(radius));
                 }
             }
             Self::RoundedBox {

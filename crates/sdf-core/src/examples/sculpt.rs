@@ -7,18 +7,19 @@
 use crate::{Aabb, CameraPose, MaterialRegion, Node, Vec3};
 
 pub const NAME: &str = "sculpt";
-pub const RADIUS: f64 = 1.2;
+pub const RADIUS: f64 = 2.4;
 // Level 0 spans the front of the sphere while the camera's focus bias points
 // the fine levels at the visible surface. The outer level still covers the
 // whole sculpture from the opening pose.
-pub const STREAM_BASE_EXTENT: f64 = 2.0;
+pub const STREAM_BASE_EXTENT: f64 = 4.0;
 pub const STREAM_LEVELS: u32 = 4;
 pub const FOCUS_BIAS: f64 = 0.75;
 pub const CLAY: u32 = 0xc6a588;
 
 pub const POSE: CameraPose = CameraPose {
     name: "sculpt_overview",
-    eye: Vec3::new(1.9, 1.1, 2.6),
+    // Scale the camera offset with the sphere radius to preserve its framing.
+    eye: Vec3::new(3.8, 2.2, 5.2),
     target: Vec3::ZERO,
 };
 

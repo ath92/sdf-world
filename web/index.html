@@ -129,7 +129,7 @@
           </div>
         </div>
         <label class="sculpt-field">
-          <span class="sculpt-label">Material <span class="sculpt-note">for + Add dabs</span></span>
+          <span class="sculpt-label">Material <span class="sculpt-note">for + Add strokes</span></span>
           <select id="sculpt-material" class="sculpt-select">
             <option value="0">Inherit surface</option>
             <option value="1">Brushed metal</option>
@@ -240,7 +240,7 @@
         const stamp = encodeURIComponent(version);
         const { default: init, start } = await import(`./pkg/sdf_web.js?v=${stamp}`);
         await init({ module_or_path: new URL(`./pkg/sdf_web_bg.wasm?v=${stamp}`, import.meta.url) });
-        await start();
+        await start(`./edit_worker.js?v=${stamp}`);
       } catch (error) {
         fail(error);
       }
