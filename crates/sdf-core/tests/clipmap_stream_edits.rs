@@ -11,11 +11,12 @@ use std::sync::Arc;
 use sdf_core::animation_workload::CapsuleSample;
 use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
-use sdf_core::clipmap_stream::{ClipmapStream, PlanBudget, StreamJob, StreamView};
+use sdf_core::clipmap_stream::{ClipmapStream, PlanBudget, StreamJob, StreamView, UNRESOLVED_SLOT};
 use sdf_core::platform::{Clock, Platform, SERIAL};
-use sdf_core::revision::{EditSession, RevisionRef, RevisionScope, SceneRevision};
+use sdf_core::revision::{ChangeKind, EditSession, RevisionRef, RevisionScope, SceneRevision};
 use sdf_core::{
-    BrickBake, BrickmapDomain, EditIndex, EditList, EditOp, Node, Vec3, active_edits, bake_brick,
+    BrickBake, BrickmapDomain, EditIndex, EditList, EditOp, Node, Vec3, Warp, active_edits,
+    bake_brick,
 };
 
 fn config(levels: u32, base_extent: f64) -> ClipmapConfig {
@@ -1053,4 +1054,130 @@ fn deformed_addition_planning_matches_with_an_external_worker() {
         external, serial,
         "the field-carrying external worker changed the schedule"
     );
+}
+
+#[test]
+fn deformation_batches_publish_coarse_first_when_enabled() {
+    let base = Node::sphere(2.0);
+    let clipmap_config = ClipmapConfig {
+        coverage: Coverage::RingRegions(1),
+        base_extent: 4.0,
+        levels: 3,
+        grid: BRICK_GRID,
+        focus_bias: 0.0,
+    };
+    let clipmap = Clipmap::around(clipmap_config, Vec3::ZERO).expect("clipmap");
+    let capacity = atlas_capacity(512);
+    let plan = ClipmapPlan::plan(&base, clipmap, capacity).expect("plan");
+    let mut stream = ClipmapStream::from_plan(&plan, capacity).expect("stream");
+    stream.set_revision(initial_revision(&base));
+    stream.seed_bounds().expect("seed bounds");
+
+    let mut session = EditSession::new(base.clone()).expect("session");
+    let base_state = session.deformation();
+    let warp1 =
+        Warp::grab(Vec3::new(0.0, 0.0, 1.0), 0.8, Vec3::new(0.2, 0.0, 0.0)).expect("first warp");
+    let warp2 =
+        Warp::grab(Vec3::new(0.5, 0.0, 1.0), 0.8, Vec3::new(-0.2, 0.0, 0.0)).expect("second warp");
+
+    assert!(session.set_deformation(base_state.preview(warp1)));
+    let first = session.freeze();
+    assert!(stream.queue_revision(first.clone()));
+    let focus = stream.clipmap().focus();
+    stream
+        .maybe_recenter(focus)
+        .expect("first field transaction");
+    let _ = drain(&mut stream, &first.scene, &first.list, &first.index, 4096);
+    assert!(stream.ready_to_publish());
+    stream.publish().expect("publish first field");
+
+    assert!(session.set_deformation(base_state.preview(warp2)));
+    let target = session.freeze();
+    assert_eq!(target.scope, RevisionScope::Batch);
+    assert!(
+        target
+            .changes
+            .iter()
+            .all(|change| change.kind == ChangeKind::Deform)
+    );
+    stream.set_progressive_deformation_min_cells(Some(1));
+    assert!(stream.queue_revision(target.clone()));
+    let focus = stream.clipmap().focus();
+    stream
+        .maybe_recenter(focus)
+        .expect("deformation preview batch");
+    let jobs = drain(
+        &mut stream,
+        &target.scene,
+        &target.list,
+        &target.index,
+        4096,
+    );
+    assert!(stream.ready_to_publish());
+    let published = stream.publish().expect("publish progressive deformation");
+    assert!(published.edited);
+    assert!(!jobs.is_empty(), "the deformation batch scheduled nothing");
+    assert!(
+        jobs.iter().all(|job| job.level > 0),
+        "the finest level should be deferred, scheduled {:?}",
+        jobs.iter()
+            .map(|job| (job.level, job.cell))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        stream
+            .published_cells(0)
+            .unwrap()
+            .contains(&UNRESOLVED_SLOT)
+    );
+    assert!(stream.stats().progressive_edits >= 1);
+    assert!(stream.stats().deferred_edit_cells > 0);
+    assert!(stream.has_unresolved_regions());
+    assert!(stream.has_deferred_camera_work(Vec3::ZERO));
+    stream.validate_published().unwrap();
+
+    for _ in 0..512 {
+        if !stream
+            .published_cells(0)
+            .unwrap()
+            .contains(&UNRESOLVED_SLOT)
+        {
+            break;
+        }
+        let _ = stream.update_camera(view(), Vec3::ZERO);
+        let _ = drain(
+            &mut stream,
+            &target.scene,
+            &target.list,
+            &target.index,
+            4096,
+        );
+        if stream.ready_to_publish() {
+            let publication = stream.publish().unwrap();
+            assert!(!publication.edited, "refill must keep the edit revision");
+        }
+    }
+    assert!(
+        !stream
+            .published_cells(0)
+            .unwrap()
+            .contains(&UNRESOLVED_SLOT),
+        "fine regions never refilled"
+    );
+    assert!(!stream.has_unresolved_regions());
+
+    let reference = ClipmapPlan::plan(&target.scene, stream.clipmap().clone(), capacity)
+        .expect("reference plan");
+    for (level, expected) in reference.levels.iter().enumerate() {
+        let cells = stream.published_cells(level).unwrap();
+        for (cell, (&actual, &want)) in cells.iter().zip(&expected.cells).enumerate() {
+            assert_ne!(actual, UNRESOLVED_SLOT, "level {level} cell {cell}");
+            assert_eq!(
+                actual == EMPTY_SLOT,
+                want == EMPTY_SLOT,
+                "level {level} cell {cell}"
+            );
+        }
+    }
+    stream.validate_published().unwrap();
 }

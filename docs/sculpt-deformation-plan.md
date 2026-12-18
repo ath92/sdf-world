@@ -30,6 +30,8 @@ Move existing geometry and its materials in Sculpt with Grab and Pinch/Expand. R
 - [x] Use GPU-baked per-brick sample extrema in the stored-sample append dominance proof. Extended clipmap brick metadata with exact sample min/max, added generation-gated nonblocking readback with one-time seeding for a scene's first field, and verified with unit, GPU and browser tests.
 - [x] Carry sparse deformation fields and recent-map stacks in the browser edit-worker protocol. Workers cache lattices by content fingerprint, wrap cached base and authored suffix nodes, and leave field-free caches untouched. A 512-target offload threshold keeps tiny edits local. Verified with the core field round trip, a field-carrying external-worker/serial planning parity test, and an end-to-end worker-on/off render comparison with zero differing pixels.
 - [x] Make the serial `sculpt_addition_bench.rs` mirror the browser's dominance proof by seeding CPU-evaluated per-brick sample extrema for bricks intersecting the deformation support, reporting setup time separately. The 18-Grab centre probe now reports 781 dirty bricks, 5 plan slices and 4.4–4.6 ms plan time instead of the continuous-fallback 3,812 and 19 slices; CPU sampling of the 5,801 bricks took about 1.55–1.65 s of setup.
+- [x] Extend coarse-first publication to deformation-only revisions with a dedicated 4,096-cell threshold (`perf_progressive_deformation_cells` override), keeping ordinary 25–30 cm pulls atomic. Same-build A/B reduced immediate edit latency and fine bakes substantially; a core test covers the all-deform Batch transition and fine-region refill. See the large-brush section for the full-convergence and slot-headroom limits.
+- [x] Throttle stale deformation preview revisions. The viewer now drops pointer samples while a preview revision or its unresolved fine regions are in flight, queues only the latest target when ready, and still commits on release (`perf_deform_preview_throttle=0` restores the previous pipeline). Same-build A/B: 80 cm/100 px accepted previews 6 → 2 and max edit latency 138 → 36 ms; a 1.5 s large drag accepted 31 → 9 previews and 188 → 38 ms; ordinary short 30 cm gestures were unchanged. Final converged render matched pixel-for-pixel.
 - [x] Add a `sculpt_stroke=spheres` diagnostic A/B switch for sculpt strokes (click and drag) and compare it with the default capsule tube in the addition benchmark. Sphere clicks reduce plan cells by about 11% after 18 Grabs but do not improve median latency; for this click-addition workload the capsule geometry is not the main cause of the slowdown.
 - [x] Verify native and Wasm builds, tests, browser visual changes, undo/redo, subsequent CSG, material, consolidation, streaming and input responsiveness. Update viewer documentation and record actual results here.
 - [x] Follow up on remaining bottlenecks, precision, memory use, GPU composition and worker support based on measurements. Leave reproducible next steps for anything outstanding.
@@ -40,6 +42,8 @@ Move existing geometry and its materials in Sculpt with Grab and Pinch/Expand. R
 - Scene wrapper is Node::Deform { field: std::sync::Arc<DeformField>, child: Box<Node> } at each affected operand root. Scene evaluation and `Node::trace_deformed` use the same inverse map; `Node::interval` uses `source_bounds`. GPU clipmap corpus unwraps it before tape compilation and maps p via a shared field record. Unsupported non-clipmap compilers must fail explicitly.
 - EditSession::deformation(&self) -> DeformationState, EditSession::set_deformation(&mut self, state: DeformationState) -> bool, DeformationState::appended(&self, warp: Warp) -> Self, preview(&self, warp: Warp) -> Self, consolidated(&self) -> Self, needs_consolidation(&self) -> bool. State is Clone, Debug. Start from the press state on every preview. Hold the tenth map analytic during a drag; on release the viewer commits the preview, adds the final warp, and folds every group's recent maps with `consolidated`, so every committed scene field has no recent maps. This keeps the global Lipschitz bound used by picking at the sampled-lattice level; the core's ten-map cap still applies to previews and other callers. `set_deformation` returns false without changing anything when the snapshot no longer covers the operand list; the viewer keeps undo/redo entries rather than queueing a mismatched revision. Queue session.freeze() as for tubes. Viewer stores before/after state in stroke undo/redo entries. No CSG handles or session.undo() for deformations. `Node::has_deformation` detects a field anywhere in a subtree, so nested wrappers cannot bypass static-base and field-ignorant cache gates; the clipmap tape compiler still supports only the operand-root wrapper and rejects a nested one explicitly. The browser worker wire now carries operand-root fields instead of rejecting the revision.
 - Clipmap sample bounds: `ClipmapStream::{slot_sample_bounds, sample_bounds_count, slot_generation, published_slot_tokens, apply_sample_bounds}`. Entries carry `(slot, generation, f32 min, f32 max)` and are widened by 1e-4 before use; stale generations and slots without continuous bounds are rejected. `ClipmapRenderer` seeds every published slot when a scene's corpus first contains a deformation, then queues edit/camera bakes while the field is present. The clipmap `BrickMeta` is now 48 bytes with `sample_min`/`sample_max` at byte offsets 32/36; the clipmap bake keeps its existing storage bindings and the separate brickmap metadata stays 32 bytes. Workers do not need the sample-bound table: the dominance proof and target selection finish on the main thread before cells are offloaded, and workers receive the exact fields and recent maps needed to rebuild occupancy, active lists and field bounds.
+- Coarse-first edits: `ClipmapStream::{set_progressive_edit_min_cells, set_progressive_deformation_min_cells}` and the matching `ClipmapRenderer` setters. The CSG threshold is 32,768 in Sculpt. The deformation threshold is 4,096 and applies to all-deform revisions (Local and Batch); the existing global threshold remains the fallback for local all-deform revisions when no deformation threshold is set. The viewer overrides via `perf_progressive_cells` and `perf_progressive_deformation_cells` (`perf_progressive=0` disables both).
+- Preview throttle: `ClipmapStream::pending_revision`, `queued_revisions`, `has_unresolved_regions`. With the default `perf_deform_preview_throttle` enabled, the viewer drops deformation pointer samples while a preview edit is pending, a revision is queued, or a regional level is unresolved, and queues only the latest target when ready. Release commits bypass the throttle. `perf_deform_preview_throttle=0` restores the earlier one-queued-preview behavior.
 - Edit-worker field wire: `BrowserEditWorker` sends `[Float64Array, Uint32Array]` to each worker. The Float64 request carries the field IDs and shape tags for cached base and authored suffix nodes (spheres, sphere chains and capsule tubes). The u32 payload carries the referenced lattice fingerprints, missing lattice words, and each field's raw fingerprint plus recent warp stack. `BrowserEditWorker` keeps the referenced lattice-ID set per worker and updates it only for field-bearing requests; the worker mirrors that cache and leaves it untouched for field-free requests. `ClipmapStream::set_edit_offload_min_cells(cells)` (default 0) keeps smaller edits on the caller; `BrowserEditWorker` sets it to 512 and keeps `MIN_CELLS_PER_WORKER = 256` shard granularity. Purely field-free requests still send the small 12-byte field header per shard.
 - Lead edits this checklist as work lands. Agents report tests, unresolved assumptions and remaining risks to the lead.
 
@@ -92,6 +96,8 @@ the current findings.
 - After adding the stroke-geometry A/B switch: the same-build 18-Grab addition run measured capsule 98.1 ms / 787.5 plan cells median versus sphere 100.4 ms / 697.5, with off-centre 7.45 vs 7.85 ms. At `perf_edit_ms=8`, capsules measured 40.55 ms and spheres 38.7 ms, both in 3 plan frames. Baseline worker clicks measured 19.25 ms capsules versus 20.0 ms spheres. A browser sphere-mode drag, undo and redo passed; the benchmark now asserts the active stroke geometry.
 - After wire-carrying field workers and the 512-target offload threshold: repeated field-worker runs measured the 18-Grab centre probe at 25.7–27.3 ms (off-centre 5.6–6.8 ms), with worker plans in the centre group; the worker baseline was 18.75–19.0 ms. Repeated workers-off deformed runs measured 71.6–99.6 ms centre, and the serial modes showed the largest run-to-run noise. The final four-mode run reported 18.75/22.2/25.7/84.2 ms for baseline, baseline-serial, deformed and deformed-serial. Worker-on and workers-off deformed final canvases matched pixel-for-pixel at 1280×720. A fieldless sphere-chain drag used eight worker shards and passed undo/redo. The core suite includes the new field-carrying external-worker/serial schedule parity test and the exact field transport and lattice-fingerprint tests.
 - The native `sculpt_addition_bench` now seeds CPU-evaluated sample extrema for the 5,801 deformation-support bricks it evaluates (1.55–1.65 s of benchmark setup, not plan time); its deformed centre probe reports 781 dirty bricks, 5 plan slices and 4.4–4.6 ms plan time, versus the old continuous-fallback 3,812 and 19 slices. Final checks: `cargo test --workspace` passed (118 sdf-core library tests and 18 `clipmap_stream_edits`, with one timing-gated GPU test ignored by its suite), `cargo check --workspace --all-targets` passed, and `cargo fmt --all -- --check` plus clippy for core/GPU and the wasm web crate were clean.
+- After coarse-first deformation previews: the dedicated deformation threshold and all-deform Batch path landed with `deformation_batches_publish_coarse_first_when_enabled`. Same-build A/B cut the last accepted 80 cm/100 px Clay revision from 180 to 111 ms and 40 cm/100 px Terracotta from 751 to 304 ms, while fine bakes fell from 17,215 to 8,333 and 11,056 to 6,147. Full convergence can still trail the atomic path because L0 is refilled regionally; see the large-brush section. A converged large-Grab browser image matched its atomic counterpart pixel-for-pixel. The deformation smoke and deformed addition benchmark passed (25.25 ms centre, 11,301.5 sample bounds). Full workspace tests passed (118 sdf-core library tests, 19 `clipmap_stream_edits`, one timing-gated GPU test ignored), and check/fmt/clippy were clean.
+- After preview throttling: same-build throttle A/B accepted 2 vs 6 previews for the 80 cm/100 px case, 3 vs 4 for Terracotta, and 9 vs 31 for a 1.5 s large drag, cutting max edit-to-submit from 138 to 36 ms, 466 to 351 ms, and 188 to 38 ms; ordinary 30 cm/40 px stayed at 2 previews and was unchanged. Press-to-last-fine improved from 849 to 826 ms, 1,133 to 963 ms, and 2,663 to 2,250 ms. The converged large-Grab image with the throttle on matched the throttled-off image at every pixel. The deformation smoke and deformed addition benchmark passed (27.75 ms centre / 5.75 ms off-centre, 16 worker plans, 11,166 median sample bounds). Final checks: 118 sdf-core library tests and 19 `clipmap_stream_edits` passed (one timing-gated GPU test ignored), with `cargo check --workspace --all-targets`, fmt and clippy clean.
 
 ## Continuous-drag latency
 
@@ -337,6 +343,85 @@ shards and passed undo/redo. Pure Grab/Pinch revisions still seed geometric
 edit boxes rather than target cells and remain serial; that path is listed
 under remaining follow-up.
 
+### Large-brush Grab latency, coarse-first previews, and preview throttling
+
+A Grab's inverse map must stay smooth, so `grab_drag` widens the effective brush
+radius as the pull grows (up to 2× at `MAX_GRAB_FRACTION = 0.5`); support
+volume can grow by up to 8×. A 0.8 m Clay brush measured an effective radius of
+about 174 px at a 100 px pull and about 244 px at 140 px. The radius growth is
+why dragging farther is disproportionately expensive.
+
+Deformation revisions have no CSG dominance proof. The stream projects the full
+support box through every clipmap level and cannot use the edit-worker target
+path, which plans proof-seeded cells. A first preview for the 0.8 m Clay brush
+queued about 24.5k cells; at a 140 px pull the attempted dirty count was 70,182
+against 50,592 free slots and the edit failed. With the progressive threshold
+below, the same failure point still needed 61,017 against 57,626 free.
+
+Before throttling, every pointer sample during a drag could also create
+another full-support preview revision. On a 60 cm/100 px Clay pull dragged over
+1.5 s, the atomic path accepted 30 previews; frame pacing stayed normal while
+the stream took about 2.08 s from press to its last fine work. That is the
+observed "smooth frames, delayed edit" behaviour.
+
+Coarse-first publication now covers all-deformation revisions. The new
+`set_progressive_deformation_min_cells` setting allows all-deform Local and
+Batch revisions to publish their coarse levels while leaving L0 unresolved; the
+browser sets 4,096 and leaves the existing 32,768 CSG threshold unchanged. The
+deformation threshold is independent of the global progressive setting, so
+ordinary 25–30 cm pulls, including a 40 px pull, stay atomic. Fine L0 cells are
+then refilled by the ordinary region scheduler from the current published
+revision.
+
+Same-build A/B before preview throttling (release Wasm, Chrome 159, 1280×720;
+8-step 32 ms drags unless noted; atomic = `perf_progressive=0`):
+
+| Case | Last accepted revision, edit-to-submit | Baked bricks (observed) | Press to last fine stream work |
+| --- | ---: | ---: | ---: |
+| 80 cm/100 px Clay, atomic | 180 ms | 17,215 | 539 ms |
+| 80 cm/100 px Clay, coarse-first | 111 ms | 8,333 | 777 ms |
+| 40 cm/100 px Terracotta, atomic | 751 ms | 11,056 | 1,129 ms |
+| 40 cm/100 px Terracotta, coarse-first | 304 ms | 6,147 | 810 ms |
+| 30 cm/40 px Clay, atomic / coarse-first | 5.7 / 6.2 ms | 1,664 / 1,664 | 129 / 116 ms |
+| 60 cm/100 px Clay, 1.5 s drag, atomic | 268 ms | — | 2,079 ms |
+| 60 cm/100 px Clay, 1.5 s drag, coarse-first | 110 ms | — | 2,325 ms |
+
+The coarse-first path cuts immediate edit latency and fine-level rebake work,
+most clearly on the heavier authored example. It defers L0 to the region
+scheduler, so full-resolution convergence does not necessarily improve and was
+slower on the Clay cases above. A browser probe that waited for convergence
+produced pixel-identical final clay images for the progressive and atomic runs,
+so the remaining cost is time, not missing detail. A large 80 cm pull can still
+exceed the Clay atlas slot headroom (61,017 needed versus 57,626 free after
+progressive).
+
+The viewer now throttles deformation previews by default. While a preview
+revision is still in flight or its published fine regions are unresolved,
+pointer samples only update the target and are not queued. When the renderer is
+ready, the latest target is queued; releasing the pointer still queues the
+final commit immediately. `perf_deform_preview_throttle=0` restores the previous
+one-queued-preview pipeline.
+
+Same-build throttle A/B (coarse-first on both sides; off = previous
+one-queued pipeline, on = current default):
+
+| Case | Accepted revisions (off/on) | Max edit-to-submit (off/on) | Baked bricks (off/on) | Press to last fine work (off/on) |
+| --- | ---: | ---: | ---: | ---: |
+| 80 cm/100 px Clay | 6 / 2 | 138 / 36 ms | 7,487 / 6,871 | 849 / 826 ms |
+| 40 cm/100 px Terracotta | 4 / 3 | 467 / 351 ms | 6,147 / 5,078 | 1,133 / 963 ms |
+| 60 cm/100 px Clay, 1.5 s drag | 31 / 9 | 188 / 38 ms | 28,476 / 19,284 | 2,663 / 2,250 ms |
+| 30 cm/40 px Clay | 2 / 2 | 22.8 / 21.7 ms | 1,664 / 1,664 | 117 / 132 ms |
+
+The throttle drops stale pointer samples and cuts accepted preview revisions
+and fine work on the large cases; ordinary short 30 cm gestures were unchanged. Full
+convergence from press still includes the final fine refill and improved less.
+If total convergence is still the priority, the next levers are holding L0
+refill until release or suppressing previews for the largest supports, both
+trading more live feedback. The 80 cm/140 px slot-headroom failure remains. The
+deformation smoke and deformed addition benchmark passed with the threshold and
+throttle (latest deformed benchmark 27.75 ms centre / 5.75 ms off-centre, 16
+worker plans, median sample bounds 11,166).
+
 ### Sphere versus capsule strokes
 
 `?sculpt_stroke=spheres` (and the addition benchmark's
@@ -387,12 +472,8 @@ node scripts/sculpt_addition_bench.mjs --url http://127.0.0.1:8090/ \
 ## Remaining follow-up
 
 - **Coincident capsule interval.** For a zero-length capsule (`a == b`), the tape compiler already emits the sphere instruction sequence, but `primitive_interval` still uses the general capsule box bound. That lower bound is a radius looser than the exact sphere interval and costs the click addition benchmark about 11% more plan cells than the temporary sphere-geometry switch. Special-case `a == b` to the sphere interval and re-run the addition benchmark; this should recover the cells while keeping the default capsule tube.
-- **Preview rebake cost on heavy examples.** The next interaction win is not
-  more CPU budget: it is avoiding a full multiple-level brick rebake for every
-  pointer sample on complex sculptures. A lower-detail preview during a drag,
-  a cheaper GPU field application, or otherwise limiting stale preview work
-  are the plausible directions. Verify with a continuous drag, not only
-  isolated strokes, and include whether the GPU presentation queue was busy.
+- **Preview rebake cost and total convergence.** Coarse-first previews and the default preview throttle now reduce repeated fine-level rebakes, accepted preview revisions, and immediate edit latency (see the large-brush section). Full-resolution convergence is still dominated by the final/regional fine refill; a 60 cm/100 px 1.5 s drag took about 2.25 s from press to final fine work. If that tail becomes the priority, holding L0 refill until release or suppressing previews for the largest supports would trade more live feedback.
+- **Large-pull slot headroom.** An 80 cm brush with a 140 px pull needs about 61k dirty bricks after coarse-first deferral against about 57.6k free slots on the 320³ Clay atlas and is rejected; the even larger 180 px pull needs about 80k. Raising the atlas capacity, improving deformation cell pruning, or limiting the effective pull would address this; coarse-first publication reduces repeated work but does not increase slot capacity.
 - **Box-seeded deformation revisions.** Field transport closes the worker gap for proof-seeded local edits, but a revision that changes a deformation map still seeds geometric edit boxes rather than target cells. Those revisions remain on the serial path. Extending the worker request to accept box work (or turning a bounded subset into target cells) would let live Grab/Pinch previews and releases use the pool too; keep the current serial fallback and verify field identity and recent-map parity.
 - **Worker field latency and offload threshold.** The field-worker centre probe now measures 25.7–27.3 ms versus 18.75–19.0 ms with the undeformed worker baseline; the remaining difference is the larger field-affected target and active-list work, not the serial planner. The 512-target offload threshold keeps small additions on the main thread (off-centre 5.6–6.8 ms); re-evaluate it and `perf_edit_ms` if click latency below or above the threshold regresses. Profile `edit-worker-submit` `fieldBytes`/`fields`/`lattices` before changing the wire again.
 - **Long-session memory.** The browser runs cover 30 gestures, history sharing and undo. They do not measure browser heap, Wasm memory or GPU buffer growth over hundreds of gestures. A sparse brick holds 49,152 bytes of samples, and undo snapshots retain old allocations; edit workers also retain their referenced lattice set and Wasm heaps. A long-session probe should record all of those together with published upload bytes before setting a memory budget.

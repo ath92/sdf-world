@@ -169,6 +169,12 @@ impl SculptStrokeGeometry {
 /// One eighth of the 64³ level keeps ordinary 25–30 cm brushes atomic and
 /// targets the larger brushes whose fine bake dominates the frame.
 const SCULPT_PROGRESSIVE_EDIT_MIN_CELLS: usize = 32_768;
+/// Deformation previews replace the previous preview, so their fine-level bake
+/// is repeated for every pointer sample. The resolved fine-cell count for an
+/// ordinary 25–30 cm Grab (including a 40 px pull) stays below this value,
+/// while larger brushes defer the finest level and publish their coarse
+/// approximation first. Override with `perf_progressive_deformation_cells=N`.
+const SCULPT_DEFORMATION_PROGRESSIVE_EDIT_MIN_CELLS: usize = 4_096;
 /// The wider opening views of the examples need a larger near level to
 /// include details near both the top and the base.
 const SCULPT_EXAMPLE_STREAM_BASE_EXTENT: f64 = 3.2 * SCULPT_EXAMPLE_SCALE;
@@ -625,6 +631,9 @@ struct App {
     /// The active tube stroke, if the pointer owns one.
     sculpt_current: Option<ActiveSculptStroke>,
     sculpt_deformation: Option<ActiveDeformation>,
+    /// Drop pointer samples while a deformation preview or its fine refill is
+    /// still in flight. A release commit always bypasses this throttle.
+    deform_preview_throttle: bool,
     sculpt_events: VecDeque<SculptEvent>,
     sculpt_history_actions: VecDeque<SculptHistoryAction>,
     sculpt_strokes: Vec<SculptStroke>,
@@ -775,6 +784,8 @@ impl App {
             next_sculpt_stroke: 1,
             sculpt_current: None,
             sculpt_deformation: None,
+            deform_preview_throttle: input::query_param("perf_deform_preview_throttle").as_deref()
+                != Some("0"),
             sculpt_events: VecDeque::new(),
             sculpt_history_actions: VecDeque::new(),
             sculpt_strokes: Vec::new(),
@@ -2205,9 +2216,13 @@ impl App {
         true
     }
 
-    /// Advance the active drag towards its latest target. Keep at most one
-    /// preview waiting behind the in-flight revision. A release bypasses this
-    /// preview limit and is retried until the final position can be queued.
+    /// Advance the active drag towards its latest target. By default pointer
+    /// samples are dropped while a preview revision is still in flight or its
+    /// published fine regions are still refilling, so only the latest target
+    /// is queued when the renderer is ready. A release always bypasses this
+    /// throttle and is retried until the final position can be queued. With
+    /// `perf_deform_preview_throttle=0` the older one-queued-preview behavior
+    /// is restored.
     fn preview_deformation(&mut self) -> bool {
         let Some(active) = self.sculpt_deformation.as_ref() else {
             return false;
@@ -2220,14 +2235,16 @@ impl App {
         if warp == active.last_warp && !commit {
             return true;
         }
-        if !self.can_queue_sculpt_edit()
-            || (!active.released
-                && self
-                    .renderer
-                    .as_ref()
-                    .and_then(ClipmapRenderer::stream)
-                    .is_some_and(|stream| stream.queued_revisions() > 0))
-        {
+        let blocked = self
+            .renderer
+            .as_ref()
+            .and_then(ClipmapRenderer::stream)
+            .is_some_and(|stream| {
+                stream.queued_revisions() > 0
+                    || (self.deform_preview_throttle
+                        && (stream.pending_revision().is_some() || stream.has_unresolved_regions()))
+            });
+        if !self.can_queue_sculpt_edit() || (!active.released && blocked) {
             return false;
         }
         let perf_start = self.perf.as_ref().map(Perf::now);
@@ -3336,11 +3353,18 @@ impl App {
             renderer.set_focus_bias(SCULPT_FOCUS_BIAS);
             renderer.set_studio_background(true);
             if input::query_param("perf_progressive").as_deref() != Some("0") {
-                let minimum = input::query_param("perf_progressive_cells")
+                let edit_override = input::query_param("perf_progressive_cells")
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|cells| *cells > 0);
+                let minimum = edit_override.unwrap_or(SCULPT_PROGRESSIVE_EDIT_MIN_CELLS);
+                let deformation_override = input::query_param("perf_progressive_deformation_cells")
                     .and_then(|value| value.parse::<usize>().ok())
                     .filter(|cells| *cells > 0)
-                    .unwrap_or(SCULPT_PROGRESSIVE_EDIT_MIN_CELLS);
+                    .or(edit_override);
+                let deformation_minimum =
+                    deformation_override.unwrap_or(SCULPT_DEFORMATION_PROGRESSIVE_EDIT_MIN_CELLS);
                 renderer.set_progressive_edit_min_cells(Some(minimum));
+                renderer.set_progressive_deformation_min_cells(Some(deformation_minimum));
             }
         }
         renderer.set_stream_plan_budget_ms(

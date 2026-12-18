@@ -121,8 +121,10 @@ Useful for sharing a view and for captures:
 &perf_edit_worker=0    disable the default edit-planning worker for comparison
 &perf_edit_workers=N   override the edit-planner pool size (default: Sculpt adapts to CPU count)
 &perf_edit_priority=1 try publishing edits on resident coverage before camera moves
-&perf_progressive=0 disable coarse-first local edit publication in Sculpt
-&perf_progressive_cells=N override the fine-cell threshold for coarse-first Sculpt edits
+&perf_progressive=0 disable coarse-first edit publication in Sculpt
+&perf_progressive_cells=N override the CSG fine-cell threshold for coarse-first Sculpt edits
+&perf_progressive_deformation_cells=N override the deformation fine-cell threshold (default 4096)
+&perf_deform_preview_throttle=0 disable dropping stale deformation previews during a drag
 &perf_gpu=1        collect GPU trace-pass timestamps with perf=1 when supported
 &perf_turn_scale=0 keep the selected resolution throughout a fast turn
 &perf_frame_queue=0 disable the WebGPU frame queue limit for comparison
@@ -270,7 +272,8 @@ map still seed geometric edit boxes and remain on the serial path. A
 foreground preview plans up to a larger edit cell budget while the edit
 deadline bounds CPU time, so typical brush previews publish without waiting for
 several camera-streaming steps. Very large brushes on heavy authored scenes
-still rebake many bricks and can trail the cursor until the GPU catches up.
+still rebake many bricks; coarse-first publication now shows their coarse
+shape first and fills the fine detail afterward.
 Each completed deformation folds its remaining recent maps into the sampled
 displacement lattice, which keeps the next cursor raycast's marching bound
 small. Smooth additions placed over a deformation use the exact per-brick
@@ -290,13 +293,26 @@ deformation plan.
 
 Large edits publish coarse-first. When the camera is settled and a local stamp
 would rebake at least 32,768 fine cells (roughly a 40 cm brush and up at the
-Clay Sphere opening view), the transaction updates the fallback levels and immediately
-publishes them while
-marking the affected L0 cells unresolved. The tracer shows the new edit through
-L1 at once, and the ordinary region scheduler refills L0 while you keep
-sculpting. Time to first visible feedback drops; full-resolution convergence
-takes a little longer. Use `perf_progressive=0` to compare with the atomic
-path, or `perf_progressive_cells=N` to move the threshold.
+Clay Sphere opening view), the transaction updates the fallback levels and
+immediately publishes them while marking the affected L0 cells unresolved.
+The tracer shows the new edit through L1 at once, and the ordinary region
+scheduler refills L0 while you keep sculpting. Time to first visible feedback
+drops; full-resolution convergence can take longer than an atomic rebake,
+especially when a long drag leaves fine regions across the swept path.
+
+Deformation-only revisions use a separate 4,096-cell threshold. A
+Grab/Pinch/Expand drag generates successive full-support previews, so large
+brushes update the fallback levels for each accepted preview and let L0 refill
+through the region scheduler instead of rebaking L0 for every pointer sample.
+By default, pointer samples are dropped while a preview or its unresolved L0
+regions are still in flight; only the latest target is queued when the renderer
+is ready, while releasing the pointer still queues the final edit. Ordinary
+25–30 cm pulls, including a 40 px pull, stay atomic. Use
+`perf_progressive=0` to compare with the atomic path,
+`perf_progressive_cells=N` to move the CSG threshold,
+`perf_progressive_deformation_cells=N` to move the deformation threshold, and
+`perf_deform_preview_throttle=0` to restore the previous one-queued-preview
+pipeline.
 
 ## Three Uprights
 
@@ -945,6 +961,10 @@ The flight values are single-run measurements at the same starting pose.
   The first edit that introduces a field, or follows a long field-free period,
   may plan from conservative bounds until the asynchronous sample-bound
   readback completes.
+- Large Grab pulls can still exceed the sculpt slot budget. On the 320³ clay
+  atlas an 80 cm brush pulled about 140 px attempted roughly 70k dirty bricks
+  against about 57k free and was rejected/rebased; coarse-first publication
+  reduces the repeated rebake cost but does not increase slot capacity.
 - Changing the output resolution keeps the geometry but folds it into the new
   base, which clears the undo history (the HUD labels those edits as baked).
 - Teacher/brickmap debug backends and snapshot capture remain native-only.

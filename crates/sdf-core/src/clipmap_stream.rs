@@ -1155,6 +1155,11 @@ pub struct ClipmapStream {
     /// cells would have to be rebaked. The normal region scheduler refills
     /// them while the coarse levels keep the new edit visible.
     progressive_edit_min_cells: Option<usize>,
+    /// Separate threshold for deformation-only revisions. Deformation previews
+    /// are repeated for the same support, so a lower threshold avoids rebaking
+    /// the fine level for every pointer sample. `None` keeps non-local
+    /// deformation batches atomic.
+    progressive_deformation_min_cells: Option<usize>,
     edit_region_bounds: Option<Aabb>,
     camera_yielded_for_edit: bool,
     /// An edit deferred camera work; the next oversized combined request gives
@@ -1280,6 +1285,7 @@ impl ClipmapStream {
             prefer_edits_on_published_stack: false,
             prioritize_edit_regions: false,
             progressive_edit_min_cells: None,
+            progressive_deformation_min_cells: None,
             edit_region_bounds: None,
             camera_yielded_for_edit: false,
             camera_deferred: false,
@@ -1387,6 +1393,15 @@ impl ClipmapStream {
     /// Includes a parked camera transaction waiting for the next update step.
     pub fn has_pending_work(&self) -> bool {
         self.pending.is_some() || self.parked_camera.is_some()
+    }
+
+    /// True while any regional level still has unresolved cells waiting for
+    /// the ordinary region scheduler. A progressive edit can leave fine holes
+    /// after its revision has already been published.
+    pub fn has_unresolved_regions(&self) -> bool {
+        self.missing_regions
+            .iter()
+            .any(|regions| !regions.is_empty())
     }
 
     /// Entering cells still unplanned in a parked camera transaction.
@@ -1837,6 +1852,16 @@ impl ClipmapStream {
     /// refills the fine cells. `None` keeps the fully atomic path.
     pub fn set_progressive_edit_min_cells(&mut self, min_cells: Option<usize>) {
         self.progressive_edit_min_cells = min_cells.map(|cells| cells.max(1));
+    }
+
+    /// Lower-detail preview threshold for revisions whose changes are all
+    /// deformations. Such revisions can span several regions (a preview
+    /// replacing the previous preview) and would otherwise rebake the finest
+    /// level for every pointer sample. When set, both local and batch
+    /// deformation revisions may publish coarse-first using this threshold.
+    /// Without it, batch deformation revisions stay atomic.
+    pub fn set_progressive_deformation_min_cells(&mut self, min_cells: Option<usize>) {
+        self.progressive_deformation_min_cells = min_cells.map(|cells| cells.max(1));
     }
 
     /// Begin the oldest covered edit after a camera publication has freed
@@ -2973,13 +2998,30 @@ impl ClipmapStream {
                 stats.dirty_edit_cells = dirty;
                 stats.conservative = mutation.scope == RevisionScope::Conservative;
                 let mut deferred_edit_cells = 0usize;
-                if let Some(min_cells) = self.progressive_edit_min_cells {
+                let all_deform = !mutation.changes.is_empty()
+                    && mutation
+                        .changes
+                        .iter()
+                        .all(|change| change.kind == ChangeKind::Deform);
+                let progressive_scope = update.scope == RevisionScope::Local
+                    || (all_deform && update.scope == RevisionScope::Batch);
+                let progressive_min = if all_deform {
+                    self.progressive_deformation_min_cells.or_else(|| {
+                        (update.scope == RevisionScope::Local)
+                            .then_some(self.progressive_edit_min_cells)
+                            .flatten()
+                    })
+                } else if update.scope == RevisionScope::Local {
+                    self.progressive_edit_min_cells
+                } else {
+                    None
+                };
+                if let (Some(min_cells), true) = (progressive_min, progressive_scope) {
                     let camera_idle = deltas.iter().all(|delta| *delta == [0, 0, 0]);
                     let coarse_updated = update.levels.len() > 1
                         && (!update.levels[1].direct_cells.is_empty()
                             || !update.levels[1].edit_boxes.is_empty());
-                    if update.scope == RevisionScope::Local
-                        && self.region_levels() > 0
+                    if self.region_levels() > 0
                         && update.levels.len() > 1
                         && camera_idle
                         && update.levels[0].camera_scan.is_none()

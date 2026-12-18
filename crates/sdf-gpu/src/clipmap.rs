@@ -2149,6 +2149,14 @@ impl ClipmapRenderer {
         }
     }
 
+    /// Coarse-first publication threshold for deformation-only revisions.
+    /// See [`ClipmapStream::set_progressive_deformation_min_cells`].
+    pub fn set_progressive_deformation_min_cells(&mut self, min_cells: Option<usize>) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_progressive_deformation_min_cells(min_cells);
+        }
+    }
+
     /// Use a neutral studio sweep behind the scene instead of the daylight sky.
     pub fn set_studio_background(&mut self, enabled: bool) {
         self.studio_background = enabled;
