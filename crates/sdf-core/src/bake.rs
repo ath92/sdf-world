@@ -475,7 +475,7 @@ fn requires_interval_only(node: &Node) -> bool {
     match node {
         Node::Primitive(crate::Primitive::SampledField(field)) => field.has_multiple_levels(),
         Node::Primitive(_) => false,
-        Node::Repeat { .. } | Node::RepeatMod { .. } => true,
+        Node::Deform { .. } | Node::Repeat { .. } | Node::RepeatMod { .. } => true,
         Node::Transform { child, .. }
         | Node::ScaleExact { child, .. }
         | Node::Offset { child, .. }

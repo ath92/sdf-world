@@ -884,3 +884,173 @@ fn an_offset_scaled_union_reaches_empty_blocks_outside_its_edit_box() {
     apply_revision(&mut stream, &removed, 512);
     assert_matches_fresh(&stream, &base, 1, base_extent);
 }
+
+#[test]
+fn deformation_moves_the_surface_into_empty_cells_and_undo_restores_it() {
+    let base = Node::sphere(0.8);
+    let mut stream = stream_at(&base, Vec3::ZERO, 1, 4.0);
+    let mut session = EditSession::new(base.clone()).unwrap();
+    let initial = session.deformation();
+    let delta = Vec3::Z * 0.15;
+    let target = Vec3::Z * 0.95;
+    let warp = sdf_core::Warp::grab(target, 0.60, delta).unwrap();
+    session.set_deformation(initial.appended(warp));
+    let revision = session.freeze();
+    let jobs = apply_revision(&mut stream, &revision, 64);
+    assert!(!jobs.is_empty());
+    assert!(
+        jobs.len() < 5000,
+        "a local warp should not rebake the whole sphere"
+    );
+    let domain = stream.clipmap().level(0).unwrap().domain().unwrap();
+    assert!(
+        jobs.iter()
+            .any(|&(level, cell)| level == 0 && domain.brick_aabb(cell).contains(target))
+    );
+    assert_matches_fresh(&stream, &revision.scene, 1, 4.0);
+    session.set_deformation(initial);
+    let undo = session.freeze();
+    apply_revision(&mut stream, &undo, 64);
+    assert_matches_fresh(&stream, &base, 1, 4.0);
+}
+
+#[test]
+fn sample_bounds_are_generation_gated_and_cleared_by_abort() {
+    let scene = Node::sphere(4.0);
+    let mut stream = stream_at(&scene, Vec3::ZERO, 2, 16.0);
+    assert_eq!(stream.sample_bounds_count(), 0);
+
+    let mut session = EditSession::new(scene.clone()).expect("session");
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(4.0, 0.0, 0.0), Node::sphere(0.5)),
+    );
+    let revision = session.freeze();
+    assert!(stream.queue_revision(revision.clone()));
+    let focus = stream.clipmap().focus();
+    stream.maybe_recenter(focus).expect("edit transaction");
+    let jobs = drain(
+        &mut stream,
+        &revision.scene,
+        &revision.list,
+        &revision.index,
+        256,
+    );
+    assert!(!jobs.is_empty(), "the edit scheduled no bricks");
+    let slot = jobs[0].slot;
+    let generation = stream.slot_generation(slot).expect("slot token");
+    assert!(
+        generation > 0,
+        "a new allocation must advance the generation"
+    );
+    assert_eq!(
+        stream.apply_sample_bounds(&[(slot, generation - 1, 0.1, 0.2)]),
+        0,
+        "a stale generation must not install bounds"
+    );
+    assert_eq!(stream.slot_sample_bounds(slot), None);
+    assert_eq!(
+        stream.apply_sample_bounds(&[(slot, generation, 0.1, 0.2)]),
+        1
+    );
+    let (lo, hi) = stream.slot_sample_bounds(slot).expect("installed bounds");
+    assert!((lo - (0.1 - 1e-4)).abs() < 1e-6);
+    assert!((hi - (0.2 + 1e-4)).abs() < 1e-6);
+
+    let reclaimed = stream.abort_pending("sample bounds test");
+    assert!(reclaimed > 0);
+    assert_eq!(stream.slot_sample_bounds(slot), None);
+    assert!(stream.slot_generation(slot).unwrap() > generation);
+    assert_eq!(
+        stream.apply_sample_bounds(&[(slot, generation, 0.1, 0.2)]),
+        0
+    );
+}
+
+#[test]
+fn deformed_addition_planning_matches_with_an_external_worker() {
+    let base = Node::sphere(4.0);
+    let mut session = EditSession::new(base.clone()).expect("session");
+    let warp = sdf_core::Warp::grab(Vec3::new(0.0, 0.0, 4.0), 1.5, Vec3::new(0.0, 0.0, 0.15))
+        .expect("grab warp");
+    let mut state = session.deformation();
+    for _ in 0..10 {
+        state = state.appended(warp);
+    }
+    state = state.preview(warp);
+    assert!(session.set_deformation(state));
+    let before = session.freeze();
+    let hit = before
+        .scene
+        .trace_deformed(&sdf_core::Ray::new(
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        ))
+        .expect("probe ray hit")
+        .1;
+    session.add(
+        EditOp::SmoothUnion { k: 0.05 },
+        Node::translate(hit, Node::sphere(0.2)),
+    );
+    let target = session.freeze();
+    assert!(
+        target.list.has_deformation(),
+        "fixture must carry deformation fields"
+    );
+
+    type Schedule = Vec<(u32, u32, Vec<u32>)>;
+    let schedule = |external: bool| -> Schedule {
+        let mut stream = stream_at(&base, Vec3::ZERO, 2, 16.0);
+        apply_revision(&mut stream, &before, 512);
+        assert!(stream.queue_revision(target.clone()));
+        let focus = stream.clipmap().focus();
+        stream.maybe_recenter(focus).expect("edit transaction");
+        if external {
+            stream.set_external_edit_planning(true);
+            let request = stream.take_edit_plan_request().expect("worker request");
+            assert!(stream.waiting_for_edit_plan());
+            let mut worker = sdf_core::clipmap_stream::edit_planning::EditPlanner::default();
+            let bricks = worker.plan(request).expect("worker plan");
+            assert!(stream.complete_edit_plan(target.number, bricks));
+            assert!(!stream.waiting_for_edit_plan());
+            stream.set_external_edit_planning(false);
+        }
+        let mut jobs = Vec::new();
+        for _ in 0..100_000 {
+            if stream.ready_to_publish() {
+                break;
+            }
+            let batch = stream
+                .plan_pending_with_budget(
+                    &target.scene,
+                    &target.list,
+                    &target.index,
+                    view(),
+                    PlanBudget::EditWork {
+                        cells: 8192,
+                        deadline: None,
+                    },
+                    None,
+                )
+                .expect("plan pending");
+            stream.acknowledge(&batch).expect("acknowledge");
+            jobs.extend(batch);
+        }
+        assert!(stream.ready_to_publish(), "deformed edit never drained");
+        stream.publish().expect("publish");
+        let mut scheduled: Schedule = jobs
+            .into_iter()
+            .map(|job| (job.level, job.cell, job.active))
+            .collect();
+        scheduled.sort_unstable();
+        scheduled
+    };
+
+    let serial = schedule(false);
+    let external = schedule(true);
+    assert!(!serial.is_empty(), "the deformation edit dirtied nothing");
+    assert_eq!(
+        external, serial,
+        "the field-carrying external worker changed the schedule"
+    );
+}

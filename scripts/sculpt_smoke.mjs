@@ -1,0 +1,150 @@
+// Run through web_smoke.mjs with --sculpt-deform and ?scene=sculpt&perf=1.
+// Exercise actual browser pointer gestures, including a tenth-stroke preview.
+import { writeFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+
+export async function sculptSmoke({ send, waitFor, state, width, height, out, args, exceptions, consoleLines }) {
+  const evaluate = async expression => {
+    const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, returnByValue: true });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description);
+    return result.value;
+  };
+  const button = id => evaluate(`document.getElementById('sculpt-${id}').click()`);
+  const set = (id, value, event) => evaluate(`(() => {
+    const e = document.getElementById('sculpt-${id}');
+    e.value = '${value}';
+    e.dispatchEvent(new Event('${event}', { bubbles: true }));
+  })()`);
+  const x = Math.round(width / 2), y = Math.round(height / 2);
+  const rest = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const mouse = (type, dx, dy = 0, held = false) => send('Input.dispatchMouseEvent', {
+    type, x: x + dx, y: y + dy, button: type === 'mouseMoved' && !held ? 'none' : 'left',
+    buttons: held ? 1 : 0, clickCount: type === 'mouseMoved' ? 0 : 1,
+  });
+  const key = (code, value, modifiers = 0) => send('Input.dispatchKeyEvent', {
+    type: 'keyDown', code, key: value, modifiers,
+  }).then(() => send('Input.dispatchKeyEvent', { type: 'keyUp', code, key: value, modifiers }));
+  const drag = async (dx, dy = 0, preview = false) => {
+    await mouse('mouseMoved', 0);
+    await mouse('mousePressed', 0, 0, true);
+    if (preview) {
+      await mouse('mouseMoved', dx / 2, dy / 2, true);
+      assert(await waitFor("window.__sdfPerf.snapshot().some(s => s.kind === 'edit-enqueue')"), 'missing preview');
+    }
+    await mouse('mouseMoved', dx, dy, true);
+    await mouse('mouseReleased', dx, dy);
+  };
+  const capture = async path => {
+    const { data } = await send('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(path, Buffer.from(data, 'base64'));
+  };
+  const status = `[window.__sdfError, window.__sdfStrokes, window.__sdfEdits,
+    document.getElementById('hud-status').innerText, window.__sdfTiming]`;
+  const traces = [];
+  async function check(name, strokes, edits, action) {
+    await evaluate('window.__sdfPerf.clear(); window.lastRelease = null');
+    await action();
+    const ok = await waitFor(`window.__sdfStrokes === ${strokes} && window.__sdfEdits === ${edits} &&
+      window.__sdfPerf.snapshot().some(s => s.kind === 'stream' && s.publishedEdit) &&
+      window.__sdfPerf.snapshot().filter(s => s.kind === 'stream').at(-1)?.queuedRevisions === 0 &&
+      window.__sdfPerf.snapshot().filter(s => s.kind === 'stream').at(-1)?.pending === 0 &&
+      window.__sdfPerf.snapshot().filter(s => s.kind === 'present-submit').at(-1)?.revision >=
+      Math.max(...window.__sdfPerf.snapshot().filter(s => s.kind.endsWith('-enqueue') && s.accepted)
+        .map(s => s.revision))`, 8000);
+    const samples = await evaluate('window.__sdfPerf.snapshot()');
+    if (!ok) {
+      const last = samples.filter(s => s.kind === 'stream' || s.kind.endsWith('enqueue')).slice(-3);
+      throw new Error(JSON.stringify({name, state:await evaluate(status), last, exceptions, consoleLines:consoleLines.slice(-6)}));
+    }
+    const release = await evaluate('window.lastRelease');
+    traces.push({ name, release, samples });
+  }
+
+  assert(await evaluate('!!window.__sdfPerf'), 'enable perf=1');
+  if (state.startVisible) await evaluate("document.getElementById('start').click()");
+  assert(await waitFor("!document.getElementById('sculpt-ui').hidden && window.__sdfFrames > 2"));
+  await evaluate("window.addEventListener('pointerup', e => { window.lastRelease = e.timeStamp; })");
+  await set('material', 3, 'change');
+  await set('size', 15, 'input');
+  await check('copper', 1, 1, () => drag(0));
+  await set('size', 30, 'input');
+  await button('grab');
+  assert(await waitFor("document.getElementById('sculpt-grab').getAttribute('aria-pressed') === 'true'"));
+  await drag(0);
+  await rest(120);
+  assert.equal(await evaluate('window.__sdfStrokes'), 1, 'a stationary Grab must be a no-op');
+  // Compare only rendered pixels, with the DOM cursor outside the capture.
+  const patch = async () => {
+    await mouse('mouseMoved', 180, 0);
+    await rest(100);
+    return (await send('Page.captureScreenshot', { format: 'png',
+      clip: { x: x - 64, y: y - 64, width: 128, height: 128, scale: 1 } })).data;
+  };
+  const initial = await patch();
+  const count = Number(args.get('warps') ?? 12);
+  assert(Number.isSafeInteger(count) && count > 0);
+  for (let i = 1; i <= count; i++) {
+    const tool = ['grab', 'pinch', 'expand'][(i - 1) % 3];
+    await button(tool);
+    await check(`${tool}-${i}`, i + 1, 1, () => drag(i % 2 ? 18 : -18, 4, i === 1 || i === 10));
+  }
+  const deformed = await patch();
+  assert.notEqual(deformed === initial, true, 'the rendered surface must visibly change');
+  await check('undo', count, 1, () => button('undo'));
+  await check('redo', count + 1, 1, () => button('redo'));
+  await check('undo-key', count, 1, () => key('KeyZ', 'z'));
+  await check('redo-key', count + 1, 1, () => key('KeyZ', 'z', 8));
+  assert.equal((await patch()) === deformed, true, 'redo must restore the rendered patch');
+  await button('subtract');
+  await set('size', 5, 'input');
+  await check('cut', count + 2, 2, () => drag(0));
+  await check('undo-cut', count + 1, 1, () => button('undo'));
+  await button('grab');
+  await rest(200);
+  // Dispatch undo and a fresh Grab press in one task. With the press ahead
+  // of the queued history command, undo would cancel the new stroke instead
+  // of the previous one.
+  await check('undo-press-race', count, 1, () => evaluate(`(() => {
+    const key = (type) => window.dispatchEvent(
+      new KeyboardEvent(type, { code: 'KeyZ', key: 'z', bubbles: true }));
+    key('keydown');
+    key('keyup');
+    const canvas = document.getElementById('view');
+    const init = {
+      pointerId: 77, pointerType: 'mouse', button: 0, buttons: 1,
+      clientX: ${x}, clientY: ${y}, bubbles: true, isPrimary: true,
+    };
+    canvas.dispatchEvent(new PointerEvent('pointerdown', init));
+    canvas.dispatchEvent(new PointerEvent('pointermove',
+      { ...init, clientX: ${x + 18}, clientY: ${y + 4} }));
+    canvas.dispatchEvent(new PointerEvent('pointerup',
+      { ...init, buttons: 0, clientX: ${x + 18}, clientY: ${y + 4} }));
+    return true;
+  })()`));
+  await check('redo-after-race', count + 1, 1, () => button('redo'));
+  await capture(out);
+  const camera = await evaluate('window.__sdfCamera');
+  await mouse('mousePressed', width / 2 - 60, 12, true);
+  await mouse('mouseMoved', width / 2 - 100, -16, true);
+  await mouse('mouseReleased', width / 2 - 100, -16);
+  assert(await waitFor(`window.__sdfCamera !== ${JSON.stringify(camera)}`), 'empty canvas must orbit');
+  assert.equal(await evaluate('window.__sdfStrokes'), count + 1, 'orbit must not sculpt');
+  if (args.has('perf-out')) writeFileSync(args.get('perf-out'), JSON.stringify(traces));
+  assert.deepEqual(exceptions, []);
+  assert(!await evaluate('window.__sdfError'));
+  const errors = consoleLines.filter(line => /validation error|uncaptured error|GPUDevice|^error:/i.test(line));
+  assert.deepEqual(errors, []);
+  const summary = traces.map(({ name, samples, release }) => {
+    const submissions = samples.filter(s => s.kind === 'edit-to-submit');
+    const end = submissions.at(-1)?.end;
+    const frames = samples.filter(s => s.kind === 'frame');
+    const gaps = frames.slice(1).map((s, i) => s.start - frames[i].start);
+    return {
+      name,
+      submitMs: submissions.map(s => +s.ms.toFixed(2)),
+      releaseMs: release && end ? +(end - release).toFixed(2) : null,
+      maxFrameMs: gaps.length ? Math.round(Math.max(...gaps)) : null,
+    };
+  });
+  console.log(JSON.stringify({ scene: state.scene, result:await evaluate(status), out, summary }));
+}

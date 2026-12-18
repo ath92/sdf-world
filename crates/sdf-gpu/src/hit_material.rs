@@ -31,7 +31,15 @@ pub(crate) fn build(
     let count = last + 1;
     let last_info = corpus.info[last];
     let instrs = &corpus.instrs[..(last_info.instr_offset + last_info.instr_count) as usize * 2];
-    let constants = &corpus.consts[..=(corpus.opk[last] >> 8) as usize];
+    let constants = if corpus.info[..count]
+        .iter()
+        .any(|info| crate::deform::field_address(info.registers) != 0)
+    {
+        // Shared deformation records are after the tape constants and blends.
+        &corpus.consts[..]
+    } else {
+        &corpus.consts[..=(corpus.opk[last] >> 8) as usize]
+    };
     let palette: Vec<_> = list.materials().iter().map(GpuMaterial::from).collect();
     let palette_words: &[u32] = bytemuck::cast_slice(&palette);
 

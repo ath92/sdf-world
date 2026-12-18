@@ -14,6 +14,7 @@ mod brickmap;
 mod classify;
 mod clipmap;
 pub(crate) mod clipmap_bake;
+mod deform;
 mod dense;
 pub(crate) mod edit_bake;
 mod gpu_timers;

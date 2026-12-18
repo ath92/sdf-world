@@ -13,7 +13,8 @@ self.onmessage = async ({ data }) => {
       return;
     }
     const started = performance.now();
-    const result = planner.plan(data);
+    const [request, fields] = data;
+    const result = planner.plan(request, fields);
     const timings = planner.last_timings();
     self.postMessage(
       [performance.now() - started, result, memory.buffer.byteLength, timings],

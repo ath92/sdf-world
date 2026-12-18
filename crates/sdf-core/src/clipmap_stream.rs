@@ -935,12 +935,19 @@ struct RegionBatch {
 }
 
 impl PendingUpdate {
-    fn can_offload_edit(&self) -> bool {
+    fn can_offload_edit(&self, min_cells: usize) -> bool {
+        // The browser wire format now carries sparse deformation lattices and
+        // their recent-map stacks, so deformed revisions can share the same
+        // planner pool as ordinary edits. Very small edits stay serial because
+        // the worker round trip costs more than planning them on the caller.
+        let cells: usize = self
+            .levels
+            .iter()
+            .map(|level| level.direct_cells.len())
+            .sum();
         self.edited
-            && self
-                .levels
-                .iter()
-                .any(|level| !level.direct_cells.is_empty())
+            && cells > 0
+            && cells >= min_cells
             && self.levels.iter().all(|level| {
                 !level.has_camera_work() && level.edit_boxes.is_empty() && level.edit_scan.is_none()
             })
@@ -1088,6 +1095,14 @@ pub struct ClipmapStream {
     /// conservatively so the missing incremental change cannot be missed.
     /// Conservative interval of the published field per global slot.
     slot_bounds: Vec<Option<(f64, f64)>>,
+    /// Exact range of the samples currently stored in each slot, when the GPU
+    /// bake readback has supplied it. The stored-sample sign/value reuse proof
+    /// uses this tighter range. Occupancy, static-page and block proofs keep
+    /// the conservative continuous-field intervals.
+    sample_bounds: Vec<Option<(f64, f64)>>,
+    /// Increments whenever a slot's samples are replaced or retired. A GPU
+    /// readback captured for an older generation is ignored.
+    slot_generation: Vec<u64>,
     /// Publication epoch stamped into the slot tables below.
     publish_epoch: u32,
     /// Slots referenced by the newly published grids this epoch.
@@ -1130,6 +1145,8 @@ pub struct ClipmapStream {
     edit_alias_coincident: bool,
     /// Threads the edit-planning worker may use; `0` picks from the machine.
     edit_worker_threads: usize,
+    /// Below this many direct edit cells a worker round trip is skipped.
+    edit_offload_min_cells: usize,
     external_edit_planning: bool,
     prefer_edits_on_published_stack: bool,
     prioritize_edit_regions: bool,
@@ -1234,6 +1251,8 @@ impl ClipmapStream {
             revision: None,
             queued: VecDeque::new(),
             slot_bounds: vec![None; atlas_capacity],
+            sample_bounds: vec![None; atlas_capacity],
+            slot_generation: vec![0; atlas_capacity],
             publish_epoch: 0,
             slot_marks: Vec::new(),
             retire_marks: Vec::new(),
@@ -1256,6 +1275,7 @@ impl ClipmapStream {
             edit_plan_chunk: MAX_EDIT_PLAN_CHUNK,
             edit_alias_coincident: true,
             edit_worker_threads: 0,
+            edit_offload_min_cells: 0,
             external_edit_planning: false,
             prefer_edits_on_published_stack: false,
             prioritize_edit_regions: false,
@@ -1580,6 +1600,7 @@ impl ClipmapStream {
                 self.stats.retired += 1;
             }
             self.slot_bounds[slot as usize] = None;
+            self.reset_sample_bounds(slot);
         }
         retired
     }
@@ -1605,6 +1626,87 @@ impl ClipmapStream {
     /// Conservative interval of the published field for one slot, if known.
     pub fn slot_interval(&self, slot: u32) -> Option<(f64, f64)> {
         self.slot_bounds.get(slot as usize).copied().flatten()
+    }
+
+    /// Exact sample extrema read back for one slot, if available.
+    pub fn slot_sample_bounds(&self, slot: u32) -> Option<(f64, f64)> {
+        self.sample_bounds.get(slot as usize).copied().flatten()
+    }
+
+    /// Number of currently resident slots with sample-tight proof bounds.
+    pub fn sample_bounds_count(&self) -> usize {
+        self.sample_bounds
+            .iter()
+            .filter(|bound| bound.is_some())
+            .count()
+    }
+
+    /// `(slot, generation)` for every slot referenced by the published grids.
+    /// Used once when a scene first acquires a deformation field so the
+    /// proof can seed sample-tight bounds for existing bricks.
+    pub fn published_slot_tokens(&self) -> Vec<(u32, u64)> {
+        let mut slots = BTreeSet::new();
+        for level in &self.levels {
+            for &slot in &level.published_cells {
+                if slot < UNRESOLVED_SLOT {
+                    slots.insert(slot);
+                }
+            }
+        }
+        slots
+            .into_iter()
+            .filter_map(|slot| {
+                self.slot_generation(slot)
+                    .map(|generation| (slot, generation))
+            })
+            .collect()
+    }
+
+    /// Generation token for a slot's current samples. Bumped on replacement
+    /// or retirement so stale GPU readbacks cannot publish bounds.
+    pub fn slot_generation(&self, slot: u32) -> Option<u64> {
+        self.slot_generation.get(slot as usize).copied()
+    }
+
+    /// Install sample extrema from a GPU readback.
+    ///
+    /// Entries carry the generation captured when the bake was requested. A
+    /// slot whose generation has moved on is silently skipped. Bounds are
+    /// widened very slightly to cover f32 evaluation/rounding at the sample
+    /// positions; the range is exact enough for the reuse proof but still
+    /// conservative against the GPU arithmetic that produced the samples.
+    pub fn apply_sample_bounds(&mut self, entries: &[(u32, u64, f32, f32)]) -> usize {
+        let mut applied = 0usize;
+        for &(slot, generation, lo, hi) in entries {
+            let index = slot as usize;
+            if self.slot_generation.get(index).copied() != Some(generation) {
+                continue;
+            }
+            // A slot with no continuous field bound is not in a usable state
+            // for a dominance proof; wait for its planning pass.
+            if self.slot_bounds.get(index).copied().flatten().is_none() {
+                continue;
+            }
+            let lo = f64::from(lo);
+            let hi = f64::from(hi);
+            if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                continue;
+            }
+            // The samples themselves are f32. Cover the rounding of the new
+            // f32 edit value against the f64 interval bound without materially
+            // loosening the proof.
+            const SLACK: f64 = 1e-4;
+            if let Some(bound) = self.sample_bounds.get_mut(index) {
+                *bound = Some((lo - SLACK, hi + SLACK));
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    /// Clear a slot's sample readback and advance its generation.
+    fn reset_sample_bounds(&mut self, slot: u32) {
+        reset_slot_samples(&mut self.slot_generation, &mut self.sample_bounds, slot);
     }
 
     /// True when at least one region of a camera-only batch can publish.
@@ -1779,6 +1881,12 @@ impl ClipmapStream {
     /// (at most eight). `1` restores the single-threaded worker, for A/B runs.
     pub fn set_edit_worker_threads(&mut self, threads: usize) {
         self.edit_worker_threads = threads;
+    }
+
+    /// Skip worker offload for transactions with fewer than `cells` direct
+    /// edit targets. Zero keeps the historical behavior (offload any edit).
+    pub fn set_edit_offload_min_cells(&mut self, cells: usize) {
+        self.edit_offload_min_cells = cells;
     }
 
     pub fn max_edge(&self) -> usize {
@@ -3077,6 +3185,7 @@ impl ClipmapStream {
                         unowned,
                         cells,
                         &self.slot_bounds,
+                        &self.sample_bounds,
                         bound_updates,
                     );
                     if profile {
@@ -3134,6 +3243,7 @@ impl ClipmapStream {
                             unowned,
                             cells,
                             &self.slot_bounds,
+                            &self.sample_bounds,
                             bound_updates,
                         );
                         if profile {
@@ -3343,7 +3453,7 @@ impl ClipmapStream {
             self.stats.base_active_hits += result.stats.base_active_hits;
             self.stats.base_active_misses += result.stats.base_active_misses;
             self.stats.base_active_evictions += result.stats.base_active_evictions;
-        } else if start_worker && update.can_offload_edit() {
+        } else if start_worker && update.can_offload_edit(self.edit_offload_min_cells) {
             let revision = update.revision.clone().expect("edit has a revision");
             let revision_number = revision.number;
             let base_len = revision.base_len.min(revision.list.len());
@@ -3433,6 +3543,7 @@ impl ClipmapStream {
                 .expect("edit grid");
             cells[brick.cell as usize] = slot;
             self.slot_bounds[slot as usize] = Some(brick.bounds);
+            reset_slot_samples(&mut self.slot_generation, &mut self.sample_bounds, slot);
             update.allocations.push(slot);
             update.outstanding.insert(slot);
             let key = update
@@ -3493,7 +3604,10 @@ impl ClipmapStream {
             if !update.prepared_edit.is_empty() {
                 return self.plan_prepared_edit(budget);
             }
-            if self.external_edit_planning && edit_work && update.can_offload_edit() {
+            if self.external_edit_planning
+                && edit_work
+                && update.can_offload_edit(self.edit_offload_min_cells)
+            {
                 return Ok(Vec::new());
             }
         }
@@ -3509,6 +3623,8 @@ impl ClipmapStream {
             planners,
             allocator,
             slot_bounds,
+            sample_bounds,
+            slot_generation,
             base_active,
             base_active_len,
             static_camera_plans,
@@ -3691,6 +3807,7 @@ impl ClipmapStream {
                         next_cells[cell as usize] = slot;
                     }
                     slot_bounds[slot as usize] = Some((lo, hi));
+                    reset_slot_samples(slot_generation, sample_bounds, slot);
                     update.allocations.push(slot);
                     update.outstanding.insert(slot);
                     stats.baked += 1;
@@ -3870,6 +3987,7 @@ impl ClipmapStream {
                         || field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz),
                     );
                     slot_bounds[slot as usize] = Some((lo, hi));
+                    reset_slot_samples(slot_generation, sample_bounds, slot);
                     update.allocations.push(slot);
                     update.outstanding.insert(slot);
                     if let Some(camera) = &mut update.camera {
@@ -4131,6 +4249,8 @@ impl ClipmapStream {
             pending,
             allocator,
             slot_bounds,
+            sample_bounds,
+            slot_generation,
             stats,
             ..
         } = self;
@@ -4173,6 +4293,7 @@ impl ClipmapStream {
             if let Some(bound) = slot_bounds.get_mut(result.slot as usize) {
                 *bound = Some((result.occ_lo, result.occ_hi));
             }
+            reset_slot_samples(slot_generation, sample_bounds, result.slot);
             update.allocations.push(result.slot);
             update.outstanding.insert(result.slot);
             stats.baked += 1;
@@ -4562,6 +4683,7 @@ impl ClipmapStream {
             }
             self.retire_marks[slot_index] = publish_epoch;
             self.slot_bounds[slot_index] = None;
+            reset_slot_samples(&mut self.slot_generation, &mut self.sample_bounds, slot);
             if self.allocator.is_in_use(slot) {
                 self.allocator
                     .retire(slot)
@@ -4784,6 +4906,7 @@ impl ClipmapStream {
                 reclaimed += 1;
             }
             self.slot_bounds[slot as usize] = None;
+            self.reset_sample_bounds(slot);
         }
         // The planners' arenas belong to the abandoned revision.
         for planner in &mut self.planners {
@@ -4876,6 +4999,7 @@ fn proof_blocks(
     unowned: Option<CellBox>,
     cells: &[u32],
     slot_bounds: &[Option<(f64, f64)>],
+    slot_sample_bounds: &[Option<(f64, f64)>],
     bound_updates: &mut Vec<(u32, f64, f64)>,
 ) -> Vec<u32> {
     if proof_edits.is_empty() {
@@ -4987,9 +5111,14 @@ fn proof_blocks(
                                     None => PublishedBounds::Unknown,
                                 }
                             };
-                            let clean = proof_edits
-                                .iter()
-                                .all(|proof| proof.leaves_unchanged(&brick_test, published));
+                            let sample = if slot < EMPTY_SLOT {
+                                slot_sample_bounds.get(slot as usize).copied().flatten()
+                            } else {
+                                None
+                            };
+                            let clean = proof_edits.iter().all(|proof| {
+                                proof.leaves_unchanged_with_samples(&brick_test, published, sample)
+                            });
                             if clean {
                                 // Reused samples keep their old bytes, but the
                                 // edit may have changed the field while leaving
@@ -5037,6 +5166,12 @@ fn base_active_for(
     base_len: usize,
     stats: &mut StreamStats,
 ) -> Vec<u32> {
+    // The static prefix is only immutable in the absence of a map. Its
+    // dominance interval changes even if the operand IDs and bounds match.
+    // Leave the original cache intact for undo back to the unwarped base.
+    if list.has_deformation() {
+        return dominance_active_edits_prefix(list, domain, cell, list.len()).0;
+    }
     let brick_size = domain.brick_size();
     let origin = domain.brick_origin(cell);
     let key = (
@@ -5492,6 +5627,22 @@ fn prepare_local_edit(
         stats,
         timings,
     }))
+}
+
+/// A slot replacement invalidates any in-flight sample readback. The
+/// generation is the token captured by the renderer when it requested the
+/// GPU readback, so stale responses cannot install bounds for new samples.
+fn reset_slot_samples(
+    slot_generation: &mut [u64],
+    sample_bounds: &mut [Option<(f64, f64)>],
+    slot: u32,
+) {
+    if let Some(generation) = slot_generation.get_mut(slot as usize) {
+        *generation = generation.wrapping_add(1);
+    }
+    if let Some(bound) = sample_bounds.get_mut(slot as usize) {
+        *bound = None;
+    }
 }
 
 fn compute_block_bounds(

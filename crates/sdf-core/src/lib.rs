@@ -21,6 +21,7 @@ pub mod brickmap;
 pub mod classify;
 pub mod clipmap;
 pub mod clipmap_stream;
+pub mod deform;
 pub mod detail;
 pub mod dirty_region;
 pub mod edit;
@@ -76,6 +77,7 @@ pub use clipmap_stream::{
     EditWorkerReport, PublishStats, RecenterStats, StreamJob, StreamStats, StreamView,
     UNRESOLVED_SLOT,
 };
+pub use deform::{DEFORM_BRICK_SIZE, DEFORM_SPACING, DeformField, Warp, WarpKind};
 pub use detail::{
     DetailBakeJob, DetailDelta, DetailPatch, DetailPatchState, DetailPlan, DetailRuntime,
     PendingDetail,
@@ -104,8 +106,8 @@ pub use render::{
     render_frame, render_frame_with_edit_list, render_frame_with_materials, trace_ray,
 };
 pub use revision::{
-    ChangeKind, EditChange, EditHandle, EditSession, RevisionPrep, RevisionRef, RevisionScope,
-    SceneRevision, influence, scope_for,
+    ChangeKind, DeformationState, EditChange, EditHandle, EditSession, RevisionPrep, RevisionRef,
+    RevisionScope, SceneRevision, influence, scope_for,
 };
 pub use scene::Node;
 pub use tape::{Instr, Op, Tape, compile};

@@ -35,7 +35,7 @@ export function stamp(revision, start) {
 
 export function record(kind, start, end, detail) {
     if (kind === 'build') pendingEdits.clear();
-    if ((kind === 'edit-enqueue' || kind === 'undo-enqueue') && detail.accepted) {
+    if ((kind === 'edit-enqueue' || kind === 'undo-enqueue' || kind === 'redo-enqueue') && detail.accepted) {
         pendingEdits.set(detail.revision, {
             start, end, input: detail.inputStart, undo: kind === 'undo-enqueue', stamps: [],
         });
@@ -379,6 +379,13 @@ impl Perf {
                 ),
                 ("queuedRevisions", step.queued_revisions as f64),
                 ("classifierWaiting", f64::from(step.classifier_waiting)),
+                (
+                    "sampleBounds",
+                    renderer
+                        .stream()
+                        .map_or(0, |stream| stream.sample_bounds_count())
+                        as f64,
+                ),
                 (
                     "classifierCandidates",
                     step.classifier_submitted.map_or(0, |s| s.candidates) as f64,

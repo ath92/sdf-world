@@ -21,6 +21,7 @@ use crate::edit_index::EditIndex;
 use crate::material::{MAX_MATERIALS, Material, MaterialError, MaterialId};
 use crate::math::Aabb;
 use crate::scene::Node;
+use crate::{DeformField, Warp};
 
 /// Stable identity of one authored edit.
 ///
@@ -37,6 +38,8 @@ pub enum ChangeKind {
     Add,
     Remove,
     Replace,
+    /// An exact region of changed coordinates, independent of the CSG fold.
+    Deform,
 }
 
 /// One ordered change between two published revisions.
@@ -67,16 +70,18 @@ impl EditChange {
             ChangeKind::Add => "add",
             ChangeKind::Remove => "remove",
             ChangeKind::Replace => "replace",
+            ChangeKind::Deform => "deform",
         }
     }
 
     /// A trailing union or subtraction can use interval dominance when the
     /// operator stays the same.
     pub fn is_local(self) -> bool {
-        self.last
-            && !self.material_changed
-            && supports_dominance(self.op)
-            && self.old_op.is_none_or(|op| op == self.op)
+        self.kind == ChangeKind::Deform
+            || self.last
+                && !self.material_changed
+                && supports_dominance(self.op)
+                && self.old_op.is_none_or(|op| op == self.op)
     }
 }
 
@@ -132,8 +137,27 @@ pub struct RevisionPrep {
 
 /// Invalidation scope of a change set.
 ///
-/// Without the target list, only a single trailing change can be proven local.
+/// Deformations have explicit regions. For CSG, without the target list
+/// only a single trailing change can be proven local.
 pub fn scope_for(changes: &[EditChange]) -> RevisionScope {
+    if changes
+        .iter()
+        .any(|change| change.kind == ChangeKind::Deform)
+    {
+        return if changes
+            .iter()
+            .all(|change| change.kind == ChangeKind::Deform)
+        {
+            if changes.len() == 1 {
+                RevisionScope::Local
+            } else {
+                RevisionScope::Batch
+            }
+        } else {
+            // A combined mutation has no single CSG dominance certificate.
+            RevisionScope::Conservative
+        };
+    }
     if changes.iter().any(|change| change.material_changed) {
         return RevisionScope::Conservative;
     }
@@ -165,8 +189,11 @@ pub fn scope_for_list(
     list: &EditList,
     authored_len: usize,
 ) -> RevisionScope {
-    if changes.iter().any(|change| change.material_changed) {
-        return RevisionScope::Conservative;
+    if changes
+        .iter()
+        .any(|change| change.kind == ChangeKind::Deform || change.material_changed)
+    {
+        return scope_for(changes);
     }
     match changes {
         [] => RevisionScope::Unchanged,
@@ -374,7 +401,84 @@ enum UndoAction {
     },
 }
 
-/// An immutable base with an ordered, handle-addressed authored suffix.
+/// One map per contiguous group of operands with the same deformation
+/// history. The exclusive end is an edit-list position, not a handle. Redo
+/// allocates new handles but preserves ordering.
+#[derive(Clone, Debug)]
+pub struct DeformationState {
+    groups: Vec<(usize, Option<Arc<DeformField>>)>,
+    lattice_scale: u32,
+}
+
+impl DeformationState {
+    /// Select the grid for newly deformed operands. Existing fields keep their grid.
+    pub fn with_lattice_scale(mut self, scale: u32) -> Self {
+        self.lattice_scale = scale;
+        self
+    }
+
+    pub fn appended(&self, warp: Warp) -> Self {
+        self.apply(warp, DeformField::appended)
+    }
+
+    /// Keep the tenth map analytic until the pointer is released.
+    pub fn preview(&self, warp: Warp) -> Self {
+        self.apply(warp, DeformField::preview)
+    }
+
+    /// Fold every group's recent maps into its sampled lattice.
+    pub fn consolidated(&self) -> Self {
+        Self {
+            groups: self
+                .groups
+                .iter()
+                .map(|(end, field)| (*end, field.as_ref().map(|f| Arc::new(f.consolidated()))))
+                .collect(),
+            lattice_scale: self.lattice_scale,
+        }
+    }
+
+    pub fn needs_consolidation(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|(_, field)| field.as_ref().is_some_and(|f| f.needs_consolidation()))
+    }
+
+    fn apply(&self, warp: Warp, append: fn(&DeformField, Warp) -> DeformField) -> Self {
+        let identity = DeformField::with_lattice_scale(self.lattice_scale);
+        Self {
+            lattice_scale: self.lattice_scale,
+            groups: self
+                .groups
+                .iter()
+                .map(|(end, field)| {
+                    let input = field.as_deref().unwrap_or(&identity);
+                    (*end, Some(Arc::new(append(input, warp))))
+                })
+                .collect(),
+        }
+    }
+}
+
+fn split_map(node: &Node) -> (&Node, Option<&Arc<DeformField>>) {
+    match node {
+        Node::Deform { field, child } => (child, Some(field)),
+        _ => (node, None),
+    }
+}
+
+fn mapped_node(node: &Node, field: Option<&Arc<DeformField>>) -> Node {
+    let child = split_map(node).0.clone();
+    match field {
+        None => child,
+        Some(field) => Node::Deform {
+            field: field.clone(),
+            child: Box::new(child),
+        },
+    }
+}
+
+/// A generated base with an ordered, handle-addressed authored suffix.
 pub struct EditSession {
     base: Node,
     /// The base flattened once. Its edit ids never move.
@@ -451,6 +555,94 @@ impl EditSession {
             list.push_with_material(edit.op, edit.node.clone(), edit.material);
         }
         list
+    }
+
+    /// Cheap stroke checkpoint. Geometry and palettes remain in the session.
+    pub fn deformation(&self) -> DeformationState {
+        let nodes = self
+            .base_list
+            .edits()
+            .iter()
+            .map(|e| &e.node)
+            .chain(self.edits.iter().map(|e| &e.node));
+        let mut groups: Vec<(usize, Option<Arc<DeformField>>)> = Vec::new();
+        for (index, node) in nodes.enumerate() {
+            let field = split_map(node).1;
+            if let Some((end, _)) = groups.last_mut().filter(|(_, previous)| {
+                previous.as_ref().map(Arc::as_ptr) == field.map(Arc::as_ptr)
+            }) {
+                *end = index + 1;
+            } else {
+                groups.push((index + 1, field.cloned()));
+            }
+        }
+        DeformationState {
+            groups,
+            lattice_scale: 1,
+        }
+    }
+
+    /// Install a stroke preview or an undo snapshot. A map wraps each
+    /// existing operand once. New CSG operands start in world coordinates.
+    /// Returns false when the snapshot no longer covers the operand list.
+    pub fn set_deformation(&mut self, state: DeformationState) -> bool {
+        let len = self.base_list.len() + self.edits.len();
+        if state.groups.last().map_or(0, |g| g.0) != len {
+            return false;
+        }
+        let current = self.deformation();
+        let identity = DeformField::default();
+        let mut before = current.groups.iter().peekable();
+        let mut start = 0;
+        for (end, field) in &state.groups {
+            while start < *end {
+                let (old_end, old) = before.peek().expect("state spans the composed list");
+                let stop = (*old_end).min(*end);
+                if old.as_ref().map(Arc::as_ptr) != field.as_ref().map(Arc::as_ptr) {
+                    let regions = old
+                        .as_deref()
+                        .unwrap_or(&identity)
+                        .changed_regions(field.as_deref().unwrap_or(&identity));
+                    for region in regions {
+                        if self
+                            .pending
+                            .iter()
+                            .any(|c| c.kind == ChangeKind::Deform && c.new_aabb == Some(region))
+                        {
+                            continue;
+                        }
+                        self.pending.push(EditChange {
+                            kind: ChangeKind::Deform,
+                            handle: 0,
+                            position: 0,
+                            op: EditOp::Union,
+                            old_op: None,
+                            old_aabb: None,
+                            new_aabb: Some(region),
+                            last: false,
+                            material_changed: false,
+                        });
+                    }
+                    for pos in start..stop {
+                        if pos < self.base_list.len() {
+                            let node =
+                                mapped_node(&self.base_list.edits()[pos].node, field.as_ref());
+                            self.base_list.replace_node(pos, node);
+                        } else {
+                            let edit = &mut self.edits[pos - self.base_list.len()];
+                            edit.node = mapped_node(&edit.node, field.as_ref());
+                        }
+                    }
+                }
+                start = stop;
+                if stop == *old_end {
+                    before.next();
+                }
+            }
+        }
+        self.base = self.base_list.to_node();
+        self.index_topology_dirty = true;
+        true
     }
 
     pub fn handles(&self) -> impl Iterator<Item = EditHandle> + '_ {
@@ -550,7 +742,28 @@ impl EditSession {
     /// when the revision's base is not this session's base.
     pub fn restore_from_revision(&mut self, revision: &SceneRevision) -> bool {
         if !revision.matches_base(&self.base_list) {
-            return false;
+            // A canceled deformation may have replaced maps on generated
+            // operands. Verify the underlying authored base before restoring.
+            if revision.base_len != self.base_list.len() || revision.list.len() < revision.base_len
+            {
+                return false;
+            }
+            let mut restored = self.base_list.clone();
+            for (i, published) in revision.list.edits()[..revision.base_len]
+                .iter()
+                .enumerate()
+            {
+                let (node, field) = split_map(&published.node);
+                if node != split_map(&restored.edits()[i].node).0 {
+                    return false;
+                }
+                restored.replace_node(i, mapped_node(node, field));
+            }
+            if !revision.matches_base(&restored) {
+                return false;
+            }
+            self.base = restored.to_node();
+            self.base_list = restored;
         }
         self.edits = revision.list.edits()[revision.base_len..]
             .iter()
@@ -1001,6 +1214,14 @@ pub fn proof_edits_for(
     target: &SceneRevision,
     changes: &[EditChange],
 ) -> Vec<(EditOp, Node)> {
+    if changes
+        .iter()
+        .any(|change| change.kind == ChangeKind::Deform)
+    {
+        // The inverse map is exactly identity outside the dirty boxes.
+        // Inside, even a previously empty brick can gain a surface.
+        return Vec::new();
+    }
     let mut edits = Vec::with_capacity(changes.len() * 2);
     for change in changes {
         if let Some((op, node)) = authored_node(target, change.handle) {
@@ -1071,7 +1292,9 @@ impl<'a> EditProof<'a> {
 
     /// True when the changed edit cannot alter this brick's rendered result.
     ///
-    /// Two proofs are used:
+    /// When exact per-brick sample bounds are available, the sign and value
+    /// tests below use those stored-sample extrema. Otherwise they fall back to
+    /// the continuous field bounds. Two proofs are used:
     ///
     /// - **Surface-free bricks only need their sign preserved.** A positive,
     ///   surface-free brick contains no zero crossing; a union that stays
@@ -1087,13 +1310,43 @@ impl<'a> EditProof<'a> {
     /// - **Bricks that straddle zero keep the value proof.** They are the only
     ///   ones whose stored samples feed the hit surface, so the edit must be
     ///   inert at the brick's published extreme.
+    ///
+    /// With sample extrema, "stored brick" means the values actually baked in
+    /// the atlas; the continuous field enclosure remains the conservative
+    /// fallback used by static-page and occupancy paths.
     pub(crate) fn leaves_unchanged(&self, world: &Aabb, published: PublishedBounds) -> bool {
+        self.leaves_unchanged_with_samples(world, published, None)
+    }
+
+    /// Like [`Self::leaves_unchanged`], but when the exact extrema of the
+    /// stored samples are known it uses them for both the sign shortcuts and
+    /// the value-preservation limit on union/subtract. The continuous field
+    /// bounds are still used for intersections and remain the fallback. The
+    /// tighter limits are valid for the rendered samples: if a union's edit
+    /// field is above the old sample maximum plus the blend margin everywhere
+    /// in the test box, it cannot change any stored sample; a subtraction is
+    /// symmetric with the sample minimum. A brick whose stored samples are all
+    /// safely one side of zero can keep its sign under the corresponding
+    /// operation without comparing magnitudes.
+    pub(crate) fn leaves_unchanged_with_samples(
+        &self,
+        world: &Aabb,
+        published: PublishedBounds,
+        samples: Option<(f64, f64)>,
+    ) -> bool {
         let margin = self.op.blend();
         let limit = match published {
             PublishedBounds::SurfaceFree => 0.0,
             PublishedBounds::Unknown => return false,
-            PublishedBounds::Known(lo, _) if self.op.is_subtract() => -lo,
-            PublishedBounds::Known(_, hi) => hi,
+            PublishedBounds::Known(lo, hi) => match self.op {
+                EditOp::Union | EditOp::SmoothUnion { .. } => {
+                    samples.map_or(hi, |(_, sample_hi)| sample_hi)
+                }
+                EditOp::Subtract | EditOp::SmoothSubtract { .. } => {
+                    -samples.map_or(lo, |(sample_lo, _)| sample_lo)
+                }
+                EditOp::Intersect | EditOp::SmoothIntersect { .. } => hi,
+            },
         } + margin;
         // A certified box distance provides a lower field bound strictly
         // outside the box. Check it before evaluating the node interval: far
@@ -1106,8 +1359,19 @@ impl<'a> EditProof<'a> {
         }
         let edit_lo = self.node.interval(world).lo;
         if let PublishedBounds::Known(lo, hi) = published {
-            let all_positive = lo > margin;
-            let all_negative = hi < -margin;
+            // The sample extremes are exact for the stored brick. Use them for
+            // the sign shortcuts on union/subtract, where the rendered result
+            // and the existing sign-only contract depend on the baked samples.
+            let (sign_lo, sign_hi) = match (samples, self.op) {
+                (Some((sample_lo, sample_hi)), EditOp::Union | EditOp::SmoothUnion { .. })
+                | (
+                    Some((sample_lo, sample_hi)),
+                    EditOp::Subtract | EditOp::SmoothSubtract { .. },
+                ) => (sample_lo, sample_hi),
+                _ => (lo, hi),
+            };
+            let all_positive = sign_lo > margin;
+            let all_negative = sign_hi < -margin;
             match self.op {
                 EditOp::Union | EditOp::SmoothUnion { .. } => {
                     // min(negative, anything) stays negative.
@@ -1187,6 +1451,49 @@ mod tests {
         let near_node = sphere(Vec3::new(0.3, 0.0, 0.0), 0.5);
         let near = EditProof::new(EditOp::Union, &near_node);
         assert!(!near.leaves_unchanged(&world, PublishedBounds::Known(-1.0, 1.0)));
+    }
+
+    #[test]
+    fn sample_extrema_tighten_union_and_subtract_value_proofs() {
+        let node = sphere(Vec3::new(1.2, 0.0, 0.0), 0.5);
+        let world = Aabb::from_center_half(Vec3::ZERO, Vec3::splat(0.1));
+        let union = EditProof::new(EditOp::Union, &node);
+        let continuous = PublishedBounds::Known(-1.0, 0.9);
+        assert!(!union.leaves_unchanged(&world, continuous));
+        assert!(union.leaves_unchanged_with_samples(&world, continuous, Some((0.0, 0.3))));
+
+        let subtract = EditProof::new(EditOp::Subtract, &node);
+        let continuous = PublishedBounds::Known(-0.8, 0.9);
+        assert!(!subtract.leaves_unchanged(&world, continuous));
+        assert!(subtract.leaves_unchanged_with_samples(&world, continuous, Some((0.1, 0.4))));
+
+        // Intersections retain the continuous upper-bound value proof.
+        let intersect = EditProof::new(EditOp::Intersect, &node);
+        assert!(!intersect.leaves_unchanged_with_samples(&world, continuous, Some((0.0, 0.3))));
+    }
+
+    #[test]
+    fn sample_sign_shortcuts_preserve_surface_free_bricks() {
+        let world = Aabb::from_center_half(Vec3::ZERO, Vec3::splat(0.1));
+        let continuous = PublishedBounds::Known(-1.0, 1.0);
+        let nearby = sphere(Vec3::new(1.2, 0.0, 0.0), 0.5);
+        let union = EditProof::new(EditOp::Union, &nearby);
+        // The value proof would compare against 0.9; the exact samples are
+        // safely positive and the edit is outside the blend margin.
+        assert!(!union.leaves_unchanged(&world, continuous));
+        assert!(union.leaves_unchanged_with_samples(&world, continuous, Some((0.2, 0.9))));
+        // The smooth blend margin can make the same samples insufficient.
+        let smooth_union = EditProof::new(EditOp::SmoothUnion { k: 0.5 }, &nearby);
+        assert!(smooth_union.leaves_unchanged_with_samples(&world, continuous, Some((0.6, 0.9))));
+        assert!(!smooth_union.leaves_unchanged_with_samples(&world, continuous, Some((0.2, 0.9))));
+        // All-negative stored bricks keep their sign under a union even when
+        // the edit overlaps them.
+        let overlapping = sphere(Vec3::new(0.2, 0.0, 0.0), 0.5);
+        let union = EditProof::new(EditOp::Union, &overlapping);
+        assert!(union.leaves_unchanged_with_samples(&world, continuous, Some((-0.9, -0.2))));
+        // Intersections never take a sign shortcut.
+        let intersect = EditProof::new(EditOp::Intersect, &nearby);
+        assert!(!intersect.leaves_unchanged_with_samples(&world, continuous, Some((0.2, 0.9))));
     }
 
     #[test]

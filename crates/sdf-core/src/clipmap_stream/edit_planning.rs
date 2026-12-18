@@ -133,7 +133,7 @@ impl ClipmapStream {
             return None;
         }
         let update = self.pending.as_mut()?;
-        if update.external_plan_requested || !update.can_offload_edit() {
+        if update.external_plan_requested || !update.can_offload_edit(self.edit_offload_min_cells) {
             return None;
         }
         let revision = update.revision.clone()?;

@@ -262,6 +262,7 @@ fn trace_interval(node: &Node, bounds: &sdf_core::Aabb, depth: usize) {
         let kind = match node {
             Node::Primitive(p) => format!("Primitive {p:?}"),
             Node::Transform { .. } => "Transform".to_string(),
+            Node::Deform { .. } => "Deform".to_string(),
             Node::Union(_) => "Union".to_string(),
             Node::Intersection(_) => "Intersection".to_string(),
             Node::Difference { .. } => "Difference".to_string(),
@@ -277,6 +278,9 @@ fn trace_interval(node: &Node, bounds: &sdf_core::Aabb, depth: usize) {
         eprintln!("{depth} {kind} -> {interval:?}");
     }
     match node {
+        Node::Deform { field, child } => {
+            trace_interval(child, &field.source_bounds(bounds), depth + 1)
+        }
         Node::Transform { child, .. }
         | Node::Shell { child, .. }
         | Node::Offset { child, .. }

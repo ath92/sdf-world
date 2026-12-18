@@ -20,6 +20,12 @@ struct BrickMeta {
     scale: f32,
     aabb_max: vec3<f32>,
     flags: u32,
+    // Exact unquantised sample extrema. The CPU reuse proof compares a new
+    // edit against these instead of the much looser continuous field range.
+    sample_min: f32,
+    sample_max: f32,
+    pad0: f32,
+    pad1: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: BakeParams;
@@ -44,10 +50,6 @@ struct MaterialPalette {
 @group(0) @binding(18) var material_b: texture_storage_3d<rgba8unorm, write>;
 @group(0) @binding(19) var<uniform> material_palette: MaterialPalette;
 
-fn edit_material_id(edit: u32, info_base: u32) -> u32 {
-    return pruned_info[info_base + edit].material;
-}
-
 fn material_for(id: u32) -> GpuMaterial {
     return material_palette.materials[id - 1u];
 }
@@ -61,13 +63,16 @@ fn linear_to_srgb(value: vec3<f32>) -> vec3<f32> {
 // live in the tail of `pruned_instrs`, past the baked edit tapes.
 fn eval_job_fold(p: vec3<f32>, first: u32, count: u32, info_base: u32) -> f32 {
     var acc = 1e30;
+    var mapped = DeformPoint(0u, p);
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let base = (first + i) * 2u;
         let id = pruned_instrs[base];
         let opk = pruned_instrs[base + 1u];
         let op = opk & 0xFFu;
         let k = pruned_consts[opk >> 8u];
-        let d = eval_edit_tape(p, id, info_base);
+        let info = pruned_info[info_base + id];
+        mapped = map_deform_point(p, info.registers, mapped);
+        let d = eval_edit_tape(mapped.point, info);
         if (op == 0u) {
             acc = min(acc, d);
         } else if (op == 1u) {
@@ -102,7 +107,7 @@ fn eval_job_fold_gpu(p: vec3<f32>, first: u32, count: u32) -> f32 {
         let opk = gpu_refs[base + 1u];
         let op = opk & 0xFFu;
         let k = pruned_consts[opk >> 8u];
-        let d = eval_edit_tape(p, id, 0u);
+        let d = eval_edit_tape(p, pruned_info[id]);
         if (op == 0u) {
             acc = min(acc, d);
         } else if (op == 1u) {
@@ -123,24 +128,26 @@ fn eval_job_fold_gpu(p: vec3<f32>, first: u32, count: u32) -> f32 {
 fn fold_material_sample(
     current: MaterialSample,
     p: vec3<f32>,
-    id: u32,
+    info: PrunedTapeInfo,
     opk: u32,
-    info_base: u32,
 ) -> MaterialSample {
     return fold_material_distance(
         current,
-        eval_edit_tape(p, id, info_base),
+        eval_edit_tape(p, info),
         opk & 0xFFu,
         pruned_consts[opk >> 8u],
-        edit_material_id(id, info_base),
+        info.material,
     );
 }
 
 fn eval_job_fold_material(p: vec3<f32>, first: u32, count: u32, info_base: u32) -> MaterialSample {
     var sample = MaterialSample(1e30, empty_material());
+    var mapped = DeformPoint(0u, p);
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let base = (first + i) * 2u;
-        sample = fold_material_sample(sample, p, pruned_instrs[base], pruned_instrs[base + 1u], info_base);
+        let info = pruned_info[info_base + pruned_instrs[base]];
+        mapped = map_deform_point(p, info.registers, mapped);
+        sample = fold_material_sample(sample, mapped.point, info, pruned_instrs[base + 1u]);
     }
     return sample;
 }
@@ -149,7 +156,7 @@ fn eval_job_fold_gpu_material(p: vec3<f32>, first: u32, count: u32) -> MaterialS
     var sample = MaterialSample(1e30, empty_material());
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let base = (first + i) * 2u;
-        sample = fold_material_sample(sample, p, gpu_refs[base], gpu_refs[base + 1u], 0u);
+        sample = fold_material_sample(sample, p, pruned_info[gpu_refs[base]], gpu_refs[base + 1u]);
     }
     return sample;
 }
@@ -337,7 +344,16 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
         let flags = select(2u, 1u, dmin <= 0.0 && dmax >= 0.0);
         let bmin = brick_min;
         let bmax = brick_min + vec3<f32>(cell_size);
-        brick_meta[slot] = BrickMeta(vec3<f32>(bmin), scale, vec3<f32>(bmax), flags);
+        brick_meta[slot] = BrickMeta(
+            vec3<f32>(bmin),
+            scale,
+            vec3<f32>(bmax),
+            flags,
+            dmin,
+            dmax,
+            0.0,
+            0.0,
+        );
         brick_scale = scale;
     }
     workgroupBarrier();

@@ -320,6 +320,7 @@ fn gpu_baked_atlas_matches_the_teacher_at_brick_samples() {
 
     let mut checked = 0usize;
     let mut surface_bricks = 0usize;
+    let mut bounds_checked = 0usize;
 
     // Walk every planned brick of level 0 and level 1 by cell.
     for level in 0..2u32 {
@@ -327,6 +328,7 @@ fn gpu_baked_atlas_matches_the_teacher_at_brick_samples() {
         assert!(renderer.level_slots()[level as usize] > 0);
         let grid = BRICK_GRID;
         let mut level_checked = 0usize;
+        let mut level_bounds_checked = 0usize;
         for z in 0..grid {
             for y in 0..grid {
                 for x in 0..grid {
@@ -343,6 +345,8 @@ fn gpu_baked_atlas_matches_the_teacher_at_brick_samples() {
                         surface_bricks += 1;
                     }
                     let step = f64::from(scale) / 255.0;
+                    let mut teacher_min = f64::INFINITY;
+                    let mut teacher_max = f64::NEG_INFINITY;
                     for k in 0..8u32 {
                         for j in 0..8u32 {
                             for i in 0..8u32 {
@@ -350,6 +354,8 @@ fn gpu_baked_atlas_matches_the_teacher_at_brick_samples() {
                                     .sample_position(level, (x, y, z), (i, j, k))
                                     .expect("sample position");
                                 let teacher = fold_active(&list, &all_edits, p);
+                                teacher_min = teacher_min.min(teacher);
+                                teacher_max = teacher_max.max(teacher);
                                 let q = samples[(k * 64 + j * 8 + i) as usize];
                                 let decoded = (f64::from(q) / 255.0 - 0.5) * f64::from(scale);
                                 if teacher.abs() <= f64::from(scale) * 0.5 {
@@ -367,6 +373,24 @@ fn gpu_baked_atlas_matches_the_teacher_at_brick_samples() {
                             }
                         }
                     }
+                    if level_bounds_checked < 1 {
+                        let (sample_min, sample_max) = renderer
+                            .read_sample_bounds(slot)
+                            .expect("sample extrema readback");
+                        assert!(sample_min <= sample_max);
+                        assert!(
+                            (f64::from(sample_min) - teacher_min).abs() <= 0.5 * step + 1e-4,
+                            "level {level} brick {x},{y},{z}: sample min {sample_min} \
+                             vs teacher {teacher_min}, step {step}",
+                        );
+                        assert!(
+                            (f64::from(sample_max) - teacher_max).abs() <= 0.5 * step + 1e-4,
+                            "level {level} brick {x},{y},{z}: sample max {sample_max} \
+                             vs teacher {teacher_max}, step {step}",
+                        );
+                        bounds_checked += 1;
+                        level_bounds_checked += 1;
+                    }
                     level_checked += 1;
                 }
             }
@@ -375,6 +399,7 @@ fn gpu_baked_atlas_matches_the_teacher_at_brick_samples() {
     }
     assert!(checked > 5_000, "only {checked} samples checked");
     assert!(surface_bricks > 0, "no surface brick was sampled");
+    assert!(bounds_checked > 0, "no brick sample extrema were checked");
 }
 
 #[test]

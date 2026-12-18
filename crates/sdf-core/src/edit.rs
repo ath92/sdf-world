@@ -180,6 +180,8 @@ pub struct EditList {
     // Determined from the final world-space nodes. The brick planner uses
     // this certificate repeatedly during ordered dominance folds.
     distance_bounds: Vec<bool>,
+    /// Any mapped operand invalidates the immutable-base cache assumption.
+    deformed_count: usize,
     /// Immutable material palette for this list.
     materials: Vec<Material>,
 }
@@ -212,6 +214,7 @@ impl EditList {
         let mut edit = Edit::new(op, node);
         edit.id = id;
         edit.material = material;
+        self.deformed_count += usize::from(edit.node.has_deformation());
         self.distance_bounds.push(edit.has_distance_bound());
         self.edits.push(edit);
         id
@@ -267,6 +270,21 @@ impl EditList {
 
     pub fn edits(&self) -> &[Edit] {
         &self.edits
+    }
+
+    /// Replace one edit's node in place, updating cached bounds and
+    /// deformation flags. Used when a transport worker rebuilds wrappers.
+    pub fn replace_node(&mut self, index: usize, node: Node) {
+        let edit = &mut self.edits[index];
+        self.deformed_count -= usize::from(edit.node.has_deformation());
+        self.deformed_count += usize::from(node.has_deformation());
+        edit.aabb = node.aabb().expand(edit.op.blend());
+        edit.node = node;
+        self.distance_bounds[index] = edit.has_distance_bound();
+    }
+
+    pub fn has_deformation(&self) -> bool {
+        self.deformed_count != 0
     }
 
     pub(crate) fn has_distance_bound(&self, index: usize) -> bool {
@@ -407,6 +425,11 @@ impl EditList {
         if list.edits.is_empty() {
             return Err(EditError::Empty);
         }
+        list.deformed_count = list
+            .edits
+            .iter()
+            .filter(|e| e.node.has_deformation())
+            .count();
         list.distance_bounds = list.edits.iter().map(Edit::has_distance_bound).collect();
         Ok(list)
     }

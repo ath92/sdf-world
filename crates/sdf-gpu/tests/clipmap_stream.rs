@@ -3,7 +3,8 @@
 
 use sdf_core::brickmap::BRICK_GRID;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
-use sdf_core::{Camera, Node, RenderSettings, Tape, Vec3, compile};
+use sdf_core::revision::EditSession;
+use sdf_core::{Camera, Node, RenderSettings, Tape, Vec3, Warp, compile};
 use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext, GpuTeacher};
 
 fn context() -> GpuContext {
@@ -1336,4 +1337,79 @@ fn gpu_world_pages_submit_classification_after_the_trace() {
         ctx.wait().unwrap();
     }
     panic!("regional classifier did not submit");
+}
+
+#[test]
+fn gpu_deformation_bake_reads_back_sample_bounds() {
+    let ctx = context();
+    let base = Node::sphere(4.0);
+    let focus = Vec3::new(0.0, 0.0, 4.0);
+    let cfg = ClipmapConfig {
+        base_extent: 16.0,
+        levels: 2,
+        grid: BRICK_GRID,
+        focus_bias: 0.0,
+        coverage: Coverage::Ring,
+    };
+    let plan = ClipmapPlan::plan(
+        &base,
+        Clipmap::around(cfg, focus).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let mut renderer =
+        ClipmapRenderer::new_streaming(ctx.device(), ctx.queue(), &base, plan, render_config(1.0))
+            .unwrap();
+    let forward = Vec3::new(0.0, 0.0, -1.0);
+    renderer
+        .stream_step(&base, focus, forward, 0.8, 8192)
+        .unwrap();
+    assert_eq!(
+        renderer.stream().unwrap().sample_bounds_count(),
+        0,
+        "an undeformed scene must not pay for sample-bound readbacks"
+    );
+
+    let list = sdf_core::EditList::from_node(&base).expect("flatten");
+    let mut session = EditSession::from_edit_list(list);
+    let warp = Warp::grab(focus, 1.5, Vec3::new(0.0, 0.0, 0.15)).unwrap();
+    let state = session.deformation().appended(warp);
+    assert!(session.set_deformation(state));
+    let revision = session.freeze();
+    assert!(renderer.queue_revision(revision));
+
+    let mut published = false;
+    let mut bounds_seen = false;
+    for _ in 0..600 {
+        let step = renderer
+            .stream_step(&base, focus, forward, 0.8, 8192)
+            .unwrap();
+        assert!(step.failed.is_none(), "{:?}", step.failed);
+        if step.published.is_some() {
+            published = true;
+        }
+        if renderer.stream().unwrap().sample_bounds_count() > 0 {
+            bounds_seen = true;
+        }
+        if published && bounds_seen {
+            break;
+        }
+        ctx.wait().unwrap();
+    }
+    assert!(published, "the deformation edit did not publish");
+    assert!(
+        bounds_seen,
+        "the deformation bake read back no sample bounds"
+    );
+
+    let stream = renderer.stream().unwrap();
+    let slot = (0..100_000u32)
+        .find(|&slot| stream.slot_sample_bounds(slot).is_some())
+        .expect("a loaded sample-bound slot");
+    let (lo, hi) = stream.slot_sample_bounds(slot).expect("sample bounds");
+    let (raw_lo, raw_hi) = renderer
+        .read_sample_bounds(slot)
+        .expect("raw sample bounds");
+    assert!((lo - (f64::from(raw_lo) - 1e-4)).abs() < 1e-6);
+    assert!((hi - (f64::from(raw_hi) + 1e-4)).abs() < 1e-6);
 }

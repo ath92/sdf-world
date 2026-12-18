@@ -58,6 +58,28 @@ const FEEDBACK_BYTES: u64 = (FEEDBACK_WORDS * size_of::<u32>()) as u64;
 /// Bricks a streaming bake submits in one dispatch. The job buffer is sized for
 /// this; larger frames split at a level boundary.
 const STREAM_JOBS: usize = 8192;
+/// Dirty cells a pure edit may plan in one interactive step, before the edit
+/// deadline. The camera streaming budget stays at its own smaller value so
+/// sculpting does not wait four or more frames for every preview.
+const EDIT_PLAN_CELLS: usize = 8192;
+
+/// Dirty cells to offer the planner in one step. A pure foreground edit gets
+/// its own cap (still bounded by the cooperative edit deadline); camera work
+/// and the between-frame extra step keep the smaller streaming budget.
+fn edit_step_cells(
+    max_bricks: usize,
+    edit_cells: usize,
+    interactive: bool,
+    between_frames: bool,
+    timed_edit: bool,
+    camera_work: bool,
+) -> usize {
+    if interactive && !between_frames && timed_edit && !camera_work {
+        max_bricks.max(edit_cells)
+    } else {
+        max_bricks
+    }
+}
 /// Reference words a streaming bake can hold at once. A brick costs two words
 /// per active edit; the worst measured coarse brick has 231 active edits, so a
 /// 8192-brick batch needs under 4 Mi words.
@@ -97,6 +119,13 @@ struct PendingClassification {
     batch: ClassifyBatch,
     readback: crate::classify::ClassifyReadback,
     submission: ClassifierSubmission,
+}
+
+/// A pending readback of exact per-brick sample extrema from the bake.
+struct SampleBoundsReadback {
+    buffer: wgpu::Buffer,
+    entries: Vec<(u32, u64)>,
+    ready: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
 struct PendingPageFeedback {
@@ -240,6 +269,10 @@ struct GpuBrickMeta {
     scale: f32,
     aabb_max: [f32; 3],
     flags: u32,
+    sample_min: f32,
+    sample_max: f32,
+    pad0: f32,
+    pad1: f32,
 }
 
 /// Stackless BVH: internal nodes have dims.x == 0; escape skips a subtree.
@@ -811,6 +844,9 @@ pub struct ClipmapRenderer {
     studio_background: bool,
     /// Soft CPU planning slice; preparation, bake, and publication are separate.
     stream_plan_budget_ms: f64,
+    /// Dirty cells a pure edit may plan in one interactive step. Camera
+    /// streaming keeps its own, smaller cell budget.
+    stream_edit_cells: usize,
     /// Copy coincident-lattice bricks instead of baking them twice.
     edit_alias_coincident: bool,
     /// Threads the edit-planning worker may use; `0` picks from the machine.
@@ -828,6 +864,12 @@ pub struct ClipmapRenderer {
     /// GPU brick classifier, present when [`ClassifyMode`] is not `Off`.
     classifier: Option<crate::classify::Classifier>,
     pending_classification: Option<PendingClassification>,
+    /// Exact sample extrema readback for later dominance proofs.
+    sample_bounds_pending: Option<SampleBoundsReadback>,
+    sample_bounds_queue: BTreeMap<u32, u64>,
+    /// Existing published slots have been queued for sample-bound readback
+    /// once a deformation field is present.
+    sample_bounds_seeded: bool,
     render_first_streaming: bool,
     deferred_classifier_budget: Option<usize>,
     deferred_classifier_error: Option<String>,
@@ -962,20 +1004,9 @@ impl ClipmapRenderer {
         let focus = plan.clipmap.focus();
 
         // --- shaders -----------------------------------------------------
-        let bake_source = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
-            include_str!("fbm_terrain.wgsl"),
-            include_str!("tape_eval.wgsl"),
-            include_str!("bake_tape_eval.wgsl"),
-            include_str!("tape_range.wgsl"),
-            include_str!("material_fold.wgsl"),
-            include_str!("clipmap_bake.wgsl")
-        );
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-clipmap-bake"),
-            source: wgpu::ShaderSource::Wgsl(
-                crate::sampled_field_shader(&bake_source, &["constants", "pruned_consts"]).into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(bake_shader_source().into()),
         });
         let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sdf-clipmap-bake-layout"),
@@ -1249,6 +1280,10 @@ impl ClipmapRenderer {
                 scale: 0.0,
                 aabb_max: [0.0; 3],
                 flags: 0,
+                sample_min: 0.0,
+                sample_max: 0.0,
+                pad0: 0.0,
+                pad1: 0.0,
             };
             meta_count
         ];
@@ -1681,6 +1716,9 @@ impl ClipmapRenderer {
             corpus_cache: CorpusCache::default(),
             classifier,
             pending_classification: None,
+            sample_bounds_pending: None,
+            sample_bounds_queue: BTreeMap::new(),
+            sample_bounds_seeded: false,
             render_first_streaming: false,
             deferred_classifier_budget: None,
             deferred_classifier_error: None,
@@ -1705,6 +1743,7 @@ impl ClipmapRenderer {
             focus_bias: 0.0,
             studio_background: false,
             stream_plan_budget_ms: 2.0,
+            stream_edit_cells: EDIT_PLAN_CELLS,
             edit_alias_coincident: true,
             edit_worker_threads: 0,
             measure_plan_timings: false,
@@ -1854,6 +1893,14 @@ impl ClipmapRenderer {
         self.stream = Some(stream);
         self.revision = Some(revision.clone());
         self.detail_revision = revision.number;
+        self.sample_bounds_seeded = false;
+        if self
+            .stream_bake
+            .as_ref()
+            .is_some_and(|bake| bake.corpus.has_deformation())
+        {
+            self.seed_sample_bounds_from_published();
+        }
         Ok(())
     }
 
@@ -3039,6 +3086,10 @@ impl ClipmapRenderer {
         if self.stream.is_none() {
             return Err("clipmap renderer is not streaming".to_string());
         }
+        // Apply any completed sample-bound readback before this revision's
+        // dominance proof. It never blocks; until it arrives the proof uses
+        // the conservative field intervals.
+        self.poll_sample_bounds();
         let profile = std::env::var_os("SDF_STREAM_PROFILE").is_some();
         let profile_start = Instant::now();
         self.deferred_classifier_budget = None;
@@ -3170,6 +3221,17 @@ impl ClipmapRenderer {
             }
         }
         let corpus_ms = corpus_started.elapsed().as_secs_f64() * 1000.0;
+        let deformed_scene = self
+            .stream_bake
+            .as_ref()
+            .is_some_and(|bake| bake.corpus.has_deformation());
+        if deformed_scene {
+            self.seed_sample_bounds_from_published();
+        } else if self.stream_bake.is_some() {
+            // A later deformation may arrive after camera/edits baked new
+            // bricks without sample bounds. Seed those on the next field.
+            self.sample_bounds_seeded = false;
+        }
 
         let profile_maybe = profile_start.elapsed().as_secs_f64() * 1000.0;
         let stream = self.stream.as_ref().expect("stream");
@@ -3250,7 +3312,11 @@ impl ClipmapRenderer {
         let classify_on = self.classify_mode == ClassifyMode::On
             && self.classifier.is_some()
             && !teleport_catchup
-            && !stream.has_pending_camera_scan();
+            && !stream.has_pending_camera_scan()
+            && self
+                .stream_bake
+                .as_ref()
+                .is_some_and(|bake| !bake.corpus.has_deformation());
         if failed.is_none() && classify_on && can_advance {
             let classify_started = Instant::now();
             // Every candidate may become a bake job, so budget candidates
@@ -3286,7 +3352,6 @@ impl ClipmapRenderer {
                 .cloned()
                 .or_else(|| self.revision.clone())
                 .ok_or_else(|| "streaming renderer has no scene revision".to_string())?;
-            let mut remaining = max_bricks;
             let budget_camera_work = camera_work_budget_ms.is_some();
             let timed_edit = self
                 .stream
@@ -3294,6 +3359,17 @@ impl ClipmapRenderer {
                 .expect("stream")
                 .pending_revision()
                 .is_some();
+            // A pure edit is already bounded by the cooperative edit deadline.
+            // Give it enough cells to publish in one frame instead of pacing
+            // the deformation preview behind the camera's streaming budget.
+            let mut remaining = edit_step_cells(
+                max_bricks,
+                self.stream_edit_cells,
+                interactive,
+                between_frames.is_some(),
+                timed_edit,
+                budget_camera_work,
+            );
             let mut plan_call_ms = 0.0_f64;
             let pending_before_loop = self
                 .stream
@@ -3384,6 +3460,10 @@ impl ClipmapRenderer {
                     self.stats.bake_ms,
                     self.stream.as_ref().expect("stream").pending_bricks(),
                 );
+            }
+            if deformed_scene && failed.is_none() && !jobs.is_empty() {
+                self.queue_sample_bounds(&jobs);
+                self.start_sample_bounds_readback();
             }
         }
         if self.classify_mode == ClassifyMode::Shadow && failed.is_none() && !jobs.is_empty() {
@@ -3798,7 +3878,13 @@ impl ClipmapRenderer {
     /// a real dirty set. It counts false negatives (a CPU-planned brick the GPU
     /// called empty) and lost active edits, and never changes the frame.
     fn shadow_classify(&mut self, jobs: &[StreamJob]) -> Result<(), String> {
-        if jobs.is_empty() || self.classifier.is_none() {
+        if jobs.is_empty()
+            || self.classifier.is_none()
+            || self
+                .stream_bake
+                .as_ref()
+                .is_some_and(|bake| bake.corpus.has_deformation())
+        {
             return Ok(());
         }
         let Some(clipmap) = self
@@ -3918,6 +4004,167 @@ impl ClipmapRenderer {
             );
         }
         Ok(())
+    }
+
+    /// Queue sample-extrema readback for slots baked by streaming jobs.
+    ///
+    /// Callers do this only while the target corpus contains a deformation
+    /// field; undeformed scenes avoid the readback traffic entirely.
+    fn queue_sample_bounds(&mut self, jobs: &[StreamJob]) {
+        let mut entries = Vec::with_capacity(jobs.len());
+        if let Some(stream) = self.stream.as_ref() {
+            for job in jobs {
+                if let Some(generation) = stream.slot_generation(job.slot) {
+                    entries.push((job.slot, generation));
+                }
+            }
+        }
+        for (slot, generation) in entries {
+            self.sample_bounds_queue.insert(slot, generation);
+        }
+    }
+
+    /// Queue sample bounds for every currently published slot the first time
+    /// a deformation field is present. Camera/initial bakes predate the field
+    /// and would otherwise leave the proof with only continuous bounds.
+    fn seed_sample_bounds_from_published(&mut self) {
+        if self.sample_bounds_seeded {
+            return;
+        }
+        self.sample_bounds_seeded = true;
+        let tokens = self
+            .stream
+            .as_ref()
+            .map(ClipmapStream::published_slot_tokens)
+            .unwrap_or_default();
+        if tokens.is_empty() {
+            return;
+        }
+        let mut entries = Vec::with_capacity(tokens.len());
+        if let Some(stream) = self.stream.as_ref() {
+            for (slot, generation) in tokens {
+                if stream.slot_sample_bounds(slot).is_none() {
+                    entries.push((slot, generation));
+                }
+            }
+        }
+        for (slot, generation) in entries {
+            self.sample_bounds_queue.insert(slot, generation);
+        }
+        self.start_sample_bounds_readback();
+    }
+
+    /// Start one non-blocking readback of the queued slots' metadata.
+    ///
+    /// The bake workgroup already computed exact sample min/max for R8
+    /// quantisation. Copying the meta entries here avoids re-evaluating any
+    /// field on the CPU. At most 8192 slots are read per request so a burst of
+    /// edits cannot create an unbounded staging buffer; the rest stay queued.
+    fn start_sample_bounds_readback(&mut self) {
+        if self.sample_bounds_pending.is_some() {
+            return;
+        }
+        let mut entries: Vec<(u32, u64)> = Vec::new();
+        while entries.len() < STREAM_JOBS {
+            let Some((slot, generation)) = self.sample_bounds_queue.pop_first() else {
+                break;
+            };
+            // Preview slots and retired bricks can leave stale tokens behind.
+            // Drop them before allocating a staging buffer; a current token
+            // may also already have been filled by a seed readback.
+            if let Some(stream) = self.stream.as_ref() {
+                if stream.slot_generation(slot) != Some(generation) {
+                    continue;
+                }
+                if stream.slot_sample_bounds(slot).is_some() {
+                    continue;
+                }
+            }
+            entries.push((slot, generation));
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let meta_size = size_of::<GpuBrickMeta>() as u64;
+        let bytes = entries.len() as u64 * meta_size;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-clipmap-sample-bounds-readback"),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-clipmap-sample-bounds-copy"),
+            });
+        let mut start_index = 0usize;
+        while start_index < entries.len() {
+            let start_slot = entries[start_index].0;
+            let mut end_index = start_index + 1;
+            while end_index < entries.len() && entries[end_index].0 == entries[end_index - 1].0 + 1
+            {
+                end_index += 1;
+            }
+            let count = (end_index - start_index) as u64;
+            encoder.copy_buffer_to_buffer(
+                &self.meta,
+                u64::from(start_slot) * meta_size,
+                &buffer,
+                start_index as u64 * meta_size,
+                count * meta_size,
+            );
+            start_index = end_index;
+        }
+        self.queue.submit(Some(encoder.finish()));
+        let (tx, ready) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        self.sample_bounds_pending = Some(SampleBoundsReadback {
+            buffer,
+            entries,
+            ready,
+        });
+    }
+
+    /// Poll the in-flight sample-bounds readback without waiting for the GPU.
+    fn poll_sample_bounds(&mut self) {
+        if let Some(pending) = self.sample_bounds_pending.as_ref() {
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            let mapped = match pending.ready.try_recv() {
+                Ok(result) => result.is_ok(),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+            };
+            let pending = self
+                .sample_bounds_pending
+                .take()
+                .expect("checked sample-bounds readback");
+            if mapped {
+                let meta_size = size_of::<GpuBrickMeta>();
+                let mut bounds = Vec::with_capacity(pending.entries.len());
+                {
+                    let data = pending.buffer.slice(..).get_mapped_range();
+                    for (index, &(slot, generation)) in pending.entries.iter().enumerate() {
+                        let start = index * meta_size;
+                        let meta = bytemuck::pod_read_unaligned::<GpuBrickMeta>(
+                            &data[start..start + meta_size],
+                        );
+                        bounds.push((slot, generation, meta.sample_min, meta.sample_max));
+                    }
+                }
+                pending.buffer.unmap();
+                if let Some(stream) = self.stream.as_mut() {
+                    stream.apply_sample_bounds(&bounds);
+                }
+            }
+            // A failed map leaves the conservative bounds in place; drop the
+            // staging buffer and let subsequent edits try again.
+        }
+        self.start_sample_bounds_readback();
     }
 
     /// Bake dirty edge bricks into their existing atlas slots.
@@ -4938,6 +5185,12 @@ impl ClipmapRenderer {
         }
     }
 
+    /// Set dirty cells a pure interactive edit may plan per step. The edit
+    /// deadline still bounds CPU time; camera streaming keeps `stream_budget`.
+    pub fn set_edit_plan_cells(&mut self, cells: usize) {
+        self.stream_edit_cells = cells.max(1);
+    }
+
     /// True when `SDF_GPU_TIMESTAMPS` enabled this renderer's timestamp pool.
     pub fn gpu_timers_enabled(&self) -> bool {
         self.timers.is_some()
@@ -5428,6 +5681,45 @@ impl ClipmapRenderer {
         ))
     }
 
+    /// Exact sample extrema written beside one baked brick.
+    ///
+    /// This is the same f32 range the CPU store uses for dominance proofs; it
+    /// is exposed for bake-parity tests and diagnostics.
+    pub fn read_sample_bounds(&self, slot: u32) -> Result<(f32, f32), String> {
+        let size = size_of::<GpuBrickMeta>() as u64;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-clipmap-sample-bounds-readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-clipmap-sample-bounds-copy"),
+            });
+        encoder.copy_buffer_to_buffer(&self.meta, u64::from(slot) * size, &buffer, 0, size);
+        self.queue.submit(Some(encoder.finish()));
+        let data = self.map_buffer(&buffer)?;
+        let min_offset = std::mem::offset_of!(GpuBrickMeta, sample_min);
+        let max_offset = std::mem::offset_of!(GpuBrickMeta, sample_max);
+        let min = f32::from_le_bytes([
+            data[min_offset],
+            data[min_offset + 1],
+            data[min_offset + 2],
+            data[min_offset + 3],
+        ]);
+        let max = f32::from_le_bytes([
+            data[max_offset],
+            data[max_offset + 1],
+            data[max_offset + 2],
+            data[max_offset + 3],
+        ]);
+        drop(data);
+        buffer.unmap();
+        Ok((min, max))
+    }
+
     pub fn render(
         &self,
         camera: &Camera,
@@ -5730,34 +6022,7 @@ impl ClipmapRenderer {
         if macro_occupancy {
             constants.push(("MACRO_OCCUPANCY", 1.0));
         }
-        let trace_source = concat!(
-            include_str!("material.wgsl"),
-            "\n",
-            include_str!("cut_pipe.wgsl"),
-            "\n",
-            include_str!("clipmap_trace.wgsl"),
-        );
-        let source = if hit_material_sampling {
-            crate::sampled_field_shader(
-                &format!(
-                    "{trace_source}\n{}\n{}\n{}\n{}\n{}",
-                    include_str!("fbm_terrain.wgsl"),
-                    include_str!("tape_range.wgsl"),
-                    include_str!("material_fold.wgsl"),
-                    include_str!("hit_material.wgsl"),
-                    include_str!("sampled_field.wgsl").replace("FIELD_DATA", "hit_constants"),
-                ),
-                &[],
-            )
-        } else {
-            format!(
-                "{trace_source}\n
-                fn hit_material_enabled() -> bool {{ return false; }}
-                fn evaluate_hit_material(p: vec3<f32>, voxel: f32) -> SurfaceMaterial {{
-                    return SurfaceMaterial(0.0, vec3<f32>(0.0), 0.0, 0.0, 0.0);
-                }}"
-            )
-        };
+        let source = trace_shader_source(hit_material_sampling);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -6448,5 +6713,120 @@ fn sampled_texture_entry_3d_uint(binding: u32) -> wgpu::BindGroupLayoutEntry {
             multisampled: false,
         },
         count: None,
+    }
+}
+
+fn bake_shader_source() -> String {
+    let source = concat!(
+        include_str!("fbm_terrain.wgsl"),
+        "\n",
+        include_str!("tape_eval.wgsl"),
+        "\n",
+        include_str!("bake_tape_eval.wgsl"),
+        "\n",
+        include_str!("deform.wgsl"),
+        "\n",
+        include_str!("tape_range.wgsl"),
+        "\n",
+        include_str!("material_fold.wgsl"),
+        "\n",
+        include_str!("clipmap_bake.wgsl"),
+    );
+    crate::sampled_field_shader(source, &["constants", "pruned_consts"])
+}
+
+fn trace_shader_source(hit_material_sampling: bool) -> String {
+    let trace_source = concat!(
+        include_str!("material.wgsl"),
+        "\n",
+        include_str!("cut_pipe.wgsl"),
+        "\n",
+        include_str!("clipmap_trace.wgsl"),
+    );
+    if hit_material_sampling {
+        crate::sampled_field_shader(
+            &format!(
+                "{trace_source}\n{}\n{}\n{}\n{}\n{}\n{}",
+                include_str!("fbm_terrain.wgsl"),
+                include_str!("tape_range.wgsl"),
+                include_str!("material_fold.wgsl"),
+                include_str!("hit_material.wgsl"),
+                include_str!("deform.wgsl"),
+                include_str!("sampled_field.wgsl").replace("FIELD_DATA", "hit_constants"),
+            ),
+            &[],
+        )
+    } else {
+        format!(
+            "{trace_source}\n
+                fn hit_material_enabled() -> bool {{ return false; }}
+                fn evaluate_hit_material(p: vec3<f32>, voxel: f32) -> SurfaceMaterial {{
+                    return SurfaceMaterial(0.0, vec3<f32>(0.0), 0.0, 0.0, 0.0);
+                }}"
+        )
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod edit_budget_tests {
+    use super::{EDIT_PLAN_CELLS, edit_step_cells};
+
+    #[test]
+    fn only_a_pure_foreground_edit_gets_the_edit_cell_budget() {
+        assert_eq!(
+            edit_step_cells(512, EDIT_PLAN_CELLS, true, false, true, false),
+            8192
+        );
+        assert_eq!(
+            edit_step_cells(512, EDIT_PLAN_CELLS, true, false, true, true),
+            512
+        );
+        assert_eq!(
+            edit_step_cells(512, EDIT_PLAN_CELLS, true, true, true, false),
+            512
+        );
+        assert_eq!(
+            edit_step_cells(512, EDIT_PLAN_CELLS, false, false, true, false),
+            512
+        );
+        assert_eq!(
+            edit_step_cells(2048, EDIT_PLAN_CELLS, true, false, true, false),
+            8192
+        );
+        assert_eq!(
+            edit_step_cells(16384, EDIT_PLAN_CELLS, true, false, true, false),
+            16384
+        );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod deform_shader_tests {
+    #[test]
+    fn clipmap_brick_meta_layout_matches_the_wgsl_struct() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(size_of::<super::GpuBrickMeta>(), 48);
+        assert_eq!(offset_of!(super::GpuBrickMeta, scale), 12);
+        assert_eq!(offset_of!(super::GpuBrickMeta, flags), 28);
+        assert_eq!(offset_of!(super::GpuBrickMeta, sample_min), 32);
+        assert_eq!(offset_of!(super::GpuBrickMeta, sample_max), 36);
+    }
+
+    #[test]
+    fn deformation_bake_and_hit_material_shaders_validate() {
+        for (name, source) in [
+            ("bake", super::bake_shader_source()),
+            ("hit", super::trace_shader_source(true)),
+        ] {
+            let module = wgpu::naga::front::wgsl::parse_str(&source)
+                .unwrap_or_else(|error| panic!("{name} WGSL: {}", error.emit_to_string(&source)));
+            let mut validator = wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|error| panic!("{name} WGSL: {}", error.emit_to_string(&source)));
+        }
     }
 }

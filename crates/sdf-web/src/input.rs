@@ -69,9 +69,20 @@ fn separation(a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
+#[derive(Clone, Copy)]
 pub struct BrushPress {
     pub position: (f64, f64),
     pub timestamp: f64,
+    pub invert: bool,
+}
+
+/// Ordered sculpt input, including a distinct release position. The viewer can
+/// defer the tail of a gesture when the revision queue has backpressure.
+#[derive(Clone, Copy)]
+pub enum SculptEvent {
+    Press(BrushPress),
+    Move((f64, f64)),
+    Release((f64, f64)),
 }
 
 #[derive(Default)]
@@ -91,9 +102,7 @@ pub struct Input {
     brush_enabled: bool,
     sculpt_mode: bool,
     brush_presses: VecDeque<BrushPress>,
-    /// Ordered pointermove positions while a sculpt drag is active. The stroke
-    /// builder consumes every sample rather than only the frame's final cursor.
-    brush_samples: Vec<(f64, f64)>,
+    sculpt_events: Vec<SculptEvent>,
     started: bool,
     pointer_locked: bool,
     pointer_lock_error: bool,
@@ -108,6 +117,7 @@ pub struct Input {
     pub brush_request: Option<f64>,
     pub brush_preset: Option<u8>,
     pub smoothness_request: Option<f64>,
+    pub deformation_strength_request: Option<f64>,
     pub material_request: Option<usize>,
     pub material_color_request: Option<[u8; 3]>,
     pub material_metalness_request: Option<f64>,
@@ -145,7 +155,7 @@ impl Input {
         self.brush_enabled = enabled;
         if !enabled {
             self.brush_presses.clear();
-            self.brush_samples.clear();
+            self.sculpt_events.clear();
             if matches!(
                 self.gesture,
                 Some(PointerGesture::Paint | PointerGesture::Sculpt)
@@ -184,7 +194,6 @@ impl Input {
 
     fn begin_pointer(&mut self, pointer: &PointerEvent) -> bool {
         self.shift_pressed_at = None;
-        self.brush_samples.clear();
         if !self.started {
             return false;
         }
@@ -202,8 +211,21 @@ impl Input {
             {
                 // In the sculpt workspace the second finger leaves the brush
                 // and becomes an orbit/pinch gesture.
-                if self.sculpt_mode {
-                    self.brush_presses.clear();
+                if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
+                    // If the first finger has not been consumed by a frame,
+                    // two-finger navigation never creates a stray dab.
+                    let press = self.sculpt_events.iter().rposition(|event| {
+                        matches!(event, SculptEvent::Press(_) | SculptEvent::Release(_))
+                    });
+                    if let Some(index) = press
+                        .filter(|&index| matches!(self.sculpt_events[index], SculptEvent::Press(_)))
+                    {
+                        self.sculpt_events.truncate(index);
+                        self.drag = None;
+                    } else {
+                        self.sculpt_events
+                            .push(SculptEvent::Release(self.last_position));
+                    }
                 }
                 self.gesture = Some(PointerGesture::Pinch {
                     second: TouchContact { id, position },
@@ -215,10 +237,11 @@ impl Input {
         let shift = pointer.shift_key();
         let gesture = match pointer.button() {
             0 if self.sculpt_mode && !shift && self.brush_enabled => {
-                self.brush_presses.push_back(BrushPress {
+                self.sculpt_events.push(SculptEvent::Press(BrushPress {
                     position,
                     timestamp: pointer.time_stamp(),
-                });
+                    invert: pointer.alt_key(),
+                }));
                 PointerGesture::Sculpt
             }
             0 if self.compact_controls => PointerGesture::TapOrSwivel {
@@ -234,6 +257,7 @@ impl Input {
                 self.brush_presses.push_back(BrushPress {
                     position,
                     timestamp: pointer.time_stamp(),
+                    invert: false,
                 });
                 PointerGesture::Paint
             }
@@ -313,8 +337,12 @@ impl Input {
         if self.pointer_id != Some(id) {
             return;
         }
-        if matches!(self.gesture, Some(PointerGesture::Sculpt)) && buttons & 1 != 0 {
-            self.brush_samples.push(position);
+        if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
+            if buttons & 1 == 0 {
+                self.sculpt_events.push(SculptEvent::Release(position));
+            } else {
+                self.sculpt_events.push(SculptEvent::Move(position));
+            }
         }
         // A chorded mouse release can arrive as pointermove.
         match self.gesture {
@@ -366,10 +394,8 @@ impl Input {
     fn release_pointer(&mut self, pointer: &PointerEvent) {
         if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
             let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
-            if self.last_position != position {
-                self.brush_samples.push(position);
-                self.last_position = position;
-            }
+            self.sculpt_events.push(SculptEvent::Release(position));
+            self.last_position = position;
             self.cursor = Some(position);
         } else if matches!(self.gesture, Some(PointerGesture::TapOrSwivel { .. }))
             && pointer.button() == 0
@@ -386,6 +412,7 @@ impl Input {
                     self.brush_presses.push_back(BrushPress {
                         position,
                         timestamp,
+                        invert: false,
                     });
                 }
             }
@@ -429,16 +456,23 @@ impl Input {
     }
 
     pub fn cancel_pointer(&mut self) {
+        if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
+            self.sculpt_events
+                .push(SculptEvent::Release(self.last_position));
+        }
         self.end_pointer();
         self.drag = None;
         self.pinch_pixels = 0.0;
         self.two_finger_dx = 0.0;
         self.two_finger_dy = 0.0;
         self.brush_presses.clear();
-        self.brush_samples.clear();
         self.shift_pressed_at = None;
         self.look_dx = 0.0;
         self.look_dy = 0.0;
+    }
+
+    pub fn clear_sculpt_events(&mut self) {
+        self.sculpt_events.clear();
     }
 
     pub fn leave_canvas(&mut self) {
@@ -516,7 +550,7 @@ impl Input {
             slow: self.keys.contains("ControlLeft") || self.keys.contains("ControlRight"),
             viewport_height: self.viewport_height,
             brush_press: self.brush_presses.pop_front(),
-            brush_samples: std::mem::take(&mut self.brush_samples),
+            sculpt_events: std::mem::take(&mut self.sculpt_events),
             brush_held: matches!(
                 self.gesture,
                 Some(PointerGesture::Paint | PointerGesture::Sculpt)
@@ -538,6 +572,7 @@ impl Input {
             brush_request: self.brush_request.take(),
             brush_preset: self.brush_preset.take(),
             smoothness_request: self.smoothness_request.take(),
+            deformation_strength_request: self.deformation_strength_request.take(),
             material_request: self.material_request.take(),
             material_color_request: self.material_color_request.take(),
             material_metalness_request: self.material_metalness_request.take(),
@@ -583,10 +618,9 @@ pub struct FrameInput {
     pub slow: bool,
     pub viewport_height: f64,
     pub brush_press: Option<BrushPress>,
-    /// Ordered pointer samples collected during this frame's sculpt drag.
-    pub brush_samples: Vec<(f64, f64)>,
+    pub sculpt_events: Vec<SculptEvent>,
     pub brush_held: Option<(f64, f64)>,
-    /// Alt held in the sculpt workspace: flip the brush between add and subtract.
+    /// Modifier state for ordinary brush stamps. Sculpt captures Alt at press.
     pub invert: bool,
     pub look: Option<(f64, f64)>,
     pub pointer_locked: bool,
@@ -596,6 +630,7 @@ pub struct FrameInput {
     pub brush_request: Option<f64>,
     pub brush_preset: Option<u8>,
     pub smoothness_request: Option<f64>,
+    pub deformation_strength_request: Option<f64>,
     pub material_request: Option<usize>,
     pub material_color_request: Option<[u8; 3]>,
     pub material_metalness_request: Option<f64>,
@@ -884,8 +919,16 @@ pub fn install(
                             {
                                 state.smooth_brush_toggle ^= true;
                             }
-                            "KeyZ" if key.shift_key() && sculpt => state.redo = true,
-                            "KeyZ" => state.undo = true,
+                            "KeyZ" if key.shift_key() && sculpt => {
+                                key.prevent_default();
+                                state.redo = true;
+                            }
+                            "KeyZ" => {
+                                if sculpt {
+                                    key.prevent_default();
+                                }
+                                state.undo = true;
+                            }
                             "KeyB"
                                 if !sculpt
                                     && !key.ctrl_key()
@@ -1064,7 +1107,7 @@ pub fn query_param(key: &str) -> Option<String> {
             continue;
         };
         if name == key {
-            return Some(js_sys::decode_uri_component(value).ok()?.as_string()?);
+            return js_sys::decode_uri_component(value).ok()?.as_string();
         }
     }
     None

@@ -48,6 +48,11 @@ struct BrickMeta {
     scale: f32,
     aabb_max: vec3<f32>,
     flags: u32,
+    // Exact unquantised sample extrema, used by the CPU reuse proof.
+    sample_min: f32,
+    sample_max: f32,
+    pad0: f32,
+    pad1: f32,
 };
 
 struct Hit {

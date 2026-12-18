@@ -7,7 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=21" />
-    <link rel="stylesheet" href="./sculpt.css?v=4" />
+    <link rel="stylesheet" href="./sculpt.css?v=5" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -127,8 +127,14 @@
             <button id="sculpt-add" class="sculpt-op" type="button" aria-pressed="true">+ Add</button>
             <button id="sculpt-subtract" class="sculpt-op" type="button" aria-pressed="false">− Subtract</button>
           </div>
+          <div class="sculpt-operation sculpt-deform-tools" role="group" aria-label="Deformation brushes">
+            <button id="sculpt-grab" class="sculpt-op" type="button" title="Drag to move the surface" aria-pressed="false">Grab</button>
+            <button id="sculpt-pinch" class="sculpt-op" type="button" title="Drag to pinch (Alt expands)" aria-pressed="false">Pinch</button>
+            <button id="sculpt-expand" class="sculpt-op" type="button" title="Drag to expand (Alt pinches)" aria-pressed="false">Expand</button>
+          </div>
+          <div id="sculpt-tool-hint" class="sculpt-tool-hint" aria-live="polite">Alt swaps Add and Subtract.</div>
         </div>
-        <label class="sculpt-field">
+        <label class="sculpt-field" data-csg-only>
           <span class="sculpt-label">Material <span class="sculpt-note">for + Add strokes</span></span>
           <select id="sculpt-material" class="sculpt-select">
             <option value="0">Inherit surface</option>
@@ -139,16 +145,16 @@
             <option value="5">Custom</option>
           </select>
         </label>
-        <label class="sculpt-color-field">
+        <label class="sculpt-color-field" data-csg-only>
           <span class="sculpt-label">Color</span>
           <input id="sculpt-material-color" class="sculpt-color" type="color" value="#e4ddd0" aria-label="Custom material color" />
         </label>
-        <label class="sculpt-range">
+        <label class="sculpt-range" data-csg-only>
           <span class="sculpt-label">Metal</span>
           <input id="sculpt-material-metalness" type="range" min="0" max="100" step="1" value="0" />
           <output id="sculpt-material-metalness-value" class="sculpt-value">0%</output>
         </label>
-        <label class="sculpt-range">
+        <label class="sculpt-range" data-csg-only>
           <span class="sculpt-label">Rough</span>
           <input id="sculpt-material-roughness" type="range" min="0" max="100" step="1" value="65" />
           <output id="sculpt-material-roughness-value" class="sculpt-value">65%</output>
@@ -158,10 +164,15 @@
           <input id="sculpt-size" type="range" min="5" max="80" step="1" value="25" />
           <output id="sculpt-size-value" class="sculpt-value">25 cm</output>
         </label>
-        <label class="sculpt-range">
+        <label class="sculpt-range" data-csg-only>
           <span class="sculpt-label">Smooth</span>
           <input id="sculpt-smoothness" type="range" min="0" max="100" step="1" value="50" />
           <output id="sculpt-smoothness-value" class="sculpt-value">50%</output>
+        </label>
+        <label class="sculpt-range" data-deformation-only>
+          <span class="sculpt-label">Strength</span>
+          <input id="sculpt-strength" type="range" min="10" max="100" step="1" value="100" />
+          <output id="sculpt-strength-value" class="sculpt-value">100%</output>
         </label>
         <div class="sculpt-actions">
           <button id="sculpt-undo" type="button" title="Undo last stroke (Z)" disabled>Undo <kbd>Z</kbd></button>
@@ -170,7 +181,7 @@
       </div>
       <div class="sculpt-hint">
         <span><b>Drag</b> sculpt</span>
-        <span><b>Alt</b> subtract</span>
+        <span><b>Alt</b> invert brush</span>
         <span><b>Drag off the clay</b> orbit</span>
         <span><b>WASD</b> move</span>
         <span><b>Scroll</b> zoom</span>

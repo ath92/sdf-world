@@ -85,6 +85,7 @@ pub(crate) struct GpuTapeInfo {
     pub(crate) instr_count: u32,
     pub(crate) const_offset: u32,
     pub(crate) output_reg: u32,
+    /// Count in low 8 bits, clipmap deformation address in high 24 bits.
     pub(crate) registers: u32,
     /// Palette material id + 1 for a per-edit record; zero for per-brick ranges.
     pub(crate) material: u32,
@@ -334,10 +335,14 @@ impl BrickmapRenderer {
         let atlas_bytes = u64::from(atlas_width).pow(3);
 
         let bake_source = format!(
-            "{}\n{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}\n{}",
             include_str!("fbm_terrain.wgsl"),
             include_str!("tape_eval.wgsl"),
             include_str!("bake_tape_eval.wgsl"),
+            r#"struct DeformPoint { field: u32, point: vec3<f32> };
+                fn map_deform_point(p: vec3<f32>, registers: u32, previous: DeformPoint) -> DeformPoint {
+                    return previous;
+                }"#,
             include_str!("tape_range.wgsl"),
             include_str!("brickmap_bake.wgsl")
         );

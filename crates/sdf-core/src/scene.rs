@@ -14,6 +14,12 @@ pub const MAX_DEPTH: usize = 1024;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     Primitive(Primitive),
+    /// Inverse world-space map shared by operands sculpted together. The
+    /// clipmap keeps it separate from the child's scalar instruction tape.
+    Deform {
+        field: std::sync::Arc<crate::DeformField>,
+        child: Box<Node>,
+    },
     Transform {
         transform: Transform,
         child: Box<Node>,
@@ -171,6 +177,11 @@ impl Node {
                         tag(hash, u64::from(terrain.seed));
                     }
                 },
+                Node::Deform { field, child } => {
+                    tag(hash, 21);
+                    tag(hash, field.fingerprint());
+                    walk(hash, child);
+                }
                 Node::Transform { transform, child } => {
                     tag(hash, 7);
                     v3(hash, transform.translation);
@@ -402,6 +413,7 @@ impl Node {
     pub fn eval(&self, p: Vec3) -> f64 {
         match self {
             Self::Primitive(primitive) => primitive.eval(p),
+            Self::Deform { field, child } => child.eval(field.map(p)),
             Self::Transform { transform, child } => child.eval(transform.world_to_local_point(p)),
             Self::ScaleExact { scale, child } => child.eval(p / *scale) * scale.abs(),
             Self::Union(children) => children
@@ -431,6 +443,50 @@ impl Node {
         }
     }
 
+    /// Pick a sculpted surface in world space. Away from the brush a global
+    /// gradient bound can be much larger than the local one. Advance across
+    /// a longer segment only after its field interval excludes the surface.
+    pub fn trace_deformed(&self, ray: &crate::Ray) -> Option<(f64, Vec3)> {
+        let lipschitz = self.lipschitz().max(1.0);
+        let speed = ray.dir.length();
+        if !speed.is_finite() || speed == 0.0 || !lipschitz.is_finite() {
+            return None;
+        }
+        let mut t = 0.0;
+        let steps = (256.0 * lipschitz).min(8192.0) as usize;
+        for _ in 0..steps {
+            let p = ray.at(t);
+            let d = self.eval(p).abs();
+            if !d.is_finite() {
+                return None;
+            }
+            if d < 1e-3 {
+                return Some((t, p));
+            }
+            let mut step = d / lipschitz;
+            if lipschitz > 2.0 {
+                // Strong, overlapping gestures can make the global bound
+                // very loose. Shorten the proposed segment until its interval
+                // proves it safe or the ordinary Lipschitz step wins.
+                let mut candidate = 0.9 * d;
+                while candidate > step {
+                    let q = ray.at(t + candidate / speed);
+                    let bound = self.interval(&Aabb::new(p.min(q), p.max(q)));
+                    if bound.lo > 0.0 || bound.hi < 0.0 {
+                        step = candidate;
+                        break;
+                    }
+                    candidate *= 0.5;
+                }
+            }
+            t += step / speed;
+            if t * speed > 5000.0 {
+                break;
+            }
+        }
+        None
+    }
+
     pub fn aabb(&self) -> Aabb {
         // Expand once by the largest blend radius in the subtree. Expanding at
         // every nested smooth-union level accumulates O(number of children * k)
@@ -443,6 +499,7 @@ impl Node {
             Self::Primitive(_) => 0.0,
             Self::ScaleExact { scale, child } => child.max_blend_radius() * scale.abs(),
             Self::Transform { child, .. }
+            | Self::Deform { child, .. }
             | Self::Offset { child, .. }
             | Self::Shell { child, .. }
             | Self::Repeat { child, .. }
@@ -463,6 +520,9 @@ impl Node {
     fn aabb_no_smooth(&self) -> Aabb {
         match self {
             Self::Primitive(primitive) => primitive.aabb(),
+            Self::Deform { field, child } => {
+                child.aabb_no_smooth().expand(field.max_displacement())
+            }
             Self::Transform { transform, child } => {
                 child.aabb_no_smooth().transform(&transform.to_mat4())
             }
@@ -527,6 +587,7 @@ impl Node {
     pub fn lipschitz(&self) -> f64 {
         match self {
             Self::Primitive(primitive) => primitive.lipschitz(),
+            Self::Deform { field, child } => child.lipschitz() * field.lipschitz(),
             Self::Transform { transform, child } => {
                 child.lipschitz() / transform.scale.abs().min_element()
             }
@@ -553,6 +614,7 @@ impl Node {
         }
         match self {
             Self::Primitive(primitive) => primitive.validate(),
+            Self::Deform { child, .. } => child.validate_depth(depth + 1),
             Self::Transform { transform, child } => {
                 if !transform.is_finite() {
                     return Err(SceneError::NonFinite("transform"));
@@ -641,10 +703,32 @@ impl Node {
         }
     }
 
+    /// True when this subtree contains an inverse deformation wrapper,
+    /// including one below a transform or an opaque operator.
+    pub fn has_deformation(&self) -> bool {
+        match self {
+            Self::Primitive(_) => false,
+            Self::Deform { .. } => true,
+            Self::Transform { child, .. }
+            | Self::ScaleExact { child, .. }
+            | Self::Offset { child, .. }
+            | Self::Shell { child, .. }
+            | Self::Repeat { child, .. }
+            | Self::RepeatMod { child, .. } => child.has_deformation(),
+            Self::Union(children) | Self::Intersection(children) => {
+                children.iter().any(Node::has_deformation)
+            }
+            Self::Difference { a, b }
+            | Self::SmoothUnion { a, b, .. }
+            | Self::SmoothIntersection { a, b, .. }
+            | Self::SmoothDifference { a, b, .. } => a.has_deformation() || b.has_deformation(),
+        }
+    }
+
     pub fn node_count(&self) -> usize {
         match self {
             Self::Primitive(_) => 1,
-            Self::Transform { child, .. } => 1 + child.node_count(),
+            Self::Deform { child, .. } | Self::Transform { child, .. } => 1 + child.node_count(),
             Self::Union(children) | Self::Intersection(children) => {
                 1 + children.iter().map(Node::node_count).sum::<usize>()
             }
@@ -663,7 +747,7 @@ impl Node {
     pub fn primitive_count(&self) -> usize {
         match self {
             Self::Primitive(_) => 1,
-            Self::Transform { child, .. } => child.primitive_count(),
+            Self::Deform { child, .. } | Self::Transform { child, .. } => child.primitive_count(),
             Self::Union(children) | Self::Intersection(children) => {
                 children.iter().map(Node::primitive_count).sum()
             }

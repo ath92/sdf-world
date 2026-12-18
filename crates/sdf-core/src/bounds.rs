@@ -176,6 +176,9 @@ impl Node {
                 Primitive::Plane { .. } | Primitive::Slab { .. } | Primitive::FbmTerrain(_),
             ) => false,
             Self::Primitive(_) => true,
+            // The mapped AABB includes a displacement margin on every side.
+            // Every point mapped inside the original box lies inside that margin.
+            Self::Deform { child, .. } => child.has_aabb_distance_bound(),
             Self::Transform { transform, child } => {
                 transform.scale.abs().max_element() <= 1.0 && child.has_aabb_distance_bound()
             }
@@ -197,6 +200,7 @@ impl Node {
         }
         match self {
             Self::Primitive(primitive) => primitive_interval(primitive, domain, Vec3::ZERO),
+            Self::Deform { field, child } => child.interval(&field.source_bounds(domain)),
             Self::Transform { transform, child } => {
                 // Transform the box and bound the child over the enclosing box:
                 // a superset of the true region is still sound.

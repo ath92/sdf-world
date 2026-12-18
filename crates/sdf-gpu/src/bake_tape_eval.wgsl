@@ -38,13 +38,11 @@ fn eval_pruned_tape(p: vec3<f32>, index: u32) -> f32 {
     );
 }
 
-// One edit's subtree tape, from the second region of the info buffer: the
-// per-slot list ranges come first, so edit `i`'s record is at `slot_count + i`.
-fn eval_edit_tape(p: vec3<f32>, edit: u32, slot_count: u32) -> f32 {
-    let info = pruned_info[slot_count + edit];
-    if (info.registers <= 16u) {
+// Evaluate one edit's subtree at its already-mapped coordinate.
+fn eval_edit_tape(point: vec3<f32>, info: PrunedTapeInfo) -> f32 {
+    if ((info.registers & 255u) <= 16u) {
         return eval_tape_range_small(
-            p,
+            point,
             info.instr_offset,
             info.instr_count,
             info.const_offset,
@@ -52,7 +50,7 @@ fn eval_edit_tape(p: vec3<f32>, edit: u32, slot_count: u32) -> f32 {
         );
     }
     return eval_tape_range(
-        p,
+        point,
         info.instr_offset,
         info.instr_count,
         info.const_offset,
@@ -69,13 +67,16 @@ fn eval_edit_tape(p: vec3<f32>, edit: u32, slot_count: u32) -> f32 {
 fn eval_active_fold(p: vec3<f32>, slot: u32, slot_count: u32) -> f32 {
     var acc = 1e30;
     let range = pruned_info[slot];
+    var mapped = DeformPoint(0u, p);
     for (var i: u32 = 0u; i < range.instr_count; i = i + 1u) {
         let base = (range.instr_offset + i) * 2u;
         let id = pruned_instrs[base];
         let opk = pruned_instrs[base + 1u];
         let op = opk & 0xFFu;
         let k = pruned_consts[opk >> 8u];
-        let d = eval_edit_tape(p, id, slot_count);
+        let info = pruned_info[slot_count + id];
+        mapped = map_deform_point(p, info.registers, mapped);
+        let d = eval_edit_tape(mapped.point, info);
         if (op == 0u) {
             acc = min(acc, d);
         } else if (op == 1u) {

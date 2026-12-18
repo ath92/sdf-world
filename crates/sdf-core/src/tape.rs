@@ -532,6 +532,9 @@ impl Compiler {
                 let q = self.primitive_point(&ctx, point)?;
                 self.primitive(primitive, q)
             }
+            Node::Deform { .. } => Err(CompileError::InvalidTape(
+                "deformation requires a clipmap edit corpus".into(),
+            )),
             Node::Transform { transform, child } => {
                 let inv = transform.to_mat4().inverse();
                 // child_world_to_local = inverse(local_to_world) * parent_world_to_local

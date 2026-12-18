@@ -569,3 +569,142 @@ fn gpu_material_alias_copies_material_bricks() {
         assert_eq!(compared, copied, "every copied fallback brick has a source");
     }
 }
+
+#[test]
+fn gpu_deformation_bake_and_hit_material_follow_the_cpu_field() {
+    use sdf_core::{DeformField, Warp};
+    use std::sync::Arc;
+
+    let mut field = DeformField::default();
+    for _ in 0..11 {
+        field = field.appended(
+            Warp::grab(
+                Vec3::new(0.88, 0.13, 0.46),
+                0.65,
+                Vec3::new(-0.04, 0.01, 0.025),
+            )
+            .unwrap(),
+        );
+    }
+    assert!(field.bricks().count() > 0);
+    assert!(!field.recent().is_empty());
+    let field = Arc::new(field);
+    let make_list = |deformed, warp_new| {
+        let mut list = EditList::default();
+        let blue = list
+            .add_material(Material::new([2, 2, 235], 0.0, 0.95))
+            .unwrap();
+        let red = list
+            .add_material(Material::new([235, 2, 2], 0.0, 0.95))
+            .unwrap();
+        let green = list
+            .add_material(Material::new([2, 235, 2], 0.0, 0.95))
+            .unwrap();
+        let operand = |child| {
+            if deformed {
+                Node::Deform {
+                    field: field.clone(),
+                    child: Box::new(child),
+                }
+            } else {
+                child
+            }
+        };
+        list.push_with_material(EditOp::Union, operand(Node::sphere(1.0)), Some(blue));
+        list.push_with_material(
+            EditOp::Union,
+            operand(Node::translate(
+                Vec3::new(0.45, 0.2, 0.7),
+                Node::sphere(0.5),
+            )),
+            Some(red),
+        );
+        // This operand is authored after the deformation. Its world-space
+        // geometry and material must not reuse the previous map's coordinate.
+        let fresh = Node::translate(Vec3::new(1.02, 0.13, 0.53), Node::sphere(0.22));
+        let fresh = if warp_new { operand(fresh) } else { fresh };
+        list.push_with_material(EditOp::Union, fresh, Some(green));
+        list
+    };
+    let plain = make_list(false, false);
+    let list = make_list(true, false);
+    let wrongly_warped = make_list(true, true);
+    let width = 160;
+    let height = 120;
+    let frame = render(&list, width, height, ClipmapMaterialSampling::Hit);
+    let camera = Camera::new(
+        Vec3::new(2.6, 2.2, 3.4),
+        Vec3::new(0.2, 0.0, 0.0),
+        Vec3::Y,
+        0.7,
+    );
+    let scene = list.to_node();
+    let wrong_scene = wrongly_warped.to_node();
+    let mut checked = 0;
+    let mut correct = 0;
+    let mut moved_seam = 0;
+    let mut correct_moved = 0;
+    let mut fresh_seam = 0;
+    let mut correct_fresh = 0;
+    let dominant = |color: Vec3| {
+        if color.x > color.y && color.x > color.z {
+            0
+        } else if color.y > color.z {
+            1
+        } else {
+            2
+        }
+    };
+    for (index, pixel) in frame.image.pixels.chunks_exact(3).enumerate() {
+        if frame.gbuffer.hit[index] == 0 {
+            continue;
+        }
+        let x = index % width as usize;
+        let y = index / width as usize;
+        let ray = camera.ray(
+            (x as f64 + 0.5) / width as f64,
+            (y as f64 + 0.5) / height as f64,
+            width as f64 / height as f64,
+        );
+        let point = ray.at(frame.gbuffer.depth[index] as f64);
+        let d = scene.eval(point).abs();
+        let actual = dominant(Vec3::new(pixel[0] as f64, pixel[1] as f64, pixel[2] as f64));
+        let expected = dominant(list.eval_material(point).albedo);
+        let undeformed = dominant(plain.eval_material(point).albedo);
+        let wrong = dominant(wrongly_warped.eval_material(point).albedo);
+        checked += 1;
+        correct += usize::from(d < 0.025 && actual == expected);
+        if expected != undeformed {
+            moved_seam += 1;
+            correct_moved += usize::from(actual == expected);
+        }
+        if expected != wrong || (expected == 1 && wrong_scene.eval(point).abs() > 0.035) {
+            fresh_seam += 1;
+            correct_fresh += usize::from(d < 0.025 && actual == expected);
+        }
+    }
+    eprintln!(
+        "deformed geometry/material matches: {correct}/{checked}, moved material: {correct_moved}/{moved_seam}, new CSG: {correct_fresh}/{fresh_seam}"
+    );
+    assert!(checked > 1000, "visible geometry: {checked}");
+    assert!(
+        correct * 100 >= checked * 94,
+        "packed geometry and hit material match: {correct}/{checked}"
+    );
+    assert!(
+        moved_seam >= 8,
+        "the deformation should move a visible material seam, found {moved_seam} pixels"
+    );
+    assert!(
+        correct_moved * 100 >= moved_seam * 95,
+        "moved material seam: {correct_moved}/{moved_seam}"
+    );
+    assert!(
+        fresh_seam >= 8,
+        "the fresh operand should expose an incorrect inherited map, found {fresh_seam} pixels"
+    );
+    assert!(
+        correct_fresh * 100 >= fresh_seam * 95,
+        "fresh CSG geometry and material: {correct_fresh}/{fresh_seam}"
+    );
+}

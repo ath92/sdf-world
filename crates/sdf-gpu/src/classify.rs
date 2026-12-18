@@ -916,6 +916,9 @@ impl Classifier {
     }
 
     fn validate(&mut self, input: &ClassifyInput<'_>) -> Result<(), String> {
+        if input.corpus.has_deformation() {
+            return Err("GPU classifier requires CPU planning for deformed operands".into());
+        }
         if input.list.len() > MAX_EDITS {
             return Err(format!(
                 "classifier edit table holds {MAX_EDITS} edits, the revision has {}",

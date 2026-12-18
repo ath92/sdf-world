@@ -1,11 +1,16 @@
 //! Message-based edit planning. The worker owns its Wasm memory and warm
 //! planner. The main thread keeps revision admission, atlas slots, and WebGPU.
+//!
+//! Deformed revisions carry sparse sampled lattices as a compact u32 stream.
+//! Workers cache each lattice by content fingerprint and receive only the
+//! small recent-map stack for previews that share it.
 
+use std::collections::{HashMap, HashSet};
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
-use js_sys::{Array, Float64Array};
+use js_sys::{Array, Float64Array, Uint32Array};
 use sdf_core::{
-    EditList, EditOp, Node, Primitive, Vec3,
+    DeformField, EditList, EditOp, Node, Primitive, Vec3,
     brickmap::{BRICK_GRID, BrickmapDomain},
     clipmap_stream::{
         ClipmapStream, PreparedBrick,
@@ -14,7 +19,7 @@ use sdf_core::{
         },
     },
     math::Transform,
-    revision::SceneRevision,
+    revision::{RevisionRef, SceneRevision},
 };
 use wasm_bindgen::{JsCast, prelude::*};
 use web_sys::{ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
@@ -27,8 +32,16 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SAFE_REVISION: u64 = (1 << 53) - 1;
 /// Upper bound on browser edit planners. Each worker owns a Wasm instance.
 const MAX_EDIT_WORKERS: usize = 8;
-/// Below this many target cells a sharded plan is not worth the extra messages.
+/// Offloaded edits are split into shards of at least this many target cells.
 const MIN_CELLS_PER_WORKER: usize = 256;
+/// Small local edits stay on the caller; the round trip only pays off once
+/// the dirty set is large enough.
+const MIN_OFFLOAD_CELLS: usize = 512;
+/// Magic for the u32 deformation payload sent beside each shard request.
+const FIELD_WIRE_MAGIC: u32 = 0x5344_4646;
+const SHAPE_SPHERE: u32 = 0;
+const SHAPE_TUBE: u32 = 1;
+const SHAPE_SPHERE_CHAIN: u32 = 2;
 
 type WorkerReply = (f64, Float64Array, f64, Vec<f64>);
 
@@ -58,6 +71,9 @@ struct PendingPlan {
 /// planning without invalidating the still-admitted revision.
 pub struct BrowserEditWorker {
     slots: Vec<WorkerSlot>,
+    /// Sampled lattices each worker currently has cached, keyed by lattice
+    /// fingerprint. Workers replace this set on every request with fields.
+    field_lattices: Vec<HashSet<u64>>,
     generated_base_len: usize,
     launched: Instant,
     warmup_start: Option<f64>,
@@ -146,6 +162,7 @@ impl BrowserEditWorker {
         }
         Ok(Self {
             slots,
+            field_lattices: vec![HashSet::new(); worker_count],
             generated_base_len,
             launched: Instant::now(),
             warmup_start: perf.map(Perf::now),
@@ -188,6 +205,7 @@ impl BrowserEditWorker {
             }
         }
         stream.set_external_edit_planning(true);
+        stream.set_edit_offload_min_cells(MIN_OFFLOAD_CELLS);
         let Some(pending) = self.pending.as_mut() else {
             if received.iter().any(Option::is_some) {
                 self.fallback(stream, perf, "unexpected edit worker reply");
@@ -300,6 +318,14 @@ impl BrowserEditWorker {
         };
         let started = perf.map(Perf::now);
         let revision = request.revision.number;
+        let field_plan = match build_field_plan(&request.revision, self.generated_base_len) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                self.fallback(stream, perf, reason);
+                return;
+            }
+        };
+        let referenced_lattices: HashSet<u64> = field_plan.lattice_ids.iter().copied().collect();
         let total_cells: usize = request
             .targets
             .iter()
@@ -314,26 +340,37 @@ impl BrowserEditWorker {
         }
         let shards = shard_requests.len();
         let mut request_bytes = 0u64;
+        let mut field_bytes = 0u64;
+        let mut encoded_lattices = HashMap::new();
         for (index, shard) in shard_requests.into_iter().enumerate() {
-            let values = match encode_request(shard, self.generated_base_len) {
+            let values = match encode_request(shard, self.generated_base_len, &field_plan) {
                 Ok(values) => values,
                 Err(reason) => {
                     self.fallback(stream, perf, reason);
                     return;
                 }
             };
+            let known = self.field_lattices[index].clone();
+            let field_words = encode_fields(&field_plan, &known, &mut encoded_lattices);
             let payload = Float64Array::from(values.as_slice());
+            let field_payload = Uint32Array::from(field_words.as_slice());
             let bytes = u64::from(payload.byte_length());
-            let transfer = Array::of1(&payload.buffer());
+            let field_payload_bytes = u64::from(field_payload.byte_length());
+            let message = Array::of2(&payload, &field_payload);
+            let transfer = Array::of2(&payload.buffer(), &field_payload.buffer());
             if let Err(error) = self.slots[index]
                 .worker
-                .post_message_with_transfer(&payload, &transfer)
+                .post_message_with_transfer(&message, &transfer)
             {
                 let reason = error.as_string().unwrap_or_else(|| format!("{error:?}"));
                 self.fallback(stream, perf, &reason);
                 return;
             }
             request_bytes += bytes;
+            field_bytes += field_payload_bytes;
+            if !field_plan.fields.is_empty() {
+                self.field_lattices[index] = referenced_lattices.clone();
+            }
         }
         self.pending = Some(PendingPlan {
             revision,
@@ -349,6 +386,9 @@ impl BrowserEditWorker {
                 &[
                     ("revision", revision as f64),
                     ("requestBytes", request_bytes as f64),
+                    ("fieldBytes", field_bytes as f64),
+                    ("fields", field_plan.fields.len() as f64),
+                    ("lattices", field_plan.lattice_ids.len() as f64),
                     ("shards", shards as f64),
                 ],
             );
@@ -362,6 +402,7 @@ impl BrowserEditWorker {
             perf.span("edit-worker-fallback", end, end, &[]);
         }
         stream.set_external_edit_planning(false);
+        stream.set_edit_offload_min_cells(0);
         for slot in &self.slots {
             slot.worker.terminate();
         }
@@ -381,11 +422,15 @@ impl Drop for BrowserEditWorker {
 }
 
 /// The worker reconstructs the generated world once and receives only the
-/// authored brush suffix (spheres or capsule tubes) and the current
-/// transaction's exact dirty cells.
+/// authored brush suffix (spheres, sphere chains or capsule tubes), its sparse
+/// deformation fields, and the current transaction's exact dirty cells.
 #[wasm_bindgen]
 pub struct BrowserPlanner {
     base: EditList,
+    /// Sampled deformation lattices cached by fingerprint. Recent warp stacks
+    /// are rebuilt per request, so a pointer-move preview only carries a few
+    /// floats once its lattice is resident.
+    lattices: HashMap<u64, DeformField>,
     planner: EditPlanner,
     /// decode, plan, planner's setup/occupancy/active/bounds/threads, then the
     /// active edit reference total and maximum.
@@ -401,14 +446,18 @@ impl BrowserPlanner {
         let loaded = crate::scenes::load(id).map_err(|error| JsValue::from_str(&error))?;
         Ok(Self {
             base: loaded.list,
+            lattices: HashMap::new(),
             planner: EditPlanner::default(),
             last_timings: [0.0; 9],
         })
     }
 
-    pub fn plan(&mut self, values: &[f64]) -> Result<Float64Array, JsValue> {
+    pub fn plan(&mut self, values: &[f64], field_words: &[u32]) -> Result<Float64Array, JsValue> {
         let decode_started = Instant::now();
-        let request = decode_request(values, &self.base).map_err(JsValue::from_str)?;
+        let fields = decode_fields(field_words, &mut self.lattices)
+            .map_err(|error| JsValue::from_str(&error))?;
+        let request = decode_request(values, &self.base, &fields)
+            .map_err(|error| JsValue::from_str(&error))?;
         let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
         let revision = request.revision.number;
         let plan_started = Instant::now();
@@ -454,7 +503,150 @@ impl BrowserPlanner {
     }
 }
 
-fn encode_request(request: EditPlanRequest, generated: usize) -> Result<Vec<f64>, &'static str> {
+struct FieldWire {
+    lattice_id: u64,
+    recent_words: Vec<u32>,
+}
+
+/// The distinct deformation fields in one revision plus the per-edit wrapper
+/// mapping needed to rebuild the worker's cached base and authored suffix.
+struct FieldPlan {
+    fields: Vec<FieldWire>,
+    lattice_ids: Vec<u64>,
+    lattice_sources: Vec<Arc<DeformField>>,
+    /// One field id per generated base edit, or empty when none are wrapped.
+    base_ids: Vec<u32>,
+    /// One field id per authored suffix edit.
+    suffix_ids: Vec<u32>,
+}
+
+fn split_root_field(node: &Node) -> (&Node, Option<&Arc<DeformField>>) {
+    match node {
+        Node::Deform { field, child } => (child, Some(field)),
+        _ => (node, None),
+    }
+}
+
+fn intern_field(
+    field: &Arc<DeformField>,
+    ids: &mut HashMap<usize, u32>,
+    fields: &mut Vec<FieldWire>,
+    lattice_ids: &mut Vec<u64>,
+    lattice_sources: &mut Vec<Arc<DeformField>>,
+    lattice_lookup: &mut HashMap<u64, usize>,
+) -> u32 {
+    let key = Arc::as_ptr(field) as usize;
+    if let Some(id) = ids.get(&key) {
+        return *id;
+    }
+    let id = fields.len() as u32 + 1;
+    let lattice_id = field.lattice_fingerprint();
+    if let std::collections::hash_map::Entry::Vacant(entry) = lattice_lookup.entry(lattice_id) {
+        entry.insert(lattice_ids.len());
+        lattice_ids.push(lattice_id);
+        lattice_sources.push(Arc::clone(field));
+    }
+    fields.push(FieldWire {
+        lattice_id,
+        recent_words: field.encode_recent_words(),
+    });
+    ids.insert(key, id);
+    id
+}
+
+fn build_field_plan(revision: &RevisionRef, generated: usize) -> Result<FieldPlan, &'static str> {
+    let edits = revision.list.edits();
+    if generated > edits.len() {
+        return Err("invalid generated scene prefix");
+    }
+    let mut ids = HashMap::new();
+    let mut fields = Vec::new();
+    let mut lattice_ids = Vec::new();
+    let mut lattice_sources = Vec::new();
+    let mut lattice_lookup = HashMap::new();
+    let mut base_ids = Vec::with_capacity(generated);
+    for edit in &edits[..generated] {
+        let (_, field) = split_root_field(&edit.node);
+        base_ids.push(match field {
+            Some(field) => intern_field(
+                field,
+                &mut ids,
+                &mut fields,
+                &mut lattice_ids,
+                &mut lattice_sources,
+                &mut lattice_lookup,
+            ),
+            None => 0,
+        });
+    }
+    if base_ids.iter().all(|&id| id == 0) {
+        base_ids.clear();
+    }
+    let mut suffix_ids = Vec::with_capacity(edits.len() - generated);
+    for edit in &edits[generated..] {
+        let (_, field) = split_root_field(&edit.node);
+        suffix_ids.push(match field {
+            Some(field) => intern_field(
+                field,
+                &mut ids,
+                &mut fields,
+                &mut lattice_ids,
+                &mut lattice_sources,
+                &mut lattice_lookup,
+            ),
+            None => 0,
+        });
+    }
+    Ok(FieldPlan {
+        fields,
+        lattice_ids,
+        lattice_sources,
+        base_ids,
+        suffix_ids,
+    })
+}
+
+fn push_u64_words(out: &mut Vec<u32>, value: u64) {
+    out.push(value as u32);
+    out.push((value >> 32) as u32);
+}
+
+fn encode_fields(
+    plan: &FieldPlan,
+    known_lattices: &HashSet<u64>,
+    encoded_lattices: &mut HashMap<u64, Vec<u32>>,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    out.push(FIELD_WIRE_MAGIC);
+    out.push(plan.fields.len() as u32);
+    out.push(plan.lattice_ids.len() as u32);
+    for (index, id) in plan.lattice_ids.iter().enumerate() {
+        push_u64_words(&mut out, *id);
+        let present = !known_lattices.contains(id);
+        out.push(u32::from(present));
+        if present {
+            if !encoded_lattices.contains_key(id) {
+                let words = plan.lattice_sources[index].encode_lattice_words();
+                encoded_lattices.insert(*id, words);
+            }
+            let words = encoded_lattices.get(id).expect("encoded lattice");
+            out.push(words.len() as u32);
+            out.extend_from_slice(words);
+        }
+    }
+    for field in &plan.fields {
+        push_u64_words(&mut out, field.lattice_id);
+        out.push(field.recent_words.len() as u32);
+        out.extend_from_slice(&field.recent_words);
+    }
+    out
+}
+
+fn encode_request(
+    request: EditPlanRequest,
+    generated: usize,
+    fields: &FieldPlan,
+) -> Result<Vec<f64>, &'static str> {
     let revision = request.revision;
     if revision.number > MAX_SAFE_REVISION {
         return Err("revision exceeds wire range");
@@ -464,27 +656,49 @@ fn encode_request(request: EditPlanRequest, generated: usize) -> Result<Vec<f64>
         .edits()
         .get(generated..)
         .ok_or("invalid generated scene prefix")?;
+    if fields.suffix_ids.len() != suffix.len() {
+        return Err("deformation field plan disagrees with the revision suffix");
+    }
+    if !fields.base_ids.is_empty() && fields.base_ids.len() != generated {
+        return Err("deformation field plan disagrees with the generated base");
+    }
     let mut data = vec![
         revision.number as f64,
         generated as f64,
         revision.base_len as f64,
         f64::from(request.alias_duplicates),
         suffix.len() as f64,
+        fields.base_ids.len() as f64,
     ];
-    for edit in suffix {
-        data.extend([f64::from(edit.op.kind()), edit.op.blend()]);
-        if let Some((center, radius)) = sphere(&edit.node) {
-            data.push(0.0);
+    if !fields.base_ids.is_empty() {
+        data.extend(fields.base_ids.iter().map(|&id| f64::from(id)));
+    }
+    for (index, edit) in suffix.iter().enumerate() {
+        let (node, _) = split_root_field(&edit.node);
+        data.extend([
+            f64::from(edit.op.kind()),
+            edit.op.blend(),
+            f64::from(fields.suffix_ids[index]),
+        ]);
+        if let Some((center, radius)) = sphere(node) {
+            data.push(f64::from(SHAPE_SPHERE));
             data.extend([center.x, center.y, center.z, radius]);
-        } else if let Some((radius, segments)) = tube(&edit.node) {
-            data.push(1.0);
+        } else if let Some((radius, segments)) = tube(node) {
+            data.push(f64::from(SHAPE_TUBE));
             data.push(radius);
             data.push(segments.len() as f64);
             for (a, b) in segments {
                 data.extend([a.x, a.y, a.z, b.x, b.y, b.z]);
             }
+        } else if let Some((radius, centers)) = sphere_chain(node) {
+            data.push(f64::from(SHAPE_SPHERE_CHAIN));
+            data.push(radius);
+            data.push(centers.len() as f64);
+            for center in centers {
+                data.extend([center.x, center.y, center.z]);
+            }
         } else {
-            return Err("edit worker supports translated spheres and capsule tubes");
+            return Err("edit worker supports translated spheres, sphere chains and capsule tubes");
         }
     }
     data.push(match request.known {
@@ -526,9 +740,29 @@ fn sphere(node: &Node) -> Option<(Vec3, f64)> {
     }
 }
 
-/// A capsule chain is the one non-sphere authored shape the worker needs: the
-/// sculpt tube. All capsules share the brush radius and their endpoints are
-/// already in world coordinates.
+fn sphere_chain(node: &Node) -> Option<(f64, Vec<Vec3>)> {
+    let Node::Union(children) = node else {
+        return None;
+    };
+    if children.is_empty() {
+        return None;
+    }
+    let mut radius = None;
+    let mut centers = Vec::with_capacity(children.len());
+    for child in children {
+        let (center, r) = sphere(child)?;
+        if radius.is_some_and(|known| known != r) {
+            return None;
+        }
+        radius = Some(r);
+        centers.push(center);
+    }
+    radius.map(|radius| (radius, centers))
+}
+
+/// A capsule chain is another authored shape the worker needs: the sculpt
+/// tube. All capsules share the brush radius and their endpoints are already
+/// in world coordinates.
 fn tube(node: &Node) -> Option<(f64, Vec<(Vec3, Vec3)>)> {
     let capsule = |node: &Node| match node {
         Node::Primitive(Primitive::Capsule { a, b, radius }) => Some((*a, *b, *radius)),
@@ -556,27 +790,170 @@ fn tube(node: &Node) -> Option<(f64, Vec<(Vec3, Vec3)>)> {
     }
 }
 
-fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'static str> {
+struct FieldWords<'a> {
+    words: &'a [u32],
+}
+
+impl<'a> FieldWords<'a> {
+    fn new(words: &'a [u32]) -> Self {
+        Self { words }
+    }
+
+    fn remaining(&self) -> usize {
+        self.words.len()
+    }
+
+    fn take(&mut self) -> Result<u32, String> {
+        let (value, rest) = self
+            .words
+            .split_first()
+            .ok_or_else(|| "truncated deformation field payload".to_string())?;
+        self.words = rest;
+        Ok(*value)
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        let low = self.take()?;
+        let high = self.take()?;
+        Ok(u64::from(low) | (u64::from(high) << 32))
+    }
+
+    fn slice(&mut self, length: usize) -> Result<&'a [u32], String> {
+        let (slice, rest) = self
+            .words
+            .split_at_checked(length)
+            .ok_or_else(|| "truncated deformation field blob".to_string())?;
+        self.words = rest;
+        Ok(slice)
+    }
+}
+
+fn decode_fields(
+    words: &[u32],
+    cache: &mut HashMap<u64, DeformField>,
+) -> Result<Vec<Arc<DeformField>>, String> {
+    let mut words = FieldWords::new(words);
+    if words.take()? != FIELD_WIRE_MAGIC {
+        return Err("invalid deformation field payload magic".into());
+    }
+    let field_count = words.take()? as usize;
+    let lattice_count = words.take()? as usize;
+    if field_count == 0 {
+        if lattice_count != 0 || words.remaining() != 0 {
+            return Err("deformation field payload disagrees with its field count".into());
+        }
+        return Ok(Vec::new());
+    }
+    if lattice_count == 0 {
+        return Err("deformation fields have no lattice payload".into());
+    }
+    let mut next_cache = HashMap::with_capacity(lattice_count);
+    for _ in 0..lattice_count {
+        let id = words.u64()?;
+        let present = words.take()?;
+        let field = match present {
+            0 => cache
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| "worker is missing a cached deformation lattice".to_string())?,
+            1 => {
+                let length = words.take()? as usize;
+                let blob = words.slice(length)?;
+                let field = DeformField::decode_lattice_words(blob)?;
+                if field.lattice_fingerprint() != id {
+                    return Err("deformation lattice id mismatch".into());
+                }
+                field
+            }
+            _ => return Err("invalid deformation lattice presence flag".into()),
+        };
+        next_cache.insert(id, field);
+    }
+    let mut fields = Vec::with_capacity(field_count);
+    for _ in 0..field_count {
+        let lattice_id = words.u64()?;
+        let length = words.take()? as usize;
+        let recent = words.slice(length)?;
+        let base = next_cache
+            .get(&lattice_id)
+            .ok_or_else(|| "deformation field references an unknown lattice".to_string())?;
+        fields.push(Arc::new(base.with_recent_words(recent)?));
+    }
+    if words.remaining() != 0 {
+        return Err("deformation field payload has trailing words".into());
+    }
+    *cache = next_cache;
+    Ok(fields)
+}
+
+fn field_arc(fields: &[Arc<DeformField>], id: u32) -> Result<Arc<DeformField>, String> {
+    fields
+        .get(
+            id.checked_sub(1)
+                .ok_or_else(|| "invalid deformation field id".to_string())? as usize,
+        )
+        .cloned()
+        .ok_or_else(|| "invalid deformation field id".to_string())
+}
+
+fn wrap_field(node: Node, field_id: u32, fields: &[Arc<DeformField>]) -> Result<Node, String> {
+    if field_id == 0 {
+        return Ok(node);
+    }
+    Ok(Node::Deform {
+        field: field_arc(fields, field_id)?,
+        child: Box::new(node),
+    })
+}
+
+fn decode_request(
+    values: &[f64],
+    base: &EditList,
+    fields: &[Arc<DeformField>],
+) -> Result<EditPlanRequest, String> {
     let mut values = Words(values);
     let number = values.number()? as u64;
     let generated = values.count()?;
     let base_len = values.count()?;
     let alias_duplicates = values.number()? != 0.0;
     let count = values.count()?;
+    let base_field_count = values.count()?;
     if generated != base.len() || !(generated..=generated.saturating_add(count)).contains(&base_len)
     {
-        return Err("worker scene prefix differs from the viewer");
+        return Err("worker scene prefix differs from the viewer".into());
     }
     let mut list = base.clone();
+    if base_field_count > 0 {
+        if base_field_count != generated {
+            return Err("worker base field mapping has the wrong length".into());
+        }
+        let mut base_field_ids = Vec::with_capacity(base_field_count);
+        for _ in 0..base_field_count {
+            base_field_ids.push(
+                u32::try_from(values.count()?)
+                    .map_err(|_| "invalid deformation field id".to_string())?,
+            );
+        }
+        for (index, field_id) in base_field_ids.into_iter().enumerate() {
+            if field_id == 0 {
+                continue;
+            }
+            let child = list.edits()[index].node.clone();
+            let wrapped = wrap_field(child, field_id, fields)?;
+            list.replace_node(index, wrapped);
+        }
+    }
     for _ in 0..count {
         let kind = values.count()?;
         let k = values.number()?;
+        let field_id = u32::try_from(values.count()?)
+            .map_err(|_| "invalid deformation field id".to_string())?;
         let op = match kind {
             0 => EditOp::Union,
             1 => EditOp::Subtract,
             3 => EditOp::SmoothUnion { k },
             4 => EditOp::SmoothSubtract { k },
-            _ => return Err("unsupported brush operator"),
+            _ => return Err("unsupported brush operator".into()),
         };
         let node = match values.count()? {
             0 => {
@@ -602,14 +979,35 @@ fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'
                     )
                 }
             }
-            _ => return Err("unsupported edited shape"),
+            shape if shape == SHAPE_SPHERE_CHAIN as usize => {
+                let radius = values.number()?;
+                let count = values.count()?;
+                if count == 0 {
+                    return Err("empty sphere chain".into());
+                }
+                let mut centers = Vec::with_capacity(count);
+                for _ in 0..count {
+                    centers.push(values.vec3()?);
+                }
+                let spheres: Vec<Node> = centers
+                    .into_iter()
+                    .map(|center| Node::translate(center, Node::sphere(radius)))
+                    .collect();
+                if spheres.len() == 1 {
+                    spheres.into_iter().next().expect("checked count")
+                } else {
+                    Node::union(spheres)
+                }
+            }
+            _ => return Err("unsupported edited shape".into()),
         };
+        let node = wrap_field(node, field_id, fields)?;
         list.push(op, node);
     }
     let known = match values.number()? as u32 {
         0 => KnownOccupancy::Unknown,
         1 => KnownOccupancy::Empty,
-        _ => return Err("invalid known occupancy"),
+        _ => return Err("invalid known occupancy".into()),
     };
     let count = values.count()?;
     let targets = (0..count)
@@ -618,17 +1016,17 @@ fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'
             let origin = values.vec3()?;
             let brick_size = values.number()?;
             let domain = BrickmapDomain::new(origin, BRICK_GRID, brick_size)
-                .map_err(|_| "invalid domain")?;
+                .map_err(|_| "invalid domain".to_string())?;
             let cells = values.ids()?;
             if cells.iter().any(|&cell| cell as usize >= domain.capacity()) {
-                return Err("invalid dirty cell");
+                return Err("invalid dirty cell".to_string());
             }
             let known_cells = values.ids()?;
             if known_cells
                 .iter()
                 .any(|&cell| cell as usize >= domain.capacity())
             {
-                return Err("invalid known cell");
+                return Err("invalid known cell".to_string());
             }
             Ok(EditPlanTarget {
                 level,
@@ -637,9 +1035,9 @@ fn decode_request(values: &[f64], base: &EditList) -> Result<EditPlanRequest, &'
                 known: known_cells,
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, String>>()?;
     if targets.is_empty() || !values.0.is_empty() {
-        return Err("invalid worker request");
+        return Err("invalid worker request".into());
     }
     let revision = Arc::new(SceneRevision::build(
         number,

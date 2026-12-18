@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! instrs = [refs][every edit's tape]
-//! consts = [every edit's constants][that edit's k]
+//! consts = [every edit's constants][that edit's k][shared deformation fields]
 //! info   = [one range per global slot][per-edit tape info]
 //! ```
 //!
@@ -21,7 +21,10 @@ use std::collections::{HashMap, HashSet};
 
 use sdf_core::bake::{ActivePolicy, active_edits_with};
 use sdf_core::clipmap::ClipmapPlan;
-use sdf_core::{EditIndex, EditList, Tape, compile};
+use sdf_core::{EditIndex, EditList, Node, Tape, compile};
+use std::sync::Arc;
+
+use crate::deform::{self, REGISTER_MASK};
 
 use crate::GpuTapeInfo;
 use crate::pack_instr;
@@ -40,7 +43,7 @@ pub struct EditCorpus {
     /// Two words per instruction; no reference region.
     pub instrs: Vec<u32>,
     pub consts: Vec<f32>,
-    /// Per-edit tape info, indexed by edit id.
+    /// Per-edit tape info, indexed by edit id. High register bits address shared fields.
     pub info: Vec<GpuTapeInfo>,
     /// Per-edit fold word `op | k_index << 8`.
     pub opk: Vec<u32>,
@@ -105,6 +108,13 @@ pub struct StreamingLimits {
 }
 
 impl EditCorpus {
+    /// Whether this corpus contains a deformation that requires CPU planning.
+    pub(crate) fn has_deformation(&self) -> bool {
+        self.info
+            .iter()
+            .any(|info| deform::field_address(info.registers) != 0)
+    }
+
     /// Compile every edit's subtree once, in ordered-edit order.
     pub fn pack(list: &EditList) -> Result<Self, String> {
         let mut cache = CorpusCache::default();
@@ -116,7 +126,7 @@ impl EditCorpus {
         let live: HashSet<_> = list
             .edits()
             .iter()
-            .map(|edit| edit.node.content_hash())
+            .map(|edit| operand(&edit.node).0.content_hash())
             .collect();
         cache.tapes.retain(|key, _| live.contains(key));
         if cache.tapes.capacity() > live.len().saturating_mul(4).max(16) {
@@ -127,10 +137,18 @@ impl EditCorpus {
         let mut info: Vec<GpuTapeInfo> = Vec::with_capacity(list.len());
         let mut opk: Vec<u32> = Vec::with_capacity(list.len());
         for edit in list.edits() {
-            let key = edit.node.content_hash();
+            let (node, _) = operand(&edit.node);
+            let key = node.content_hash();
             if let std::collections::hash_map::Entry::Vacant(entry) = cache.tapes.entry(key) {
                 let tape: Tape =
-                    compile(&edit.node).map_err(|error| format!("edit {}: {error}", edit.id))?;
+                    compile(node).map_err(|error| format!("edit {}: {error}", edit.id))?;
+                if tape.register_count() as u32 > crate::MAX_REGS {
+                    return Err(format!(
+                        "edit {}: tape exceeds {} GPU registers",
+                        edit.id,
+                        crate::MAX_REGS
+                    ));
+                }
                 let mut tape_instrs = Vec::with_capacity(tape.instrs().len() * REF_WORDS);
                 for instruction in tape.instrs() {
                     tape_instrs.extend_from_slice(&pack_instr(instruction));
@@ -164,6 +182,9 @@ impl EditCorpus {
             instrs.extend_from_slice(&cached.instrs);
             consts.extend_from_slice(&cached.consts);
             let k = consts.len() as u32;
+            if k > 0xFFFFFF {
+                return Err("clipmap tape constants exceed the fold address space".into());
+            }
             opk.push(u32::from(edit.op.kind()) | (k << 8));
             consts.push(edit.op.blend() as f32);
             info.push(GpuTapeInfo {
@@ -174,6 +195,19 @@ impl EditCorpus {
                 registers: cached.info.registers,
                 material: edit.material.map_or(0, |id| u32::from(id) + 1),
             });
+        }
+        // Pack each immutable field once, after all blend indices and tape constants.
+        let mut fields = HashMap::new();
+        for (edit, info) in list.edits().iter().zip(&mut info) {
+            if let Some(field) = operand(&edit.node).1 {
+                let address = match fields.entry(Arc::as_ptr(field)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        *entry.insert(deform::pack(field, &mut consts)?)
+                    }
+                };
+                info.registers |= address;
+            }
         }
         // Core objects have no zero-sized GPU buffers, and the reference arena
         // must start on a two-word boundary.
@@ -232,11 +266,16 @@ impl EditCorpus {
                     self.consts.len()
                 ));
             }
-            if info.output_reg >= info.registers {
+            let registers = info.registers & REGISTER_MASK;
+            if info.output_reg >= registers {
                 return Err(format!(
                     "edit {id} output register {} is outside {} registers",
-                    info.output_reg, info.registers
+                    info.output_reg, registers
                 ));
+            }
+            let field = deform::field_address(info.registers);
+            if field != 0 && field + 8 > self.consts.len() {
+                return Err(format!("edit {id} deformation header exceeds constants"));
             }
             if self.opk.get(id).is_none() {
                 return Err(format!("edit {id} has no fold word"));
@@ -308,6 +347,7 @@ impl EditCorpus {
             .info
             .get(id)
             .ok_or_else(|| format!("edit {id} is outside this corpus"))?;
+        let p = deform::map(&self.consts, info.registers, p);
         let mut regs = [0.0f32; 128];
         let first = info.instr_offset as usize;
         for i in first..first + info.instr_count as usize {
@@ -355,6 +395,13 @@ impl EditCorpus {
             };
         }
         Ok(regs[info.output_reg as usize])
+    }
+}
+
+fn operand(node: &Node) -> (&Node, Option<&Arc<sdf_core::DeformField>>) {
+    match node {
+        Node::Deform { child, field } => (child, Some(field)),
+        _ => (node, None),
     }
 }
 
@@ -464,6 +511,7 @@ impl ClipmapBake {
     #[allow(dead_code)]
     fn eval_edit(&self, id: usize, p: sdf_core::Vec3) -> f32 {
         let info = self.info[self.slots + id];
+        let p = deform::map(&self.consts, info.registers, p);
         let mut regs = [0.0f32; 128];
         let first = info.instr_offset as usize;
         for i in first..first + info.instr_count as usize {
@@ -748,6 +796,70 @@ mod corpus_tests {
         assert_eq!(cache.compiles, 4);
         let reference = EditCorpus::pack(&changed).expect("reference changed");
         assert_eq!(packed.instrs, reference.instrs);
+    }
+
+    #[test]
+    fn shared_deformations_pack_recent_and_consolidated_fields() {
+        use sdf_core::{DeformField, Warp};
+        let center = Vec3::new(-0.4, 0.02, -0.02);
+        let mut field = DeformField::with_lattice_scale(2);
+        for index in 0..12 {
+            let warp = if index % 2 == 0 {
+                Warp::grab(center, 0.3, Vec3::new(0.01, -0.02, 0.005)).unwrap()
+            } else {
+                Warp::pinch(center, 0.3, Vec3::Y, 0.12).unwrap()
+            };
+            field = field.appended(warp);
+        }
+        assert!(field.bricks().count() > 0);
+        assert!(!field.recent().is_empty());
+        let field = Arc::new(field);
+        let wrap = |child| Node::Deform {
+            field: field.clone(),
+            child: Box::new(child),
+        };
+        let mut list = EditList::new(wrap(sphere(center, 0.2)));
+        list.push(
+            EditOp::Subtract,
+            wrap(sphere(Vec3::new(-0.45, 0.0, 0.0), 0.10)),
+        );
+        list.push(EditOp::Union, sphere(Vec3::new(0.1, 0.0, 0.0), 0.12));
+        let mut cache = CorpusCache::default();
+        let corpus = EditCorpus::pack_cached(&list, &mut cache).expect("pack shared deformation");
+        let address = deform::field_address(corpus.info[0].registers);
+        assert_ne!(address, 0);
+        assert_eq!(address, deform::field_address(corpus.info[1].registers));
+        assert_eq!(deform::field_address(corpus.info[2].registers), 0);
+        assert_eq!(cache.compiles, 3);
+        for x in -36..=4 {
+            for y in -12..=12 {
+                let point = Vec3::new(x as f64 * 0.025 + 0.003, y as f64 * 0.025 - 0.005, -0.01);
+                let packed = deform::map(&corpus.consts, corpus.info[0].registers, point);
+                assert!(
+                    packed.distance(field.map(point)) < 2e-6,
+                    "map at {point:?}: {packed:?} vs {:?}",
+                    field.map(point)
+                );
+                for (id, edit) in list.edits().iter().enumerate() {
+                    let expected = edit.node.eval(point) as f32;
+                    let actual = corpus.eval_edit(id, point).unwrap();
+                    assert!(
+                        (actual - expected).abs() < 2e-6,
+                        "edit {id} at {point:?}: {actual} vs {expected}"
+                    );
+                }
+            }
+        }
+        let mut unwrapped = EditList::new(sphere(center, 0.2));
+        unwrapped.push(EditOp::Subtract, sphere(Vec3::new(-0.45, 0.0, 0.0), 0.10));
+        unwrapped.push(EditOp::Union, sphere(Vec3::new(0.1, 0.0, 0.0), 0.12));
+        let identity = EditCorpus::pack_cached(&unwrapped, &mut cache).unwrap();
+        assert!(!identity.has_deformation());
+        assert_eq!(
+            cache.compiles, 3,
+            "deformation must reuse compiled operand tapes"
+        );
+        assert!(corpus.consts.len() - identity.consts.len() < field.bricks().count() * 12288 + 512);
     }
 
     #[test]

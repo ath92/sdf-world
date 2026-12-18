@@ -362,6 +362,17 @@ async function pressKey(code, key) {
   await send('Input.dispatchKeyEvent', { type: 'keyUp', code, key });
 }
 
+if (args.has('sculpt-deform')) {
+  const { sculptSmoke } = await import('./sculpt_smoke.mjs');
+  try {
+    await sculptSmoke({ send, waitFor, state, width, height, out, args, exceptions, consoleLines });
+  } finally {
+    await send('Page.close');
+    socket.close();
+  }
+  process.exit(0);
+}
+
 if (!state.startVisible || !state.uiHidden || state.frames < 1) {
   throw new Error('expected a Start button over a rendered scene with the UI hidden');
 }

@@ -825,7 +825,10 @@ impl CellPlanner {
     /// This is the Milestone C planner reuse path: a parameter-only movement
     /// does not recompile the static world's tapes or descend it again.
     pub fn rebind_scene(&mut self, scene: &Node) -> Result<RebindStats, BrickmapError> {
-        if self.planner.leaves.len() > self.base_leaves + MAX_ARENA_GROWTH
+        // Preview fields share potentially large lattice snapshots. Keep
+        // their lifetime tied to the bound revision, not the arena's LRU.
+        if self.planner.has_deformation
+            || self.planner.leaves.len() > self.base_leaves + MAX_ARENA_GROWTH
             || self.rebinds >= MAX_PLANNER_REBINDS
         {
             let domain = self.domain;
@@ -1650,6 +1653,7 @@ struct Planner {
     keys: HashMap<CsgKey, usize>,
     /// Leaf bodies (a primitive or a repeat subtree, with ancestor transforms).
     leaves: Vec<Node>,
+    has_deformation: bool,
     /// Leaf identity: exact tape bytes -> leaf index.
     leaf_keys: HashMap<Vec<u8>, u32>,
     tapes: Vec<Tape>,
@@ -1678,6 +1682,7 @@ impl Planner {
             nodes: Vec::new(),
             keys: HashMap::new(),
             leaves: Vec::new(),
+            has_deformation: false,
             leaf_keys: HashMap::new(),
             tapes: Vec::new(),
             memo: Vec::new(),
@@ -1702,6 +1707,15 @@ impl Planner {
         // by `leaf_keys` when the tape is first compiled.
         let hash = body.content_hash();
         if let Some(&id) = self.leaf_hashes.get(&hash) {
+            return Ok(self.intern(CsgKey::Leaf(id)));
+        }
+        // A displacement field is shared between edit tapes. Planning only
+        // needs its inverse bounds and must not allocate a lattice per leaf.
+        if matches!(body, Node::Deform { .. }) {
+            self.has_deformation = true;
+            let id = self.leaves.len() as u32;
+            self.leaves.push(body.clone());
+            self.leaf_hashes.insert(hash, id);
             return Ok(self.intern(CsgKey::Leaf(id)));
         }
         let tape = compile(body)?;
@@ -1747,7 +1761,7 @@ impl Planner {
 
     fn lower(&mut self, node: &Node, stack: &mut Vec<Transform>) -> Result<usize, CompileError> {
         match node {
-            Node::Primitive(_) => self.leaf(&wrap(stack, node)),
+            Node::Primitive(_) | Node::Deform { .. } => self.leaf(&wrap(stack, node)),
             Node::Transform { transform, child } => {
                 stack.push(*transform);
                 let index = self.lower(child, stack);
@@ -1950,6 +1964,11 @@ impl Planner {
     }
 
     fn leaf_interval(&mut self, index: usize, domain: &Aabb) -> Result<Interval, CompileError> {
+        if let CsgKey::Leaf(id) = self.nodes[index].key {
+            if let node @ Node::Deform { .. } = &self.leaves[id as usize] {
+                return Ok(node.interval(domain));
+            }
+        }
         let tape_index = self.tape_of(index)?;
         let registers = self.tapes[tape_index].register_count() as usize;
         if self.regs.len() < registers {
