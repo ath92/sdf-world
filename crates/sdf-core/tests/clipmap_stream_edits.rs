@@ -1136,6 +1136,32 @@ fn deformation_batches_publish_coarse_first_when_enabled() {
     assert!(stream.has_deferred_camera_work(Vec3::ZERO));
     stream.validate_published().unwrap();
 
+    stream.set_hold_fine_regions(true);
+    for _ in 0..8 {
+        let _ = stream.update_camera(view(), Vec3::ZERO);
+        let _ = drain(
+            &mut stream,
+            &target.scene,
+            &target.list,
+            &target.index,
+            4096,
+        );
+        if stream.ready_to_publish() {
+            let publication = stream.publish().unwrap();
+            assert!(!publication.edited, "refill must keep the edit revision");
+        }
+    }
+    assert!(stream.holds_fine_regions());
+    assert!(
+        stream
+            .published_cells(0)
+            .unwrap()
+            .contains(&UNRESOLVED_SLOT),
+        "fine regions refilled while held"
+    );
+    assert!(stream.has_unresolved_regions());
+    stream.set_hold_fine_regions(false);
+
     for _ in 0..512 {
         if !stream
             .published_cells(0)

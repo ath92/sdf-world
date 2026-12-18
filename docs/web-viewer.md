@@ -124,13 +124,14 @@ Useful for sharing a view and for captures:
 &perf_progressive=0 disable coarse-first edit publication in Sculpt
 &perf_progressive_cells=N override the CSG fine-cell threshold for coarse-first Sculpt edits
 &perf_progressive_deformation_cells=N override the deformation fine-cell threshold (default 4096)
-&perf_deform_preview_throttle=0 disable dropping stale deformation previews during a drag
+&perf_deform_preview_throttle=0 disable dropping/coalescing deformation previews during a drag
+&perf_hold_l0_until_release=0 refill L0 after each deformation preview instead of holding it until release
+&perf_deform_preview_interval_ms=N minimum coarse preview spacing while L0 is held (default 400)
 &perf_gpu=1        collect GPU trace-pass timestamps with perf=1 when supported
 &perf_turn_scale=0 keep the selected resolution throughout a fast turn
 &perf_frame_queue=0 disable the WebGPU frame queue limit for comparison
 &material=0|1|2|3|4|5    initial material: inherit, presets, or custom for new union edits
 &perf_no_materials=1   drop explicit edit materials for A/B profiling
-&sculpt_stroke=spheres use overlapping sphere primitives for sculpt tube strokes (default: capsules)
 ```
 
 The browser uses baked atlas normals by default. The normal atlas adds 512 MiB
@@ -203,68 +204,63 @@ shading work as the number of colored edits grows. Append
 | Q / E | Move down / up |
 | Shift / Ctrl | 4× / 0.25× move speed |
 | Wheel | Zoom |
-| Alt (hold) | Temporarily invert Add ↔ Subtract, or swap Pinch ↔ Expand |
-| Add / Subtract | Choose a tube brush that adds or removes clay |
-| Grab / Pinch / Expand | Choose what the drag does to existing surface and material |
-| Material select | Material for new **+ Add** strokes: Inherit surface · Brushed metal · Polished metal · Copper · Matte plastic · Custom |
+| Alt (hold) | Temporarily invert Add ↔ Subtract |
+| Add / Subtract | Choose a sphere-dab brush that adds or removes clay |
+| Grab | Drag to move existing surface and material |
+| Material select | Material for new **+ Add** dabs: Inherit surface · Brushed metal · Polished metal · Copper · Matte plastic · Custom |
 | Color / Metal / Rough | Edit the active material's albedo, metalness, and roughness; changes fork the preset/inherit values into Custom |
-| Size slider / `[` `]` | Brush radius, 5–80 cm (for a deformation brush the readout shows the effective radius; the authored examples scale it) |
-| Strength slider | Scale Grab / Pinch / Expand, 10–100% |
+| Size slider / `[` `]` | Brush radius, 5–80 cm (for Grab the readout shows the effective radius; the authored examples scale it) |
+| Strength slider | Scale Grab, 10–100% |
 | Smooth slider | Blend width as a percentage of the radius |
 | `X` | Swap Add ↔ Subtract |
-| Undo / `Z` | Undo the last stroke |
-| Redo / `Shift+Z` | Reapply the last undone stroke |
+| Undo / `Z` | Undo the last edit (one dab, or one deformation gesture) |
+| Redo / `Shift+Z` | Reapply the last undone edit |
 | `R` / `G` | Reset camera / frame the sculpture |
 | `H` | Show or hide the sculpt shelf and hint |
 
-A press that starts on empty canvas becomes an orbit drag, so a stroke that
-misses the sculpture never starts halfway through a rotation. A stroke snapshots
-the surface when it starts, then lays a single constant-radius tube along that
-surface: each drag segment is a capsule whose endpoints are raycast onto the
-starting surface, and joined capsules share endpoints, so there are no gaps
-between pointer samples.
-The tube is one edit, with the internal primitive union hard and the selected
-Add/Subtract operation applied once to the whole stroke. A miss breaks the
-centerline so the next surface hit begins a new tube component rather than
-bridging empty space. Holding still paints one round dab, and a click is a
-zero-length capsule (a sphere). At 0 % smoothness the stroke uses hard union
-or subtraction; otherwise it passes `k = radius × smoothness` to the smooth op
-once, as in the other editable scenes. Append `&sculpt_stroke=spheres` to build
-the same centerline from overlapping sphere dabs, including a translated sphere
-for a click; this is the A/B switch for isolating the capsule primitive cost.
-The default remains capsules. The Material select and Color / Metal /
-Rough controls follow the same material editor as the world viewer; the
-selected material applies to additive tubes, so a metal or plastic stroke
-smooth-unions into the sculpture, while subtract tubes carve the material
-already there. Editing any material value while a preset or Inherit surface is
-selected forks it into the Custom entry. The sculpt header's swatch and subtitle
-preview the selected material. The ring cursor shows the projected brush radius
-at the surface under the pointer, dims off the sculpture, and turns warm when
-the brush is subtracting. On touch devices, one finger follows the same
-sculpt-or-orbit rule, while two fingers orbit and pinch-zoom around the
-sculpture. Each press-drag-release is one undo step, however long the tube
-grows; Redo is cleared by the next new stroke. The shelf's Undo and Redo
+The Add, Subtract, and Grab tool buttons share one equal-width icon-only row. A
+press that starts on empty canvas becomes an orbit drag, so a stroke that
+misses the sculpture never starts halfway through a rotation. Add and Subtract
+use the same sphere-dab brush as the world viewer. The press places one dab on
+the surface, and while the button stays down another dab is placed at the live
+cursor every 1/30 s once the pointer has moved at least a quarter of the
+projected brush radius. Holding still therefore paints one round dab. Each drag
+snapshots the surface at press and raycasts all of that drag's dabs against the
+snapshot, so the drag rides the surface it started on instead of climbing the
+bulge it is building. A new press starts from the latest scene, including the
+finished drag. The dabs still smooth-union into the evolving field. At 0 %
+smoothness a dab uses hard union or subtraction; otherwise it passes
+`k = radius × smoothness` to the smooth op, as in the other editable scenes.
+Each dab is appended as its own sphere edit, so a drag that places several dabs
+undoes one dab at a time; Redo is cleared by the next new dab. The Material
+select and Color / Metal / Rough controls follow the
+same material editor as the world viewer; the selected material applies to
+additive dabs, so a metal or plastic dab smooth-unions into the sculpture,
+while subtract dabs carve the material already there. Editing any material
+value while a preset or Inherit surface is selected forks it into the Custom
+entry. The sculpt header's swatch and subtitle preview the selected material.
+The ring cursor shows the projected brush radius at the surface under the
+pointer, dims off the sculpture, and turns warm when the brush is subtracting.
+On touch devices, one finger follows the same sculpt-or-orbit rule, while two
+fingers orbit and pinch-zoom around the sculpture. The shelf's Undo and Redo
 buttons mirror `Z` and `Shift+Z`.
 
-**Grab**, **Pinch**, and **Expand** move the surface that already exists. A drag
-snapshots the picked point, normal, and a screen-facing plane at press, then
-derives every sample from that snapshot. Grab follows the pointer in the fixed
-plane: at full Strength it pulls the picked point by up to one brush radius, and
-a longer drag widens the warp support instead of pulling farther. Pinch pulls
-the tangential coordinates around the picked normal toward their centre, and
-Expand pushes them away; the drag distance and Strength set the effective
-strength up to a cap. A click or a drag shorter than half a pixel is a no-op.
-The **Strength** slider (10–100%) scales all three deformation brushes. The
+**Grab** moves the surface that already exists. A drag snapshots the picked
+point, normal, and a screen-facing plane at press, then derives every sample
+from that snapshot. Grab follows the pointer in the fixed plane: at full
+Strength it pulls the picked point by up to one brush radius, and a longer drag
+widens the warp support instead of pulling farther. A click or a drag shorter
+than half a pixel is a no-op. The **Strength** slider (10–100%) scales Grab. The
 three authored examples are built at 16× scene scale; their deformation lattice
 is 8× coarser and the effective deformation brush radius is scaled 8× (the Size
-readout shows the effective radius while a deformation brush is selected). The
-deformation moves the geometry and its authored materials together and stays
-inside the brush's support. A later Add/Subtract tube starts
+readout shows the effective radius while Grab is selected). The deformation
+moves the geometry and its authored materials together and stays inside the
+brush's support. A later Add/Subtract dab starts
 in world space and is not retroactively moved; the next deformation moves every
-existing operand, including the new tube. Each press-drag-release is one undo
+existing operand, including those dabs. Each Grab press-drag-release is one undo
 step, and Undo/Redo restore the exact field snapshot, including after a
-consolidation. While a deformation brush is selected, the shelf hides Material,
-Color, Metal, Rough, and Smooth because they only apply to tube strokes. The
+consolidation. While Grab is selected, the shelf hides Material, Color, Metal,
+Rough, and Smooth because they only apply to dab brushes. The
 implementation keeps lattice composition in Wasm. Proof-seeded local edits in
 deformed scenes can use the browser edit-worker pool, which now carries the
 sparse deformation fields and recent maps; revisions that change a deformation
@@ -273,7 +269,8 @@ foreground preview plans up to a larger edit cell budget while the edit
 deadline bounds CPU time, so typical brush previews publish without waiting for
 several camera-streaming steps. Very large brushes on heavy authored scenes
 still rebake many bricks; coarse-first publication now shows their coarse
-shape first and fills the fine detail afterward.
+shape first and fills the fine detail afterward. During deformation gestures,
+that fine L0 refill is held until release by default.
 Each completed deformation folds its remaining recent maps into the sampled
 displacement lattice, which keeps the next cursor raycast's marching bound
 small. Smooth additions placed over a deformation use the exact per-brick
@@ -299,18 +296,22 @@ The tracer shows the new edit through L1 at once, and the ordinary region
 scheduler refills L0 while you keep sculpting. Time to first visible feedback
 drops; full-resolution convergence can take longer than an atomic rebake,
 especially when a long drag leaves fine regions across the swept path.
+Grab gestures hold their L0 refill until pointer release by default; see below.
 
 Deformation-only revisions use a separate 4,096-cell threshold. A
-Grab/Pinch/Expand drag generates successive full-support previews, so large
-brushes update the fallback levels for each accepted preview and let L0 refill
-through the region scheduler instead of rebaking L0 for every pointer sample.
-By default, pointer samples are dropped while a preview or its unresolved L0
-regions are still in flight; only the latest target is queued when the renderer
-is ready, while releasing the pointer still queues the final edit. Ordinary
-25–30 cm pulls, including a 40 px pull, stay atomic. Use
-`perf_progressive=0` to compare with the atomic path,
+Grab drag generates successive full-support previews, so large
+brushes update the fallback levels for each accepted preview instead of
+rebaking L0 for every pointer sample. By default the gesture holds L0
+unresolved until the pointer is released, so only coarse levels update during
+the drag; pointer samples are coalesced and consecutive coarse previews are
+spaced by at least 400 ms. Releasing the pointer queues the final edit and then
+resumes L0 refill. This defers fine work to release rather than reliably
+shortening total convergence. Ordinary 25–30 cm pulls, including a 40 px pull,
+stay atomic. Use `perf_progressive=0` to compare with the atomic path,
 `perf_progressive_cells=N` to move the CSG threshold,
-`perf_progressive_deformation_cells=N` to move the deformation threshold, and
+`perf_progressive_deformation_cells=N` to move the deformation threshold,
+`perf_hold_l0_until_release=0` to fill after every preview,
+`perf_deform_preview_interval_ms=N` to change the held-preview spacing, and
 `perf_deform_preview_throttle=0` to restore the previous one-queued-preview
 pipeline.
 
@@ -945,8 +946,9 @@ The flight values are single-run measurements at the same starting pose.
 
 - Scene builds, camera planning and atlas packing run on the main thread.
 - General editing brushes are spheres with flat or smooth union/subtract: no
-  box or curve brushes or clear-all yet. Sculpting uses a joined-capsule tube
-  stroke with one undo entry per gesture; other edit tools undo per stamp.
+  box or curve brushes or clear-all yet. Sculpt Add/Subtract uses the same
+  per-dab sphere edits with one undo entry per dab; Grab uses one undo entry per
+  deformation gesture.
 - Live editing is available in `fbm_world`, `large_world`, `cake_world`, and
   `sculpt` with streaming enabled.
 - Smooth additions over a deformation now use the edit-worker pool when they
@@ -954,7 +956,7 @@ The flight values are single-run measurements at the same starting pose.
   lattices by content fingerprint and receive only missing lattices plus the
   recent warp stack. Smaller edits stay serial, and revisions that change a
   deformation map itself still seed geometric edit boxes rather than
-  proof-seeded target cells, so Grab/Pinch previews and commits remain serial.
+  proof-seeded target cells, so Grab previews and commits remain serial.
   The addition benchmark currently measures the 18-Grab centre probe at
   25.7–27.3 ms with field workers (off-centre 5.6–6.8 ms) and 71.6–99.6 ms
   with workers disabled; the undeformed worker baseline is 18.75–19.0 ms.
@@ -988,11 +990,12 @@ node scripts/web_smoke.mjs \
   --fly --out artifacts/web_large_world.png
 ```
 
-The same script can exercise the Sculpt deformation brushes in the browser. It
-drives real pointer gestures through copper and Grab/Pinch/Expand strokes,
-including a held preview at the tenth stroke, then checks button and keyboard
-undo/redo, an undo queued in the same frame as a new press, a following CSG cut,
-off-surface orbit, and a pixel comparison of the deformed patch.
+The same script can exercise the Sculpt deformation brush in the browser. It
+drives real pointer gestures through copper and Grab strokes, including a held
+preview at the tenth stroke, then checks button and keyboard undo/redo, an undo
+queued in the same frame as a new press, a following CSG cut, off-surface orbit,
+a pixel comparison of the deformed patch, and a multi-dab Add drag whose dabs
+undo individually.
 
 ```bash
 node scripts/web_smoke.mjs \
@@ -1012,8 +1015,7 @@ phase time, long tasks, and sample-bound coverage (`sampleBoundsBefore`,
 `sampleBoundsMax` and `maxAtlasInUse`). Use `--modes deformed` or
 `--modes deformed-serial` to narrow a run, `--grabs N`, `--edit-ms N`,
 `--settle-ms N` to test whether async sample readback is still behind before
-the probes, and `--sculpt-stroke spheres` to repeat the run with
-sphere-primitive smooth-add strokes. `--out-image /tmp/prefix.png` saves each
+the probes. `--out-image /tmp/prefix.png` saves each
 mode's final canvas as `/tmp/prefix-<mode>.png` with the HUD hidden, for
 worker-on/off visual parity checks.
 

@@ -1160,6 +1160,10 @@ pub struct ClipmapStream {
     /// the fine level for every pointer sample. `None` keeps non-local
     /// deformation batches atomic.
     progressive_deformation_min_cells: Option<usize>,
+    /// While set, the ordinary region scheduler does not start batches for
+    /// the finest regional level. Deformation gestures set this so repeated
+    /// previews leave L0 unresolved until release.
+    hold_fine_regions: bool,
     edit_region_bounds: Option<Aabb>,
     camera_yielded_for_edit: bool,
     /// An edit deferred camera work; the next oversized combined request gives
@@ -1286,6 +1290,7 @@ impl ClipmapStream {
             prioritize_edit_regions: false,
             progressive_edit_min_cells: None,
             progressive_deformation_min_cells: None,
+            hold_fine_regions: false,
             edit_region_bounds: None,
             camera_yielded_for_edit: false,
             camera_deferred: false,
@@ -1864,6 +1869,18 @@ impl ClipmapStream {
         self.progressive_deformation_min_cells = min_cells.map(|cells| cells.max(1));
     }
 
+    /// Pause ordinary region refills for the finest regional level. Coarse
+    /// levels stay published and progressive edits can continue to leave fine
+    /// cells unresolved; clearing this lets the region scheduler fill them.
+    pub fn set_hold_fine_regions(&mut self, hold: bool) {
+        self.hold_fine_regions = hold;
+    }
+
+    /// Whether the finest regional level is currently held.
+    pub fn holds_fine_regions(&self) -> bool {
+        self.hold_fine_regions
+    }
+
     /// Begin the oldest covered edit after a camera publication has freed
     /// the transaction slot, without admitting another camera move.
     pub fn admit_queued_edit_on_published_stack(&mut self) -> Option<u64> {
@@ -2436,6 +2453,9 @@ impl ClipmapStream {
     }
 
     fn edit_regions(&self, bounds: Aabb) -> Option<Vec<CellBox>> {
+        if self.hold_fine_regions {
+            return None;
+        }
         let regions = self.missing_regions.first()?;
         if regions.is_empty() {
             return None;
@@ -2469,11 +2489,13 @@ impl ClipmapStream {
     fn start_regions(&mut self, view: StreamView) -> Option<RecenterStats> {
         // Start with the coarsest level affected by the move. Then descend
         // toward L0 and cycle back to fill the remaining fallback regions.
+        let hold_fine = self.hold_fine_regions;
         let mut candidates = (0..=self.next_region_level)
             .rev()
             .chain((self.next_region_level + 1..self.region_levels()).rev())
             .take(self.region_levels())
-            .filter(|&index| !self.missing_regions[index].is_empty());
+            .filter(|&index| !self.missing_regions[index].is_empty())
+            .filter(|&index| !hold_fine || index != 0);
         let first = candidates.next()?;
         let requested = |index: usize, region: &CellBox| {
             if self.front_region_requests.is_empty() {

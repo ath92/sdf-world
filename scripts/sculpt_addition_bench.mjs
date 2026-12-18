@@ -16,8 +16,6 @@
 // additions themselves. Each probe also records the
 // loaded sample-bound count against resident atlas slots; `--settle-ms` adds a
 // pause before the probe group to test whether async readback is still behind.
-// Pass `--sculpt-stroke spheres` (or append `?sculpt_stroke=spheres` to --url)
-// to build the additions from sphere dabs instead of capsule strokes.
 // Pass `--out-image /tmp/worker.png` to save the final canvas for each mode as
 // `/tmp/worker-<mode>.png` (the HUD is hidden for the capture).
 
@@ -43,14 +41,9 @@ const height = Number(args.get('height') ?? 720);
 const adds = Number(args.get('adds') ?? 20);
 const grabs = Number(args.get('grabs') ?? 18);
 const editMs = args.get('edit-ms');
-const strokeArg = args.get('sculpt-stroke');
-const sculptStroke = strokeArg ? String(strokeArg).toLowerCase() : null;
 const settleMs = Number(args.get('settle-ms') ?? 0);
 const outPath = args.get('out');
 const imagePrefix = args.get('out-image');
-if (sculptStroke && !['capsules', 'spheres', 'dabs'].includes(sculptStroke)) {
-  throw new Error(`unknown sculpt stroke geometry: ${sculptStroke}`);
-}
 const modeNames = (args.get('modes') ?? 'baseline,baseline-serial,deformed')
   .split(',')
   .map((name) => name.trim())
@@ -100,9 +93,6 @@ function modeUrl(mode) {
   url.searchParams.set('perf_plan_breakdown', '1');
   if (!mode.worker) url.searchParams.set('perf_edit_worker', '0');
   if (editMs) url.searchParams.set('perf_edit_ms', editMs);
-  if (sculptStroke) {
-    url.searchParams.set('sculpt_stroke', sculptStroke === 'dabs' ? 'spheres' : sculptStroke);
-  }
   return url.href;
 }
 
@@ -210,7 +200,6 @@ async function runMode(name, mode) {
   const status = `({
     strokes: window.__sdfStrokes,
     edits: window.__sdfEdits,
-    stroke: window.__sdfStrokeGeometry ?? null,
     error: window.__sdfError ?? null,
     status: document.getElementById('hud-status')?.innerText,
   })`;
@@ -234,15 +223,6 @@ async function runMode(name, mode) {
     if (!(await waitFor('!document.getElementById("sculpt-ui").hidden && window.__sdfFrames > 2'))) {
       throw new Error('Sculpt workspace did not open');
     }
-    const requestedGeometry = new URL(url).searchParams.get('sculpt_stroke');
-    const expectedGeometry = ['spheres', 'sphere', 'dabs'].includes(requestedGeometry)
-      ? 'spheres'
-      : 'capsules';
-    const actualGeometry = await evaluate('window.__sdfStrokeGeometry ?? "capsules"');
-    if (actualGeometry !== expectedGeometry) {
-      throw new Error(`stroke geometry mismatch: expected ${expectedGeometry}, got ${actualGeometry}`);
-    }
-
     // Build the shared base: 20 smooth additions on the front of the sphere.
     await button('add');
     await set('size', 15);
@@ -459,7 +439,6 @@ async function runMode(name, mode) {
     const result = {
       name,
       query: url,
-      strokeGeometry: finalState.stroke ?? null,
       configuredWorker: mode.worker,
       configuredGrabs: mode.grabs,
       additions: adds,
@@ -476,7 +455,7 @@ async function runMode(name, mode) {
       consoleErrors: relevantErrors,
     };
     console.error(
-      `benchmark ${name} [${result.strokeGeometry ?? 'dynamic'}]: centre additions median ` +
+      `benchmark ${name}: centre additions median ` +
         `${result.summary.center.medianMs} ms, off-centre ` +
         `${result.summary.offCenter.medianMs} ms, worker plans ` +
         `${result.summary.center.workerPlans}`,
@@ -499,7 +478,6 @@ const report = {
     width,
     height,
     editMs: editMs ?? null,
-    sculptStroke: sculptStroke ?? null,
   },
   modes: [],
 };

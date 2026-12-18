@@ -7,7 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=21" />
-    <link rel="stylesheet" href="./sculpt.css?v=5" />
+    <link rel="stylesheet" href="./sculpt.css?v=6" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -123,19 +123,21 @@
         </div>
         <div class="sculpt-group">
           <span class="sculpt-label">Brush</span>
-          <div class="sculpt-operation" role="group" aria-label="Brush operation">
-            <button id="sculpt-add" class="sculpt-op" type="button" aria-pressed="true">+ Add</button>
-            <button id="sculpt-subtract" class="sculpt-op" type="button" aria-pressed="false">− Subtract</button>
-          </div>
-          <div class="sculpt-operation sculpt-deform-tools" role="group" aria-label="Deformation brushes">
-            <button id="sculpt-grab" class="sculpt-op" type="button" title="Drag to move the surface" aria-pressed="false">Grab</button>
-            <button id="sculpt-pinch" class="sculpt-op" type="button" title="Drag to pinch (Alt expands)" aria-pressed="false">Pinch</button>
-            <button id="sculpt-expand" class="sculpt-op" type="button" title="Drag to expand (Alt pinches)" aria-pressed="false">Expand</button>
+          <div class="sculpt-operation" role="group" aria-label="Sculpt tools">
+            <button id="sculpt-add" class="sculpt-op" type="button" title="Add clay" aria-label="Add" aria-pressed="true">
+              <span class="sculpt-icon" aria-hidden="true">➕</span>
+            </button>
+            <button id="sculpt-subtract" class="sculpt-op" type="button" title="Subtract clay" aria-label="Subtract" aria-pressed="false">
+              <span class="sculpt-icon" aria-hidden="true">➖</span>
+            </button>
+            <button id="sculpt-grab" class="sculpt-op" type="button" title="Grab the surface" aria-label="Grab" aria-pressed="false">
+              <span class="sculpt-icon" aria-hidden="true">🤏</span>
+            </button>
           </div>
           <div id="sculpt-tool-hint" class="sculpt-tool-hint" aria-live="polite">Alt swaps Add and Subtract.</div>
         </div>
         <label class="sculpt-field" data-csg-only>
-          <span class="sculpt-label">Material <span class="sculpt-note">for + Add strokes</span></span>
+          <span class="sculpt-label">Material <span class="sculpt-note">for + Add dabs</span></span>
           <select id="sculpt-material" class="sculpt-select">
             <option value="0">Inherit surface</option>
             <option value="1">Brushed metal</option>
@@ -175,8 +177,8 @@
           <output id="sculpt-strength-value" class="sculpt-value">100%</output>
         </label>
         <div class="sculpt-actions">
-          <button id="sculpt-undo" type="button" title="Undo last stroke (Z)" disabled>Undo <kbd>Z</kbd></button>
-          <button id="sculpt-redo" type="button" title="Redo stroke (Shift+Z)" disabled>Redo <kbd>⇧Z</kbd></button>
+          <button id="sculpt-undo" type="button" title="Undo last edit (Z)" disabled>Undo <kbd>Z</kbd></button>
+          <button id="sculpt-redo" type="button" title="Redo last edit (Shift+Z)" disabled>Redo <kbd>⇧Z</kbd></button>
         </div>
       </div>
       <div class="sculpt-hint">

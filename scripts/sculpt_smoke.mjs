@@ -63,6 +63,13 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
   assert(await evaluate('!!window.__sdfPerf'), 'enable perf=1');
   if (state.startVisible) await evaluate("document.getElementById('start').click()");
   assert(await waitFor("!document.getElementById('sculpt-ui').hidden && window.__sdfFrames > 2"));
+  assert(await evaluate(`(() => {
+    const groups = document.querySelectorAll('.sculpt-operation');
+    const buttons = [...document.querySelectorAll('.sculpt-operation .sculpt-op')];
+    return groups.length === 1 &&
+      buttons.map(button => button.id).join(',') === 'sculpt-add,sculpt-subtract,sculpt-grab' &&
+      buttons.every(button => button.querySelector('.sculpt-icon')?.textContent.trim());
+  })()`), 'Add, Subtract and Grab must be one icon-button row');
   await evaluate("window.addEventListener('pointerup', e => { window.lastRelease = e.timeStamp; })");
   await set('material', 3, 'change');
   await set('size', 15, 'input');
@@ -84,9 +91,8 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
   const count = Number(args.get('warps') ?? 12);
   assert(Number.isSafeInteger(count) && count > 0);
   for (let i = 1; i <= count; i++) {
-    const tool = ['grab', 'pinch', 'expand'][(i - 1) % 3];
-    await button(tool);
-    await check(`${tool}-${i}`, i + 1, 1, () => drag(i % 2 ? 18 : -18, 4, i === 1 || i === 10));
+    await button('grab');
+    await check(`grab-${i}`, i + 1, 1, () => drag(i % 2 ? 18 : -18, 4, i === 1 || i === 10));
   }
   const deformed = await patch();
   assert.notEqual(deformed === initial, true, 'the rendered surface must visibly change');
@@ -129,6 +135,36 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
   await mouse('mouseReleased', width / 2 - 100, -16);
   assert(await waitFor(`window.__sdfCamera !== ${JSON.stringify(camera)}`), 'empty canvas must orbit');
   assert.equal(await evaluate('window.__sdfStrokes'), count + 1, 'orbit must not sculpt');
+
+  // A drag appends independent sphere edits, so undo removes one dab at a time.
+  await button('add');
+  await set('size', 15, 'input');
+  assert(await waitFor("document.getElementById('sculpt-add').getAttribute('aria-pressed') === 'true'"));
+  const countsExpr = '({ strokes: window.__sdfStrokes, edits: window.__sdfEdits })';
+  const beforeDrag = await evaluate(countsExpr);
+  await mouse('mouseMoved', 0);
+  await mouse('mousePressed', 0, 0, true);
+  for (let i = 1; i <= 8; i++) {
+    await mouse('mouseMoved', i * 10, 0, true);
+    await rest(60);
+  }
+  await mouse('mouseReleased', 80, 0);
+  let afterDrag = beforeDrag;
+  for (let attempt = 0; attempt < 25; attempt++) {
+    await rest(120);
+    afterDrag = await evaluate(countsExpr);
+    await rest(120);
+    const settled = await evaluate(countsExpr);
+    if (settled.strokes === afterDrag.strokes && settled.edits === afterDrag.edits) break;
+    afterDrag = settled;
+  }
+  assert(afterDrag.edits >= beforeDrag.edits + 2,
+    `a drag must append several sphere dabs, got ${JSON.stringify({ beforeDrag, afterDrag })}`);
+  assert.equal(afterDrag.strokes - beforeDrag.strokes, afterDrag.edits - beforeDrag.edits,
+    'each sphere dab must be one undo entry');
+  await button('undo');
+  assert(await waitFor(`window.__sdfStrokes === ${afterDrag.strokes - 1} &&
+    window.__sdfEdits === ${afterDrag.edits - 1}`), 'undo must remove one sphere dab');
   if (args.has('perf-out')) writeFileSync(args.get('perf-out'), JSON.stringify(traces));
   assert.deepEqual(exceptions, []);
   assert(!await evaluate('window.__sdfError'));

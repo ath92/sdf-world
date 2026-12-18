@@ -93,7 +93,7 @@
 
 .sculpt-operation {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 
@@ -113,7 +113,18 @@
 }
 
 .sculpt-op {
-  padding: 9px 5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 38px;
+  padding: 8px;
+}
+
+.sculpt-icon {
+  display: block;
+  font-size: 19px;
+  line-height: 1;
+  pointer-events: none;
 }
 
 .sculpt-op:hover,
@@ -129,14 +140,6 @@
   background: linear-gradient(180deg, #ebb183, #cf9465);
   color: #2a1a0f;
   box-shadow: 0 3px 14px rgba(200, 130, 80, 0.24);
-}
-
-#sculpt-subtract[aria-pressed="true"],
-#sculpt-subtract[aria-pressed="true"]:hover {
-  border-color: rgba(255, 205, 185, 0.45);
-  background: linear-gradient(180deg, #e7a08a, #c87e6c);
-  color: #2a140f;
-  box-shadow: 0 3px 14px rgba(190, 95, 75, 0.24);
 }
 
 .sculpt-op:focus-visible,
@@ -479,18 +482,6 @@
     margin-top: 0;
     padding-top: 7px;
   }
-}
-
-.sculpt-deform-tools {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin-top: 6px;
-}
-
-.sculpt-deform-tools .sculpt-op[aria-pressed="true"] {
-  border-color: rgba(192, 230, 215, 0.55);
-  background: linear-gradient(180deg, #b3dbcb, #81ad9e);
-  color: #15291f;
-  box-shadow: 0 3px 14px rgba(106, 170, 140, 0.24);
 }
 
 .sculpt-tool-hint {
