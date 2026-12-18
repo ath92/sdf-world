@@ -1409,6 +1409,19 @@ impl ClipmapStream {
             .any(|regions| !regions.is_empty())
     }
 
+    /// Like [`Self::has_unresolved_regions`] but ignores levels whose refills
+    /// are intentionally held (e.g. L0 during a deformation gesture, where
+    /// cells are deferred until pointer release). Prevents the preview
+    /// throttle from blocking on cells that are deliberately unresolved.
+    pub fn has_unresolved_regions_excluding_held(&self) -> bool {
+        self.missing_regions
+            .iter()
+            .enumerate()
+            .any(|(index, regions)| {
+                !(self.hold_fine_regions && index == 0) && !regions.is_empty()
+            })
+    }
+
     /// Entering cells still unplanned in a parked camera transaction.
     pub fn parked_camera_bricks(&self) -> usize {
         self.parked_camera
@@ -3028,11 +3041,20 @@ impl ClipmapStream {
                 let progressive_scope = update.scope == RevisionScope::Local
                     || (all_deform && update.scope == RevisionScope::Batch);
                 let progressive_min = if all_deform {
-                    self.progressive_deformation_min_cells.or_else(|| {
-                        (update.scope == RevisionScope::Local)
-                            .then_some(self.progressive_edit_min_cells)
-                            .flatten()
-                    })
+                    if self.hold_fine_regions {
+                        // During a deformation gesture with L0 held, always
+                        // defer fine-level edit cells so only coarse levels
+                        // rebake during the drag. L0 refills happen on release
+                        // when the hold is cleared and the region scheduler
+                        // picks up the unresolved cells.
+                        Some(1)
+                    } else {
+                        self.progressive_deformation_min_cells.or_else(|| {
+                            (update.scope == RevisionScope::Local)
+                                .then_some(self.progressive_edit_min_cells)
+                                .flatten()
+                        })
+                    }
                 } else if update.scope == RevisionScope::Local {
                     self.progressive_edit_min_cells
                 } else {

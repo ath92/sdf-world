@@ -37,7 +37,7 @@ use input::{Input, SculptEvent};
 use perf::Perf;
 use scenes::SceneId;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, atlas_capacity};
-use sdf_core::deform::{MAX_GRAB_FRACTION, MAX_PINCH_STRENGTH};
+use sdf_core::deform::{DEFORM_SPACING, MAX_GRAB_FRACTION, MAX_PINCH_STRENGTH};
 use sdf_core::examples::{
     CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME,
     CAKE_WORLD_STREAM_BASE_EXTENT, CAKE_WORLD_STREAM_LEVELS, SCULPT_EXAMPLE_SCALE,
@@ -142,11 +142,10 @@ const SCULPT_DAB_SPACING_FRACTION: f64 = 0.25;
 /// targets the larger brushes whose fine bake dominates the frame.
 const SCULPT_PROGRESSIVE_EDIT_MIN_CELLS: usize = 32_768;
 /// Deformation previews replace the previous preview, so their fine-level bake
-/// is repeated for every pointer sample. The resolved fine-cell count for an
-/// ordinary 25–30 cm Grab (including a 40 px pull) stays below this value,
-/// while larger brushes defer the finest level and publish their coarse
-/// approximation first. Override with `perf_progressive_deformation_cells=N`.
-const SCULPT_DEFORMATION_PROGRESSIVE_EDIT_MIN_CELLS: usize = 4_096;
+/// is repeated for every pointer sample. Lowering this threshold defers the
+/// finest level even for small brushes, publishing coarse approximations first
+/// while L0 refills are held. Override with `perf_progressive_deformation_cells=N`.
+const SCULPT_DEFORMATION_PROGRESSIVE_EDIT_MIN_CELLS: usize = 512;
 /// Coarse preview spacing while L0 refills are held for a deformation gesture.
 /// Larger brushes need fewer stale preview targets; override with
 /// `perf_deform_preview_interval_ms=N`.
@@ -1250,14 +1249,26 @@ impl App {
     }
 
     /// The authored examples are framed much farther away than Clay Sphere.
-    /// Scale both brush and lattice to keep the same samples per brush radius.
-    fn deformation_scale(&self) -> u32 {
+    /// Scale the brush to match the scene's world-space framing.
+    fn base_deformation_scale(&self) -> u32 {
         if self.scene.is_sculpt_example() { 8 } else { 1 }
+    }
+
+    /// Adaptive lattice scale: coarser spacing for larger brushes to bound
+    /// consolidation cost. Targets at most ~16 samples per brush radius.
+    /// Small brushes keep the base scale; large brushes get proportionally
+    /// coarser lattices, reducing sample count cubically.
+    fn lattice_scale(&self) -> u32 {
+        let base = self.base_deformation_scale();
+        let radius = self.brush_radius();
+        const TARGET_SAMPLES_PER_RADIUS: f64 = 16.0;
+        let needed = radius / (TARGET_SAMPLES_PER_RADIUS * DEFORM_SPACING);
+        base.max(needed.ceil() as u32)
     }
 
     fn brush_radius(&self) -> f64 {
         if self.edit_tool.is_deformation() {
-            self.brush * f64::from(self.deformation_scale())
+            self.brush * f64::from(self.base_deformation_scale())
         } else {
             self.brush
         }
@@ -2006,7 +2017,7 @@ impl App {
         let up = right.cross(forward);
         let before = session
             .deformation()
-            .with_lattice_scale(self.deformation_scale());
+            .with_lattice_scale(self.lattice_scale());
         self.sculpt_deformation = Some(ActiveDeformation {
             tool,
             centre,
@@ -2066,7 +2077,15 @@ impl App {
             .as_ref()
             .and_then(ClipmapRenderer::stream)
             .is_some_and(|stream| {
-                let unresolved = stream.has_unresolved_regions();
+                // When fine regions are held, unresolved L0 cells are
+                // intentionally deferred until release — don't let them
+                // block previews. Only unresolved cells at other levels
+                // indicate a real backlog.
+                let unresolved = if stream.holds_fine_regions() {
+                    stream.has_unresolved_regions_excluding_held()
+                } else {
+                    stream.has_unresolved_regions()
+                };
                 stream.queued_revisions() > 0
                     || (self.deform_preview_throttle
                         && (stream.pending_revision().is_some()

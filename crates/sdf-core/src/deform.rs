@@ -30,11 +30,20 @@ pub enum WarpKind {
     Pinch { normal: Vec3, strength: f64 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct Warp {
     center: Vec3,
     radius: f64,
+    /// Precomputed 1/radius to replace per-call division in displacement().
+    inv_radius: f64,
     kind: WarpKind,
+}
+
+impl PartialEq for Warp {
+    fn eq(&self, other: &Self) -> bool {
+        // inv_radius is derived from radius; exclude it from equality.
+        self.center == other.center && self.radius == other.radius && self.kind == other.kind
+    }
 }
 
 impl Warp {
@@ -54,6 +63,7 @@ impl Warp {
         Some(Self {
             center,
             radius,
+            inv_radius: 1.0 / radius,
             kind: WarpKind::Grab { delta },
         })
     }
@@ -67,6 +77,7 @@ impl Warp {
         Some(Self {
             center,
             radius,
+            inv_radius: 1.0 / radius,
             kind: WarpKind::Pinch { normal, strength },
         })
     }
@@ -87,11 +98,12 @@ impl Warp {
 
     fn displacement(&self, p: Vec3) -> Vec3 {
         let v = p - self.center;
-        let t2 = (v / self.radius).length_squared();
+        let t2 = (v * self.inv_radius).length_squared();
         if t2 >= 1.0 {
             return Vec3::ZERO;
         }
-        let weight = (1.0 - t2).powi(2);
+        let w = 1.0 - t2;
+        let weight = w * w;
         match self.kind {
             WarpKind::Grab { delta } => -delta * weight,
             WarpKind::Pinch { normal, strength } => {
@@ -266,6 +278,39 @@ struct Lattice {
     gradient_bound: f64,
 }
 
+/// Direct-mapped cache of brick references for repeated lookups during
+/// lattice consolidation. Consecutive resampling queries are spatially
+/// coherent, so a small cache avoids most BTreeMap traversals.
+struct BrickCache<'a> {
+    entries: [Option<(Key, &'a Brick)>; 16],
+}
+
+impl<'a> BrickCache<'a> {
+    fn new() -> Self {
+        Self {
+            entries: Default::default(),
+        }
+    }
+
+    fn get(&mut self, lattice: &'a Lattice, key: Key) -> Option<&'a Brick> {
+        let slot = {
+            let mut h = (key[0] as u32).wrapping_mul(0x9E37_79B1)
+                ^ (key[1] as u32).wrapping_mul(0x85EB_CA77)
+                ^ (key[2] as u32).wrapping_mul(0xC2B2_AE3D);
+            h ^= h >> 16;
+            (h as usize) & 15
+        };
+        if let Some((cached_key, brick)) = self.entries[slot] {
+            if cached_key == key {
+                return Some(brick);
+            }
+        }
+        let brick = lattice.bricks.get(&key)?;
+        self.entries[slot] = Some((key, brick));
+        Some(brick)
+    }
+}
+
 impl Default for Lattice {
     fn default() -> Self {
         Self {
@@ -320,6 +365,66 @@ impl Lattice {
                             cell[1] + y as i32,
                             cell[2] + z as i32,
                         ]);
+                    }
+                }
+            }
+        }
+        let low = corners[0]
+            .lerp(corners[1], t.x)
+            .lerp(corners[2].lerp(corners[3], t.x), t.y);
+        let high = corners[4]
+            .lerp(corners[5], t.x)
+            .lerp(corners[6].lerp(corners[7], t.x), t.y);
+        low.lerp(high, t.z)
+    }
+
+    /// Like [`Self::displacement`] but uses a brick cache to avoid repeated
+    /// BTreeMap lookups during consolidation resampling.
+    fn displacement_cached<'a>(&'a self, p: Vec3, cache: &mut BrickCache<'a>) -> Vec3 {
+        if !self.support.contains(p) {
+            return Vec3::ZERO;
+        }
+        let lattice_p = p / self.spacing;
+        let base = lattice_p.floor();
+        let cell = base.as_ivec3().to_array();
+        let t = lattice_p - base;
+        let (key, local) = split_cell(cell);
+        let mut corners = [Vec3::ZERO; 8];
+        if local.iter().all(|&coord| coord + 1 < DEFORM_BRICK_SIZE) {
+            // Fast path: single brick lookup via cache.
+            let Some(brick) = cache.get(self, key) else {
+                return Vec3::ZERO;
+            };
+            let base_index = sample_index(local[0], local[1], local[2]);
+            for z in 0..2 {
+                for y in 0..2 {
+                    for x in 0..2 {
+                        corners[x + 2 * y + 4 * z] =
+                            sample_vec(brick.samples[base_index + sample_index(x, y, z)]);
+                    }
+                }
+            }
+        } else {
+            // Boundary path: up to 8 brick lookups, all through the cache.
+            for z in 0..2 {
+                for y in 0..2 {
+                    for x in 0..2 {
+                        let corner_cell = [
+                            cell[0] + x as i32,
+                            cell[1] + y as i32,
+                            cell[2] + z as i32,
+                        ];
+                        let (corner_key, corner_local) = split_cell(corner_cell);
+                        corners[x + 2 * y + 4 * z] = cache.get(self, corner_key).map_or(
+                            Vec3::ZERO,
+                            |brick| {
+                                sample_vec(brick.samples[sample_index(
+                                    corner_local[0],
+                                    corner_local[1],
+                                    corner_local[2],
+                                )])
+                            },
+                        );
                     }
                 }
             }
@@ -390,6 +495,7 @@ impl Lattice {
         }
         let mut next = self.clone();
         let mut changed = BTreeSet::new();
+        let mut cache = BrickCache::new();
         for (key, region) in affected {
             let origin = sample_position(key, 0, 0, 0, self.spacing);
             let low = ((region.min - origin) / self.spacing)
@@ -413,7 +519,8 @@ impl Lattice {
                         if p == q {
                             continue;
                         }
-                        let sample = (q - p + self.displacement(q)).as_vec3().to_array();
+                        let sample =
+                            (q - p + self.displacement_cached(q, &mut cache)).as_vec3().to_array();
                         let entry = &mut samples[sample_index(x, y, z)];
                         differs |= *entry != sample;
                         *entry = sample;
@@ -1030,6 +1137,7 @@ fn decode_warp_words(cursor: &mut WireWords<'_>) -> Result<Warp, String> {
     Ok(Warp {
         center,
         radius,
+        inv_radius: 1.0 / radius,
         kind: match kind {
             0 => WarpKind::Grab { delta: vector },
             1 => WarpKind::Pinch {
