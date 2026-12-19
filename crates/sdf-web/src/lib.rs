@@ -261,9 +261,21 @@ pub async fn start(edit_worker_url: Option<String>) -> Result<(), JsValue> {
         let mut app = app.borrow_mut();
         let walking = app.input.borrow().walking();
         app.player = walking.then(PlayerPhysics::default);
+        let explicit_pose = app.pose_name.is_some();
         if let Err(error) = app.rebuild() {
             app.fail(&error);
             return Ok(());
+        }
+        // The authored scene pose is composed for landscape; through a narrow
+        // portrait frustum it crops the subject. On compact/touch viewports
+        // frame the scene once at startup — the same move as the Frame scene
+        // button — unless a pose was explicitly requested. Home follows so
+        // Reset camera keeps the framed view.
+        if app.is_sculpt() && app.input.borrow().compact_controls() && !explicit_pose {
+            let bounds = app.bounds;
+            app.camera = app.home;
+            app.camera.frame(bounds);
+            app.home = app.camera;
         }
     }
 
