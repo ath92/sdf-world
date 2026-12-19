@@ -15,6 +15,11 @@
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
+  /* Panning and pinch-zoom stay enabled, but double-tap-to-zoom is disabled
+     everywhere (iOS Safari zooms on double taps otherwise). Elements that
+     need stricter gesture control (#view, the mobile drag buttons) override
+     this with touch-action: none, which wins by specificity. */
+  touch-action: manipulation;
 }
 
 [hidden] {
