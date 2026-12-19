@@ -13,6 +13,8 @@
 //! flattens the base once and appends the authored suffix, so a revision's
 //! leading edits (and GPU tapes) stay at the same ids.
 
+mod picking;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

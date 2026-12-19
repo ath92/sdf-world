@@ -91,6 +91,55 @@ pub enum Node {
     },
 }
 
+pub(crate) const BASE_TRACE_STEPS: usize = 256;
+
+/// The graph and revision pickers share the same step policy. `clear` must
+/// prove the proposed segment contains no zero of the field.
+pub(crate) fn trace_field(
+    ray: &crate::Ray,
+    lipschitz: f64,
+    eval: impl Fn(Vec3) -> f64,
+    clear: impl Fn(Vec3, f64, &Aabb, usize) -> bool,
+) -> Option<(f64, Vec3)> {
+    let lipschitz = lipschitz.max(1.0);
+    let speed = ray.dir.length();
+    if !speed.is_finite() || speed == 0.0 || !lipschitz.is_finite() {
+        return None;
+    }
+    let mut t = 0.0;
+    let steps = (BASE_TRACE_STEPS as f64 * lipschitz).min(8192.0) as usize;
+    for iteration in 0..steps {
+        let p = ray.at(t);
+        let d = eval(p).abs();
+        if !d.is_finite() {
+            return None;
+        }
+        if d < 1e-3 {
+            return Some((t, p));
+        }
+        let mut step = d / lipschitz;
+        if lipschitz > 2.0 {
+            // Strong, overlapping gestures can make the global bound
+            // very loose. Shorten the proposed segment until its interval
+            // proves it safe or the ordinary Lipschitz step wins.
+            let mut candidate = 0.9 * d;
+            while candidate > step {
+                let q = ray.at(t + candidate / speed);
+                if clear(p, d, &Aabb::new(p.min(q), p.max(q)), iteration) {
+                    step = candidate;
+                    break;
+                }
+                candidate *= 0.5;
+            }
+        }
+        t += step / speed;
+        if t * speed > 5000.0 {
+            break;
+        }
+    }
+    None
+}
+
 impl Node {
     /// Stable structural hash of this subtree's geometry and operators.
     ///
@@ -447,44 +496,15 @@ impl Node {
     /// gradient bound can be much larger than the local one. Advance across
     /// a longer segment only after its field interval excludes the surface.
     pub fn trace_deformed(&self, ray: &crate::Ray) -> Option<(f64, Vec3)> {
-        let lipschitz = self.lipschitz().max(1.0);
-        let speed = ray.dir.length();
-        if !speed.is_finite() || speed == 0.0 || !lipschitz.is_finite() {
-            return None;
-        }
-        let mut t = 0.0;
-        let steps = (256.0 * lipschitz).min(8192.0) as usize;
-        for _ in 0..steps {
-            let p = ray.at(t);
-            let d = self.eval(p).abs();
-            if !d.is_finite() {
-                return None;
-            }
-            if d < 1e-3 {
-                return Some((t, p));
-            }
-            let mut step = d / lipschitz;
-            if lipschitz > 2.0 {
-                // Strong, overlapping gestures can make the global bound
-                // very loose. Shorten the proposed segment until its interval
-                // proves it safe or the ordinary Lipschitz step wins.
-                let mut candidate = 0.9 * d;
-                while candidate > step {
-                    let q = ray.at(t + candidate / speed);
-                    let bound = self.interval(&Aabb::new(p.min(q), p.max(q)));
-                    if bound.lo > 0.0 || bound.hi < 0.0 {
-                        step = candidate;
-                        break;
-                    }
-                    candidate *= 0.5;
-                }
-            }
-            t += step / speed;
-            if t * speed > 5000.0 {
-                break;
-            }
-        }
-        None
+        trace_field(
+            ray,
+            self.lipschitz(),
+            |p| self.eval(p),
+            |_, _, domain, _| {
+                let bound = self.interval(domain);
+                bound.lo > 0.0 || bound.hi < 0.0
+            },
+        )
     }
 
     pub fn aabb(&self) -> Aabb {

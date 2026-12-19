@@ -109,7 +109,19 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
   await evaluate("window.addEventListener('pointerup', e => { window.lastRelease = e.timeStamp; })");
   await set('material', 3, 'change');
   await set('size', 15, 'input');
+  // A stationary hover and the press share a ray. Releasing the dab
+  // changes the surface under that same pixel and must force a fresh pick.
+  await mouse('mouseMoved', 0);
+  assert(await waitFor(`window.__sdfPerf.snapshot().some(s =>
+    s.kind === 'cursor-pick' && s.hit && s.reused)`), 'stationary hover must reuse its hit');
   await check('copper', 1, 1, () => drag(0));
+  assert(await evaluate(`window.__sdfPerf.snapshot().some(s =>
+    s.kind === 'pick' && s.hit && s.reused)`), 'press must reuse the hover pick');
+  assert(await waitFor(`(() => {
+    const samples = window.__sdfPerf.snapshot();
+    const press = samples.find(s => s.kind === 'pick');
+    return samples.some(s => s.kind === 'cursor-pick' && s.start >= press.end && s.hit && !s.reused);
+  })()`), 'a new revision at the same pixel must retrace');
   await set('size', 30, 'input');
   await button('grab');
   assert(await waitFor("document.getElementById('sculpt-grab').getAttribute('aria-pressed') === 'true'"));

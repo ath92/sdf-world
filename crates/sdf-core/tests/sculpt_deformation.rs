@@ -179,6 +179,7 @@ fn strongly_composed_warps_still_pick_the_surface() {
         field: Arc::new(field),
         child: Box::new(Node::sphere(1.0)),
     };
+    let revision = sdf_core::SceneRevision::from_list(1, EditList::new(scene.clone()));
     for x in [-0.4, -0.2, 0.0, 0.2, 0.4] {
         for y in [-0.4, -0.2, 0.0, 0.2, 0.4] {
             let ray = Ray::new(Vec3::new(x, y, 4.0), -Vec3::Z);
@@ -186,6 +187,74 @@ fn strongly_composed_warps_still_pick_the_surface() {
                 .trace_deformed(&ray)
                 .unwrap_or_else(|| panic!("no hit at {x},{y}"));
             assert!(scene.eval(point).abs() < 1e-2);
+            let (_, picked) = revision
+                .trace_sculpt(&ray)
+                .unwrap_or_else(|| panic!("no revision hit at {x},{y}"));
+            assert!(scene.eval(picked).abs() < 1e-3);
+            assert!(picked.distance(point) < 0.005);
         }
+    }
+}
+
+#[test]
+fn sculpt_picks_preserve_the_first_surface_across_shared_and_distinct_maps() {
+    let mut session = EditSession::new(Node::sphere(1.0)).unwrap();
+    for x in -3..=3 {
+        session.add(
+            EditOp::SmoothUnion { k: 0.06 },
+            Node::translate(Vec3::new(x as f64 * 0.11, 0.0, 0.98), Node::sphere(0.13)),
+        );
+    }
+    let mut state = session.deformation();
+    for i in 0..18 {
+        let delta = if i % 2 == 0 { 0.09 } else { -0.07 };
+        state = state.appended(Warp::grab(Vec3::Z, 0.32, Vec3::X * delta).unwrap());
+    }
+    session.set_deformation(state);
+    session.add(
+        EditOp::SmoothSubtract { k: 0.04 },
+        Node::translate(Vec3::Z * 1.12, Node::sphere(0.19)),
+    );
+    let pinch = Warp::pinch(Vec3::Z, 0.35, Vec3::Z, 0.5).unwrap();
+    session.set_deformation(session.deformation().appended(pinch));
+    // A fresh world-space dab sits in front of the mapped cut.
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::Z * 1.25, Node::sphere(0.04)),
+    );
+    let revision = session.freeze();
+    assert!(revision.lipschitz > 2.0);
+    for x in [-1.25, -0.85, -0.24, -0.1, 0.0, 0.17, 0.28, 0.9, 1.25] {
+        let ray = Ray::new(Vec3::new(x, 0.0, 3.0), -Vec3::Z);
+        let reference = revision.scene.trace_deformed(&ray);
+        let pick = revision.trace_sculpt(&ray);
+        assert_eq!(pick.is_some(), reference.is_some(), "x={x}");
+        if let (Some((t, point)), Some((expected, _))) = (pick, reference) {
+            assert!(revision.scene.eval(point).abs() < 1e-3);
+            assert!((t - expected).abs() < 0.005, "x={x}: {t} vs {expected}");
+        }
+    }
+}
+
+#[test]
+fn sculpt_picks_handle_inside_rays_and_long_undeformed_histories() {
+    let mut session = EditSession::new(Node::sphere(1.0)).unwrap();
+    for i in 0..320 {
+        session.add(
+            EditOp::SmoothUnion { k: 0.035 },
+            Node::translate(Vec3::new(i as f64 * 0.01, 0.0, 1.0), Node::sphere(0.1)),
+        );
+    }
+    let revision = session.freeze();
+    for ray in [
+        Ray::new(Vec3::ZERO, Vec3::Z),
+        Ray::new(Vec3::Z * 3.0, -Vec3::Z * 2.0),
+        Ray::new(Vec3::Z * 3.0, Vec3::Y),
+        Ray::new(Vec3::ZERO, Vec3::ZERO),
+    ] {
+        assert_eq!(
+            revision.trace_sculpt(&ray),
+            revision.scene.trace_deformed(&ray)
+        );
     }
 }

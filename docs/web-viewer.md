@@ -228,9 +228,10 @@ cursor every 1/30 s once the pointer has moved at least a quarter of the
 projected brush radius. Holding still therefore paints one round dab. Each drag
 snapshots the surface at press and raycasts all of that drag's dabs against the
 snapshot, so the drag rides the surface it started on instead of climbing the
-bulge it is building. A new press starts from the latest scene, including the
-finished drag. The dabs still smooth-union into the evolving field. At 0 %
-smoothness a dab uses hard union or subtraction; otherwise it passes
+bulge it is building. The ring follows that same surface until release. A new
+press starts from the latest scene, including the finished drag. The dabs still
+smooth-union into the evolving field. At 0 % smoothness a dab uses hard union
+or subtraction. Otherwise it passes
 `k = radius × smoothness` to the smooth op, as in the other editable scenes.
 Each dab is appended as its own sphere edit, so a drag that places several dabs
 undoes one dab at a time; Redo is cleared by the next new dab. The Material
@@ -314,15 +315,17 @@ regions during the hold. Release bypasses preview throttling, commits the
 final target and resumes L0 refill. Outside the hold, deformation-only
 revisions use a 512-cell threshold for coarse-first publication.
 
-The foreground planner can spend 2–8 ms on the active preview. It allows
-less time when input or other frame work has already used part of the 10 ms
+The foreground planner can spend 2–8 ms on an active Grab preview or a
+held Add/Subtract stroke. This lets a small dab finish in the same frame as
+its pick. It allows less time when other work has already used part of the 10 ms
 callback target. An overrun reduces the following slice, which then recovers
 by up to 1 ms per callback. The frame timer aims for a 60 Hz cadence by
 subtracting callback time from the target period and waiting 8–16 ms.
 When the GPU queue fills, the viewer skips enqueueing another preview and
 backs off. It shortens the delay gradually after successful presentations.
-A stationary press, a pause of more than 100 ms since the last preview, and
-release use the ordinary 16 ms delay. Non-preview edits retain the 2 ms slice.
+The ordinary 16 ms delay resumes on release or after a pause of 100 ms
+since the last preview or the next scheduled dab. Other edits retain the
+2 ms slice.
 
 Use `perf_hold_l0_until_release=0` to allow refill during a drag. Combine it
 with `perf_progressive=0` for atomic publication. The two threshold overrides
@@ -592,10 +595,12 @@ console.table(samples.filter(s => s.kind === 'stream' && (s.pending || s.publish
   deadline still limits CPU time. Camera work and the between-frame extra step
   keep `stream_budget` (default 512). Lower `perf_edit_cells` to compare with
   the old, more gradually published edit pacing.
-- `cursor-pick` samples cover the hover brush ray: `traceMs` is the CPU raycast
-  time, `lipschitz` is the scene's global marching bound, and `hit` reports
-  whether it reached the surface. Watch these alongside the browser's long-task
-  timeline after adding many deforming strokes. Committed deformation strokes
+- `cursor-pick` measures the brush ring and `pick` measures a dab. For both,
+  `traceMs` is the CPU pick time, `hit` reports a surface hit, and `reused`
+  indicates that the same ray and sculpt snapshot already had a result.
+  Filter to `reused === 0` to measure fresh rays. The ring also reports the
+  global marching bound in `lipschitz`. Watch these alongside the browser's
+  long-task timeline after adding many deforming strokes. Committed strokes
   consolidate their remaining recent maps so the bound stays near the sampled
   lattice value.
 - `sampleBounds` in stream samples counts resident bricks with exact GPU

@@ -28,6 +28,7 @@ mod shooter;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use actors::ActorDemo;
@@ -49,8 +50,8 @@ use sdf_core::examples::{
 use sdf_core::player::{CutPipe, PlayerPhysics};
 use sdf_core::revision::{DeformationState, EditSession};
 use sdf_core::{
-    Aabb, Camera, Coverage, EditHandle, EditList, EditOp, Material, MaterialId, Node,
-    RenderSettings, Vec3, Warp,
+    Aabb, Camera, Coverage, EditHandle, EditList, EditOp, Material, MaterialId, Node, Ray,
+    RenderSettings, RevisionRef, SceneRevision, Vec3, Warp,
 };
 use sdf_gpu::{
     ClipmapMaterialSampling, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, DebugView,
@@ -453,6 +454,35 @@ struct SculptView {
     canvas: (f64, f64),
 }
 
+/// The ring and dabs share the surface captured at press so they don't
+/// climb the new clay being added during this drag.
+struct SculptDabStroke {
+    base: RevisionRef,
+    pacing: PreviewPacing,
+}
+
+/// A ray includes the camera and pixel mapping. Match the actual snapshot
+/// as revision numbers can repeat across rebuilds. Cache misses as well.
+#[derive(Default)]
+struct SculptPicker {
+    revision: Weak<SceneRevision>,
+    ray: Option<Ray>,
+    hit: Option<(f64, Vec3)>,
+    reused: bool,
+}
+
+impl SculptPicker {
+    fn trace(&mut self, revision: &RevisionRef, ray: Ray) -> Option<(f64, Vec3)> {
+        self.reused = self.revision.as_ptr() == Arc::as_ptr(revision) && self.ray == Some(ray);
+        if !self.reused {
+            self.hit = revision.trace_sculpt(&ray);
+            self.revision = Arc::downgrade(revision);
+            self.ray = Some(ray);
+        }
+        self.hit
+    }
+}
+
 /// The gesture's fixed drag plane and press snapshot. Pointer movement is an
 /// absolute displacement in that plane, so intermediate samples can be dropped.
 struct ActiveDeformation {
@@ -607,10 +637,8 @@ struct App {
     sculpt_radius_px: f64,
     /// Last pointer position that placed an additive/subtractive sculpt dab.
     sculpt_last_stamp: Option<(f64, f64)>,
-    /// Surface snapshot captured at press. Every dab in one drag is raycast
-    /// against it, so the drag rides the surface it started on instead of
-    /// climbing its own dabs. The next press captures a fresh snapshot.
-    sculpt_dab_base: Option<(Node, f64)>,
+    sculpt_dabs: Option<SculptDabStroke>,
+    sculpt_picker: SculptPicker,
     sculpt_deformation: Option<ActiveDeformation>,
     sculpt_volume_enabled: bool,
     adaptive_sculpt_edits: bool,
@@ -784,7 +812,8 @@ impl App {
             sculpt_stroke: false,
             sculpt_radius_px: 0.0,
             sculpt_last_stamp: None,
-            sculpt_dab_base: None,
+            sculpt_dabs: None,
+            sculpt_picker: SculptPicker::default(),
             sculpt_deformation: None,
             adaptive_sculpt_edits: false,
             sculpt_volume_enabled: input::query_param("sculpt_preview").as_deref()
@@ -1276,20 +1305,30 @@ impl App {
         presented
     }
 
-    /// A stationary press and a paused drag use the ordinary viewer timer.
+    /// Return to the ordinary viewer timer when the drag pauses.
     fn next_preview_delay(&mut self, presented: bool) -> i32 {
-        let Some(active) = self.sculpt_deformation.as_mut().filter(|a| !a.released) else {
-            return FRAME_DELAY_MS;
+        let pause = Duration::from_millis(100);
+        let pacing = if let Some(dabs) = &mut self.sculpt_dabs {
+            if self
+                .next_spray
+                .is_none_or(|next| self.last.saturating_duration_since(next) > pause)
+            {
+                return FRAME_DELAY_MS;
+            }
+            &mut dabs.pacing
+        } else {
+            let Some(active) = self.sculpt_deformation.as_mut().filter(|a| !a.released) else {
+                return FRAME_DELAY_MS;
+            };
+            if active
+                .last_preview
+                .is_none_or(|(_, last)| last.elapsed() > pause)
+            {
+                return FRAME_DELAY_MS;
+            }
+            &mut active.pacing
         };
-        let Some((_, last)) = active.last_preview else {
-            return FRAME_DELAY_MS;
-        };
-        if last.elapsed() > Duration::from_millis(100) {
-            return FRAME_DELAY_MS;
-        }
-        active
-            .pacing
-            .finish_frame(self.last.elapsed().as_secs_f64() * 1000.0, presented)
+        pacing.finish_frame(self.last.elapsed().as_secs_f64() * 1000.0, presented)
     }
 
     /// Height in CSS pixels of the displayed (possibly letterboxed) trace.
@@ -1342,7 +1381,7 @@ impl App {
 
     /// Draw the brush ring at the pointer, sized by the world brush radius
     /// projected at the surface under it.
-    fn update_sculpt_cursor(&self) {
+    fn update_sculpt_cursor(&mut self) {
         if !self.is_sculpt() || !self.started || self.pointer_locked {
             self.hud.brush_cursor.set_hidden(true);
             return;
@@ -1355,6 +1394,7 @@ impl App {
         let trace_started = self.perf.as_ref().map(Perf::now);
         let trace_wall = Instant::now();
         let mut lipschitz = 0.0;
+        let mut reused = false;
         let hit = if active.is_some() {
             None
         } else if let Some(ray) = self.pick_ray(position.0, position.1) {
@@ -1368,10 +1408,13 @@ impl App {
                         .or_else(|| stream.pending_revision())
                         .or_else(|| stream.published_revision())
                 });
-            match latest {
+            // While painting, the ring and dabs target the same press surface.
+            match self.sculpt_dabs.as_ref().map(|dabs| &dabs.base).or(latest) {
                 Some(revision) => {
                     lipschitz = revision.lipschitz;
-                    revision.scene.trace_deformed(&ray).map(|(_, point)| point)
+                    let hit = self.sculpt_picker.trace(revision, ray);
+                    reused = self.sculpt_picker.reused;
+                    hit.map(|(_, point)| point)
                 }
                 None => self.scene_field.as_ref().and_then(|node| {
                     lipschitz = node.lipschitz();
@@ -1390,6 +1433,7 @@ impl App {
                 &[
                     ("traceMs", trace_wall.elapsed().as_secs_f64() * 1000.0),
                     ("lipschitz", lipschitz),
+                    ("reused", f64::from(reused)),
                     ("hit", f64::from(hit.is_some())),
                 ],
             );
@@ -1486,6 +1530,19 @@ impl App {
             .as_ref()
             .and_then(|perf| perf.edit_plan_ms)
             .or_else(|| {
+                // A short pick leaves time to finish a dab before submitting
+                // this frame. Keep the ordinary budget for background refill.
+                if let Some(dabs) = &self.sculpt_dabs {
+                    let stream = renderer.stream()?;
+                    if between_frames.is_none()
+                        && (stream.pending_revision().is_some() || stream.queued_revisions() > 0)
+                    {
+                        return Some(
+                            dabs.pacing
+                                .plan_budget_ms(callback_start.elapsed().as_secs_f64() * 1000.0),
+                        );
+                    }
+                }
                 self.sculpt_deformation
                     .as_ref()?
                     .preview_budget_ms(renderer, callback_start)
@@ -2069,7 +2126,7 @@ impl App {
         }
         self.next_spray = None;
         self.sculpt_last_stamp = None;
-        self.sculpt_dab_base = None;
+        self.sculpt_dabs = None;
         self.set_fine_region_hold(false);
     }
 
@@ -2182,7 +2239,7 @@ impl App {
         else {
             return false;
         };
-        let Some((_, centre)) = revision.scene.trace_deformed(&ray) else {
+        let Some((_, centre)) = self.sculpt_picker.trace(revision, ray) else {
             return false;
         };
         let field = &revision.scene;
@@ -2998,12 +3055,11 @@ impl App {
             self.status = "live editing needs a streaming clipmap".into();
             return false;
         };
-        // A held brush can keep aiming at exactly the same empty ray.
-        // Buffered stamps are mutable until they are assigned a revision.
-        let stable_ray = self
-            .pending_stamps
-            .is_empty()
-            .then_some((revision.number, ray));
+        let sculpt = self.is_sculpt();
+        // Sculpt caches against the actual press snapshot. Buffered world
+        // stamps are mutable until they are assigned a revision.
+        let stable_ray =
+            (!sculpt && self.pending_stamps.is_empty()).then_some((revision.number, ray));
         if pointer_timestamp.is_none() && stable_ray.is_some() && stable_ray == self.last_brush_miss
         {
             if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
@@ -3012,28 +3068,20 @@ impl App {
             return false;
         }
         let started = Instant::now();
-        let sculpt = self.is_sculpt();
-        let stroke_base = (sculpt && pointer_timestamp.is_none())
-            .then_some(self.sculpt_dab_base.as_ref())
-            .flatten();
-        let new_base = (sculpt && (pointer_timestamp.is_some() || self.sculpt_dab_base.is_none()))
-            .then(|| (revision.scene.clone(), revision.lipschitz.max(1.0)));
-        // After overlapping Grabs the global gradient bound can exhaust
-        // the ordinary picker's step budget even far from the deformation.
-        // Use the cursor's interval-guided trace on the same stroke snapshot.
-        let hit = match stroke_base {
-            Some((base, lipschitz)) if *lipschitz > 2.0 => base.trace_deformed(&ray),
-            Some((base, lipschitz)) => trace_scene(&ray, *lipschitz, |point| base.eval(point)),
-            None if sculpt && self.pending_stamps.is_empty() && revision.lipschitz > 2.0 => {
-                revision.scene.trace_deformed(&ray)
-            }
-            None => trace_scene(&ray, revision.lipschitz.max(1.0), |point| {
+        let hit = if sculpt {
+            let base = self
+                .sculpt_dabs
+                .as_ref()
+                .map_or(revision, |dabs| &dabs.base);
+            self.sculpt_picker.trace(base, ray)
+        } else {
+            trace_scene(&ray, revision.lipschitz.max(1.0), |point| {
                 self.pending_stamps
                     .iter()
                     .fold(revision.scene.eval(point), |acc, stamp| {
                         stamp.op.fold(acc, stamp.node.eval(point))
                     })
-            }),
+            })
         };
         let pick_ms = started.elapsed().as_secs_f64() * 1000.0;
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
@@ -3050,6 +3098,7 @@ impl App {
                 &[
                     ("hit", f64::from(hit.is_some())),
                     ("traceMs", pick_ms),
+                    ("reused", f64::from(sculpt && self.sculpt_picker.reused)),
                     ("fromPointer", f64::from(pointer_timestamp.is_some())),
                     (
                         "fineUnresolved",
@@ -3081,9 +3130,10 @@ impl App {
             return false;
         };
         if sculpt {
-            if let Some(base) = new_base {
-                self.sculpt_dab_base = Some(base);
-            }
+            self.sculpt_dabs.get_or_insert_with(|| SculptDabStroke {
+                base: Arc::clone(revision),
+                pacing: PreviewPacing::default(),
+            });
             self.sculpt_radius_px = self.brush_radius_px(centre);
         }
         self.apply_sphere(
@@ -3246,7 +3296,7 @@ impl App {
         self.sculpt_stroke = false;
         self.sculpt_radius_px = 0.0;
         self.sculpt_last_stamp = None;
-        self.sculpt_dab_base = None;
+        self.sculpt_dabs = None;
         self.sculpt_deformation = None;
         self.clear_sculpt_volume();
         self.set_fine_region_hold(false);
@@ -3270,7 +3320,7 @@ impl App {
         self.sculpt_stroke = false;
         self.sculpt_radius_px = 0.0;
         self.sculpt_last_stamp = None;
-        self.sculpt_dab_base = None;
+        self.sculpt_dabs = None;
         self.sculpt_deformation = None;
         self.clear_sculpt_volume();
         self.set_fine_region_hold(false);
