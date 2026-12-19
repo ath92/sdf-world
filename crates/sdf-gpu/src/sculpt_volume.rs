@@ -12,6 +12,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Params {
     grid: [f32; 4],
+    disk: [f32; 4],
     warp: [f32; 4],
     motion: [f32; 4],
     scale: [f32; 4],
@@ -20,7 +21,8 @@ pub(super) struct Params {
 
 impl Params {
     pub fn new(source: &Capture, focus: Vec3, hit_material_sampling: bool) -> Self {
-        let centre = source.centre - focus;
+        let bounds = &source.bounds;
+        let centre = bounds.centre - focus;
         let (warp, motion) = source.warp.map_or(([0.0; 4], [0.0; 4]), |warp| {
             let p = warp.center() - focus;
             let r = warp.radius() as f32;
@@ -46,16 +48,21 @@ impl Params {
                 centre.x as f32,
                 centre.y as f32,
                 centre.z as f32,
-                source.half_extent as f32,
+                bounds.half_extent as f32,
             ],
+            disk: bounds
+                .normal
+                .as_vec3()
+                .extend(bounds.travel as f32)
+                .to_array(),
             warp,
             motion,
             // Warp gradient < 0.77; component-wise trilinear gradients are
             // bounded by the source Lipschitz bound, hence the factor 0.30.
             scale: [
-                source.spacing() as f32,
+                bounds.spacing() as f32,
                 (0.30 / source.revision.lipschitz.max(1.0)) as f32,
-                0.0,
+                bounds.support as f32,
                 0.0,
             ],
             flags: [
@@ -70,28 +77,56 @@ impl Params {
 
 pub(super) struct Capture {
     pub revision: RevisionRef,
-    pub centre: Vec3,
-    pub half_extent: f64,
+    pub bounds: CaptureBounds,
     pub warp: Option<Warp>,
     pub has_materials: bool,
     pub corpus: wgpu::Buffer,
     pub scene_bindings: wgpu::BindGroup,
 }
 
-impl Capture {
-    pub fn half_extent(radius: f64) -> f64 {
-        // Three brush radii plus a two-voxel interpolation and normal halo.
-        3.0 * radius * f64::from(SIDE) / f64::from(SIDE - 4)
+/// Union of all possible support spheres over the disk of drag centres.
+pub(super) struct CaptureBounds {
+    centre: Vec3,
+    normal: Vec3,
+    travel: f64,
+    support: f64,
+    half_extent: f64,
+}
+
+impl CaptureBounds {
+    pub fn new(centre: Vec3, normal: Vec3, travel: f64, support: f64) -> Option<Self> {
+        // Two extra voxels on each face for centred normals and filtering.
+        let half_extent = (travel + support) * f64::from(SIDE) / f64::from(SIDE - 4);
+        if !centre.is_finite()
+            || travel < 0.0
+            || support <= 0.0
+            || !(half_extent as f32).is_finite()
+            || half_extent as f32 <= 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            centre,
+            normal: normal.try_normalize()?,
+            travel,
+            support,
+            half_extent,
+        })
     }
+
     fn spacing(&self) -> f64 {
         2.0 * self.half_extent / f64::from(SIDE)
     }
+
     pub fn accepts(&self, warp: Warp) -> bool {
-        // The inverse map is injective and identity on its support boundary,
-        // so it maps the support sphere into itself. Only that sphere and the
-        // interpolation/normal halo need to lie in the captured texture.
-        let reach = (warp.center() - self.centre).abs().max_element() + warp.radius();
-        reach <= self.half_extent - self.spacing() * 1.5
+        // Match the disk distance in sculpt_volume_bake.wgsl. The inverse
+        // map stays inside its support. Allow a little roundoff for a centre
+        // computed by adding a full-strength drag to the pick.
+        let offset = warp.center() - self.centre;
+        let depth = offset.dot(self.normal);
+        let radial = (offset - self.normal * depth).length();
+        let distance = depth.hypot((radial - self.travel).max(0.0));
+        distance + warp.radius() <= self.support + self.spacing() * 0.01
     }
 }
 
@@ -267,4 +302,34 @@ pub(super) fn bake_shader_source() -> String {
         "\n",
     );
     crate::hit_material::append_shader(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_pull_fits_a_tilted_drag_disk_but_off_plane_motion_does_not() {
+        let centre = Vec3::new(1.0, -4.0, 3.0);
+        let normal = Vec3::new(1.0, 2.0, 3.0).normalize();
+        let right = normal.cross(Vec3::Y).normalize();
+        let up = right.cross(normal);
+        let bounds = CaptureBounds::new(centre, normal, 0.8, 1.6).unwrap();
+        for direction in [right, -up, (right + up).normalize()] {
+            let delta = direction * 0.8;
+            assert!(bounds.accepts(Warp::grab(centre + delta, 1.6, delta).unwrap()));
+        }
+        for delta in [normal * 0.1, right * 0.81] {
+            assert!(!bounds.accepts(Warp::grab(centre + delta, 1.6, delta).unwrap()));
+        }
+    }
+
+    #[test]
+    fn stationary_support_has_a_filter_and_normal_halo() {
+        let bounds = CaptureBounds::new(Vec3::ZERO, Vec3::Z, 0.0, 0.5).unwrap();
+        let pinch = Warp::pinch(Vec3::ZERO, 0.5, Vec3::Y, 0.7).unwrap();
+        assert!(bounds.accepts(pinch));
+        assert!((bounds.half_extent - 0.5 - 2.0 * bounds.spacing()).abs() < 1e-12);
+        assert!(CaptureBounds::new(Vec3::ZERO, Vec3::ZERO, 0.0, 0.5).is_none());
+    }
 }

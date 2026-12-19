@@ -124,6 +124,7 @@ Useful for sharing a view and for captures:
 &perf_progressive=0 disable threshold-based coarse publication (the L0 hold is independent)
 &perf_progressive_cells=N override the CSG fine-cell threshold for coarse-first Sculpt edits
 &perf_progressive_deformation_cells=N override the deformation threshold outside a hold (default 512)
+&sculpt_preview=adaptive use clipmap previews instead of the default GPU volume
 &perf_deform_preview_throttle=0 disable dropping/coalescing deformation previews during a drag
 &perf_hold_l0_until_release=0 refill L0 after each deformation preview instead of holding it until release
 &perf_deform_preview_interval_ms=N spacing with unresolved coarse regions during a hold (default 400)
@@ -296,9 +297,10 @@ The tracer shows the new edit through L1 at once, and the ordinary region
 scheduler refills L0 while you keep sculpting. Time to first visible feedback
 drops; full-resolution convergence can take longer than an atomic rebake,
 especially when a long drag leaves fine regions across the swept path.
-Grab gestures hold their L0 refill until pointer release by default; see below.
+Grab uses a [GPU volume preview](#measuring-grab-previews) by default.
+The following planning and refill controls apply to adaptive clipmap previews.
 
-During a Grab, the viewer holds the finest level (L0) until release whenever
+During an adaptive Grab, the viewer holds the finest level (L0) until release whenever
 the camera is settled and a coarse fallback is updating. This skips fine
 planning even where an earlier preview already left the cells unresolved.
 While the renderer is busy, the gesture retains its latest target. The
@@ -325,17 +327,20 @@ is pending. The GPU queue limit still applies.
 
 ### Measuring Grab previews
 
-To try the experimental GPU preview, open
-`?scene=example:sculpt_portrait&sculpt_preview=volume`, select **Grab** and
-drag the nose. Remove `sculpt_preview=volume` to compare the default adaptive
-clipmap preview. Both paths use the same deformation history and release bake.
+Open `?scene=example:sculpt_portrait`, select **Grab** and drag the nose.
+The GPU volume preview is on by default. Append `&sculpt_preview=adaptive`
+to compare the clipmap preview. Both paths use the same deformation history
+and release bake.
 
 The volume path captures the published sculpture around the pick on pointer
-down. Each move changes an inverse warp applied while tracing the captured
-field. The renderer keeps the last warp visible until the committed revision
-is published. A gesture that starts while an earlier edit is still queued
-can use the adaptive preview instead. The volume uses the default hit material
-mode. Leave `sculpt_material=baked` off when testing it.
+down. It reuses a 96³ RGBA16Float texture (6.75 MiB) and skips field
+evaluation outside the brush's reach. Each move updates the inverse warp
+without queueing a scene revision. Release queues one edit and the renderer
+keeps the last warp visible until that revision is published. A gesture that
+starts while an earlier edit is still queued can use the adaptive preview
+instead. Leave `sculpt_material=baked` off when testing it. See the
+[browser comparison](sculpt-deformation-plan.md#gpu-volume-preview) for
+the cost of capture and the change in preview cadence.
 
 Run the following against a served viewer and a separate Chrome profile with
 remote debugging enabled. The benchmark enables `perf=1` automatically.
@@ -346,8 +351,8 @@ node scripts/sculpt_preview_bench.mjs --port 9222 \
   --size 40 --pull-percent 75 --prior 6 --out /tmp/portrait.json
 node scripts/sculpt_preview_bench.mjs --read /tmp/portrait.json
 node scripts/sculpt_preview_bench.mjs --port 9222 \
-  --url 'http://127.0.0.1:8080/?scene=example:sculpt_portrait&perf_gpu=1&sculpt_preview=volume' \
-  --size 40 --pull-percent 75 --prior 6 --out /tmp/portrait-volume.json
+  --url 'http://127.0.0.1:8080/?scene=example:sculpt_portrait&perf_gpu=1&sculpt_preview=adaptive' \
+  --size 40 --pull-percent 75 --prior 6 --out /tmp/portrait-adaptive.json
 ```
 
 The benchmark sends 120 pointer moves along a 270° arc at a target interval
@@ -357,7 +362,17 @@ the volume path tracks warp updates. `gapP95Ms` measures gaps between those
 updates. Compare with `submittedFramesHz`, which also counts frames showing
 unchanged geometry. `inputDeliveryP95Ms` covers the event timestamp through
 delivery to a capture listener. These measurements stop short of display
-latency. The benchmark also checks that a separate commit reaches submission.
+latency. The benchmark rejects a volume run that falls back to adaptive
+previews, loses the last warp while waiting for the commit, or keeps the
+volume active on the first frame of the new revision.
+
+To check the first movement, add `--press-ms 0 --gpu-done --moves 40`.
+This drops the usual 100 ms pause before the arc and requests a WebGPU
+queue completion callback for each submitted frame. `timeToFirstGpuDoneMs`
+starts at the first pointer move and ends at the callback for the first
+changed frame. `submitToGpuDoneP95Ms` measures submission to callback for
+changed frames. Both include queueing and callback scheduling. Run the
+ordinary cadence test separately to avoid extra callback overhead.
 
 ## Three Uprights
 

@@ -39,6 +39,7 @@ Move existing geometry and its materials in Sculpt with Grab (Pinch/Expand remai
 - [x] Verify native and Wasm builds, tests, browser visual changes, undo/redo, subsequent CSG, material, consolidation, streaming and input responsiveness. Update viewer documentation and record actual results here.
 - [x] Follow up on remaining bottlenecks, precision, memory use, GPU composition and worker support based on measurements. Leave reproducible next steps for anything outstanding.
 - [x] Skip already unresolved fine boxes during every held preview, adapt the browser's planning slice and timer, and measure distinct submitted previews with `scripts/sculpt_preview_bench.mjs`. See [Live preview cadence](#live-preview-cadence) for the current behavior and browser comparisons.
+- [x] Compare the [GPU volume preview](#gpu-volume-preview) with adaptive previews, including immediate motion, return to press and release.
 
 ## Interfaces for parallel work
 
@@ -603,10 +604,92 @@ the 320×320 center crop of Portrait after the 75% pull matched the baseline
 PNG byte for byte. A separate control with `perf_edit_ms=2&perf_tick_ms=16`
 confirmed both timing overrides remained fixed through the drag.
 
+## GPU volume preview
+
+Grab uses the GPU volume preview introduced in `49c373b` by default.
+Use [the Grab benchmark](web-viewer.md#measuring-grab-previews) with
+`sculpt_preview=adaptive` to compare the clipmap path. Both modes commit the same lattice
+on release. A captured gesture evaluates the published scene once on press,
+then traces the captured field through the current inverse warp. Outside
+the warp sphere, rays still traverse the clipmap. A stroke that cannot
+capture a stable revision falls back to adaptive previews.
+
+The centre of a Grab stays inside a disk on the press plane. At full
+strength its maximum travel is one brush radius and its maximum support
+radius is twice that. The capture shader skips scene evaluation at texels
+farther from this disk than the maximum support plus three voxels for
+normal estimation and filtering. At full strength with an axis-aligned
+plane, about 43% of the 96³ texture needs evaluation. Lower strength
+reduces the world-space extent at the same resolution. The reusable
+RGBA16Float texture costs 6.75 MiB, plus an edit buffer during the gesture.
+
+### Browser comparison
+
+On 2026-12-19, headless Chrome 159.0.8154.112 on macOS ran both modes
+in the same release Wasm build at 1280×720 with WebGPU and
+`perf=1&perf_gpu=1`. Each row uses the same slider, arc and history as
+the earlier [cadence test](#live-preview-cadence). Each pair shows
+adaptive → volume, using medians of three runs per mode. The last column
+ends at the first submission of the committed revision, before fine refill
+necessarily completes.
+
+| Scene | Distinct updates/s | Gap p95 (ms) | Input delivery p95 (ms) | Release to commit (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Clay Sphere | 56.7 → 57.2 | 18.6 → 18.5 | 15.1 → 14.8 | 79.7 → 29.8 |
+| Terracotta Portrait | 55.8 → 57.2 | 18.7 → 18.2 | 16.3 → 15.1 | 120.0 → 87.4 |
+| Portrait after six Grabs | 49.8 → 56.8 | 22.9 → 18.5 | 16.7 → 15.0 | 122.6 → 88.8 |
+| Snow Cone | 42.4 → 48.4 | 39.6 → 35.2 | 15.9 → 14.9 | 62.6 → 73.9 |
+| Portrait, large pull | 27.7 → 56.4 | 45.5 → 18.5 | 17.5 → 14.8 | 409.1 → 145.4 |
+
+The large pull benefited most. Its p95 frame callback fell from 9.7 to
+1.0 ms. Snow Cone still had irregular updates and a slower release.
+No browser long tasks occurred during the 30 measured drags. All 15 volume
+runs captured once, queued zero live revisions and submitted one commit.
+Every intervening frame kept the final warp until the committed revision
+first appeared.
+
+### First movement
+
+The usual 100 ms pause after press can hide capture work. A separate
+`--press-ms 0 --gpu-done --moves 40` test started moving about 18 ms
+after press. Times below run from the first input timestamp through the
+WebGPU queue completion callback for the first changed frame. They include
+callback scheduling and exclude display latency. Each result is a median
+of three runs. Full capture used the viewer at `35dea05`.
+
+| Scene | Adaptive (ms) | Full capture (ms) | Skip unreachable voxels (ms) |
+| --- | ---: | ---: | ---: |
+| Portrait, large pull | 63.4 | 37.8 | 25.1 |
+| Snow Cone | 51.0 | 68.5 | 46.7 |
+
+### Surface and history checks
+
+With profiling off, 480×480 crops of Clay, Portrait, the large Portrait
+pull and Snow Cone returned exactly to their starting pixels when the
+pointer moved back to the press point. Final crops matched the adaptive
+path byte for byte. Across two held positions per case, skipping unreachable
+voxels changed at most 16 pixels per crop by one 8-bit channel value.
+
+The preview still approximates the committed surface. On the large Portrait
+pull, 438 pixels changed by more than 32 in any RGB channel between the
+held preview and the settled image, compared with 536 for adaptive.
+An outward pull starting 150 px right of centre moved the cheek silhouette
+and gold earring together. The same comparison counted 61 pixels for
+volume and 99 for adaptive. The final crops again matched.
+
+Both modes passed the Clay and Portrait smoke tests, including twelve
+Grabs, undo/redo and a subsequent cut. A 390×844 Chrome touch emulation
+run also exercised the mobile Grab control and submitted one commit.
+This only checks interaction on the desktop GPU.
+
+The previous 80 cm Clay slot failures did not recur in single runs at
+89% and 114% travel (about 140 and 180 px). Both modes committed both
+pulls without changing atlas capacity. The volume path delivered 56.8
+and 56.6 updates/s, versus 28.6 and 23.2 for adaptive.
+
 ## Remaining follow-up
 
-- **Preview cost and convergence.** Large pulls can still take several callbacks to plan and bake. If the large-brush cadence remains too low, compare a temporary GPU volume captured at press with the current coarse preview. Keep the existing lattice commit and check the transition to the final surface, especially around silhouettes and material boundaries. The benchmark excludes post-release fine refill.
-- **Large-pull slot headroom.** Earlier runs rejected 140 px and 180 px pulls with an 80 cm Clay brush. The held-cell accounting fix reduces reservations for overlapping previews. The atlas capacity is unchanged. Recheck these pulls independently before changing capacity.
+- **Preview cost and convergence.** Measure capture latency, memory and the transition to the committed surface on mobile GPUs and in longer sessions. Dense capture still evaluates the scene at many points on press. The benchmark excludes post-release fine refill.
 - **Box-seeded deformation revisions.** Field transport closes the worker gap for proof-seeded local edits, but a revision that changes a deformation map still seeds geometric edit boxes rather than target cells. Those revisions remain on the serial path. Extending the worker request to accept box work (or turning a bounded subset into target cells) would let live Grab/Pinch previews and releases use the pool too; keep the current serial fallback and verify field identity and recent-map parity.
 - **Worker field latency and offload threshold.** The field-worker centre probe now measures 25.7–27.3 ms versus 18.75–19.0 ms with the undeformed worker baseline; the remaining difference is the larger field-affected target and active-list work, not the serial planner. The 512-target offload threshold keeps small additions on the main thread (off-centre 5.6–6.8 ms); re-evaluate it and `perf_edit_ms` if click latency below or above the threshold regresses. Profile `edit-worker-submit` `fieldBytes`/`fields`/`lattices` before changing the wire again.
 - **Long-session memory.** The browser runs cover 30 gestures, history sharing and undo. They do not measure browser heap, Wasm memory or GPU buffer growth over hundreds of gestures. A sparse brick holds 49,152 bytes of samples, and undo snapshots retain old allocations; edit workers also retain their referenced lattice set and Wasm heaps. A long-session probe should record all of those together with published upload bytes before setting a memory budget.

@@ -800,7 +800,7 @@ impl App {
             sculpt_dab_base: None,
             sculpt_deformation: None,
             sculpt_volume_enabled: input::query_param("sculpt_preview").as_deref()
-                == Some("volume"),
+                != Some("adaptive"),
             sculpt_volume: None,
             sculpt_volume_sequence: 0,
             deform_preview_throttle: input::query_param("perf_deform_preview_throttle").as_deref()
@@ -2219,13 +2219,20 @@ impl App {
         let radius_px = self.brush_radius_px(centre).max(0.5);
         let volume_preview = if self.sculpt_volume_enabled {
             let started = self.perf.as_ref().map(Perf::now);
+            // grab_drag caps translation in the press plane and widens the
+            // support in proportion to travel. Pinch and Expand stay put.
+            let travel = if tool == EditTool::Grab {
+                radius * self.deformation_strength
+            } else {
+                0.0
+            };
+            let support = radius.max(travel / MAX_GRAB_FRACTION);
             let accepted = stable
                 && self.actors.is_none()
                 && self.shooter.is_empty()
-                && self
-                    .renderer
-                    .as_mut()
-                    .is_some_and(|renderer| renderer.begin_sculpt_volume(centre, radius));
+                && self.renderer.as_mut().is_some_and(|renderer| {
+                    renderer.begin_sculpt_volume_on_plane(centre, forward, travel, support)
+                });
             if accepted {
                 self.sculpt_volume = Some(SculptVolumePreview::default());
             }

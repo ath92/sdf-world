@@ -16,7 +16,7 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
     e.dispatchEvent(new Event('${event}', { bubbles: true }));
   })()`);
   const x = Math.round(width / 2), y = Math.round(height / 2);
-  const volume = await evaluate("new URL(location.href).searchParams.get('sculpt_preview') === 'volume'");
+  const volume = await evaluate("new URL(location.href).searchParams.get('sculpt_preview') !== 'adaptive'");
   const rest = ms => new Promise(resolve => setTimeout(resolve, ms));
   const mouse = (type, dx, dy = 0, held = false) => send('Input.dispatchMouseEvent', {
     type, x: x + dx, y: y + dy, button: type === 'mouseMoved' && !held ? 'none' : 'left',
@@ -27,6 +27,8 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
   }).then(() => send('Input.dispatchKeyEvent', { type: 'keyUp', code, key: value, modifiers }));
   const renderedPatch = async () => (await send('Page.captureScreenshot', { format: 'png',
     clip: { x: x - 64, y: y - 64, width: 128, height: 128, scale: 1 } })).data;
+  const hideCursor = () => evaluate("document.getElementById('brush-cursor').style.setProperty('visibility', 'hidden', 'important')");
+  const restoreCursor = () => evaluate("document.getElementById('brush-cursor').style.removeProperty('visibility')");
   const volumeSubmitted = `(() => {
     const samples = window.__sdfPerf.snapshot();
     const update = samples.filter(s => s.kind === 'sculpt-volume-preview').at(-1);
@@ -36,14 +38,15 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
     assert(await waitFor(volumeSubmitted), 'missing submitted volume preview');
     assert(await evaluate(`(() => {
       const samples = window.__sdfPerf.snapshot();
-      return samples.some(s => s.kind === 'sculpt-volume-begin' && s.accepted) &&
+      const captures = samples.filter(s => s.kind === 'sculpt-volume-begin');
+      return captures.length === 1 && captures[0].accepted &&
         !samples.some(s => s.kind === 'edit-enqueue');
     })()`), 'volume preview must capture once without a live edit');
   };
   const drag = async (dx, dy = 0, preview = false) => {
     await mouse('mouseMoved', 0);
     const inspect = volume && preview;
-    if (inspect) await evaluate("document.getElementById('brush-cursor').style.setProperty('visibility', 'hidden', 'important')");
+    if (inspect) await hideCursor();
     const before = inspect ? await renderedPatch() : null;
     await mouse('mousePressed', 0, 0, true);
     if (preview) {
@@ -58,7 +61,7 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
     }
     await mouse('mouseMoved', dx, dy, true);
     await mouse('mouseReleased', dx, dy);
-    if (inspect) await evaluate("document.getElementById('brush-cursor').style.removeProperty('visibility')");
+    if (inspect) await restoreCursor();
   };
   const capture = async path => {
     const { data } = await send('Page.captureScreenshot', { format: 'png' });
@@ -100,7 +103,8 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
     const buttons = [...document.querySelectorAll('.sculpt-operation .sculpt-op')];
     return groups.length === 1 &&
       buttons.map(button => button.id).join(',') === 'sculpt-add,sculpt-subtract,sculpt-grab' &&
-      buttons.every(button => button.querySelector('.sculpt-icon')?.textContent.trim());
+      buttons.every(button => button.querySelector('.sculpt-icon')?.textContent.trim() ||
+        button.querySelector('svg.sculpt-glyph path')?.getAttribute('d')?.trim());
   })()`), 'Add, Subtract and Grab must be one icon-button row');
   await evaluate("window.addEventListener('pointerup', e => { window.lastRelease = e.timeStamp; })");
   await set('material', 3, 'change');
@@ -117,13 +121,18 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
     assert(await evaluate("!window.__sdfPerf.snapshot().some(s => s.kind === 'edit-enqueue')"));
     await evaluate('window.__sdfPerf.clear()');
     await mouse('mouseMoved', 0);
+    await hideCursor();
+    const original = await renderedPatch();
     await mouse('mousePressed', 0, 0, true);
     await mouse('mouseMoved', 18, 4, true);
     await waitForVolumePreview();
     await mouse('mouseMoved', 0, 0, true);
     assert(await waitFor(`window.__sdfPerf.snapshot().some(s => s.kind === 'sculpt-volume-preview' && !s.warped)
       && ${volumeSubmitted}`), 'return to press must submit the undeformed preview');
+    await rest(100);
+    assert.equal((await renderedPatch()) === original, true, 'return to press must restore the original surface');
     await mouse('mouseReleased', 0);
+    await restoreCursor();
     assert(await waitFor('window.__sdfStrokes === 1'), 'return to press must be a no-op');
     assert(await evaluate("!window.__sdfPerf.snapshot().some(s => s.kind === 'edit-enqueue')"));
   }

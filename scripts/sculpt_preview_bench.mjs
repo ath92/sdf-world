@@ -20,6 +20,7 @@ const flags = [
 const { values: args } = parseArgs({
   options: {
     ...Object.fromEntries(flags.map(name => [name, { type: 'string' }])),
+    'gpu-done': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   },
 });
@@ -35,6 +36,7 @@ if (args.help) {
   --moves N          Target number of moves (120)
   --move-ms N        Target time between moves (17 ms)
   --press-ms N       Pause between press and movement (100 ms)
+  --gpu-done         Also measure GPU queue completion callbacks (adds overhead)
   --prior N          Alternating 10 px Grabs before measurement (0)
   --out PATH         Save raw perf trace
   --read PATH        Summarize a saved trace without launching a test`);
@@ -72,7 +74,8 @@ function summarize(trace) {
   const commit = samples.find(s => s.kind === 'edit-enqueue' && s.accepted && s.start >= release[2]);
   assert(commit && samples.some(s => s.kind === 'present-submit' && s.revision === commit.revision),
     'No submitted commit after release');
-  const volume = new URL(url).searchParams.get('sculpt_preview') === 'volume';
+  // Traces saved before volume became the default only recorded the URL.
+  const volume = (trace.previewMode ?? new URL(url).searchParams.get('sculpt_preview')) === 'volume';
   const liveEnqueues = samples.filter(s => s.kind === 'edit-enqueue' && s.start < release[2]);
   const commits = samples.filter(s => s.kind === 'edit-enqueue' && s.accepted && s.start >= release[2]);
   if (volume) {
@@ -83,8 +86,13 @@ function summarize(trace) {
     assert.equal(commits.length, 1, 'Volume preview must enqueue exactly one accepted commit');
     assert(!samples.some(s => s.kind === 'sculpt-volume-preview' && s.accepted === 0),
       'Volume rejected a warp during the measured stroke');
-    assert(samples.some(s => s.kind === 'present-submit' && s.revision === commit.revision && !s.previewId),
-      'Volume must retire when the authored commit is presented');
+    const afterRelease = samples.filter(s => s.kind === 'present-submit' && s.start >= commit.end);
+    const handoff = afterRelease.findIndex(s => s.revision === commit.revision);
+    assert(handoff >= 0 && !afterRelease[handoff].previewId,
+      'Volume must retire on the first frame presenting the authored commit');
+    const lastWarp = samples.findLast(s => s.kind === 'sculpt-volume-preview' && s.accepted);
+    assert(lastWarp?.warped && afterRelease.slice(0, handoff).every(s => s.previewId === lastWarp.previewId),
+      'Final warp must stay visible while the commit is pending');
   }
   const motion = samples.filter(s => s.start >= start && s.end < end);
   const of = kind => motion.filter(s => s.kind === kind);
@@ -104,6 +112,10 @@ function summarize(trace) {
   }) : presents.filter(s => accepted.delete(s.revision));
   const changes = changedPresents.map(s => s.end);
   assert(changes.length, 'No changed preview submitted during movement');
+  const done = new Map(trace.gpuDone);
+  if (trace.gpuDone) {
+    assert(changes.every(t => done.has(t)), 'Missing GPU completion for a changed frame');
+  }
   const intervals = gaps(changes);
   const hz = n => round(n * 1000 / (end - start));
   const tasks = longTasks?.filter(t => t.start < end && t.start + t.duration > start);
@@ -120,6 +132,8 @@ function summarize(trace) {
     changes: changes.length, updatesHz: hz(changes.length), submittedFramesHz: hz(presents.length),
     gapMedianMs: median(intervals), gapP95Ms: p95(intervals), maxGapMs: round(Math.max(...intervals)),
     timeToFirstMs: round(changes[0] - start), lastToReleaseMs: round(end - changes.at(-1)),
+    timeToFirstGpuDoneMs: round(done.get(changes[0]) - start),
+    submitToGpuDoneP95Ms: p95(changes.map(t => done.get(t) - t)),
     pressToFirstMs: round(changes[0] - times[0][1]),
     medianPreviewToSubmitMs: median(updateLatencies), previewToSubmitP95Ms: p95(updateLatencies),
     medianMoveToSubmitMs: median(inputLatencies), moveToSubmitP95Ms: p95(inputLatencies),
@@ -243,6 +257,30 @@ try {
   await send('Emulation.setDeviceMetricsOverride', {
     width, height, deviceScaleFactor: 1, mobile: false,
   });
+  if (args['gpu-done']) {
+    // Sample the queue synchronously at the viewer's present-submit marker.
+    // Awaiting it in the frame loop would serialize the workload. The callback
+    // includes JS scheduling delay and is not a display timestamp.
+    await send('Page.addScriptToEvaluateOnNewDocument', { source: `
+      (() => {
+        let queue;
+        const submit = GPUQueue.prototype.submit;
+        GPUQueue.prototype.submit = function(...args) {
+          queue = this;
+          return submit.apply(this, args);
+        };
+        const measure = performance.measure.bind(performance);
+        window.gpuDone = [];
+        performance.measure = function(...args) {
+          if (args[0] === 'sdf.present-submit' && queue) {
+            const end = args[1].end;
+            queue.onSubmittedWorkDone().then(() => window.gpuDone.push([end, performance.now()]));
+          }
+          return measure(...args);
+        };
+      })();
+    ` });
+  }
   const navigation = await send('Page.navigate', { url: url.href });
   assert(!navigation.errorText, navigation.errorText);
   await waitFor('window.__sdfReady === true', 120000, 'viewer startup');
@@ -320,15 +358,17 @@ try {
   await sleep(950);
   await waitFor(strokeSubmitted(prior + 1), 8000, 'committed Grab');
   const data = await evaluate(`({
-    times, longTasks, samples: window.__sdfPerf.snapshot(),
+    times, longTasks, gpuDone: window.gpuDone, samples: window.__sdfPerf.snapshot(),
     status: {
       strokes: window.__sdfStrokes, edits: window.__sdfEdits, error: window.__sdfError ?? null,
       status: document.getElementById('hud-status')?.innerText,
     },
     radius: document.getElementById('sculpt-size-value').textContent, scene: window.__sdfScene,
   })`);
+  if (args['gpu-done']) assert(Array.isArray(data.gpuDone), 'GPU completion probe did not start');
   const trace = {
     ...data, url: url.href, exceptions, consoleLines, r, prior,
+    previewMode: url.searchParams.get('sculpt_preview') === 'adaptive' ? 'adaptive' : 'volume',
     workload: { width, height, size, strength, pullPercent, moveCount, moveMs, pressMs },
   };
   if (args.out) writeFileSync(args.out, JSON.stringify(trace));

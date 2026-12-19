@@ -2220,7 +2220,7 @@ impl ClipmapRenderer {
         }
     }
 
-    /// Warm the opt-in GPU capture and presentation paths before a sculpt gesture.
+    /// Warm the GPU capture and presentation paths before a sculpt gesture.
     pub fn prepare_sculpt_volume(&mut self) {
         if self.sculpt_volume.is_some() {
             return;
@@ -2234,17 +2234,26 @@ impl ClipmapRenderer {
         self.sculpt_volume = Some(volume);
     }
 
-    /// Capture the full stable, published scene once. A gesture can then set
-    /// its analytic warp without rebuilding the scene or resampling the volume.
+    /// Capture enough space for a full-strength Grab in any direction.
     pub fn begin_sculpt_volume(&mut self, centre: Vec3, radius: f64) -> bool {
+        self.begin_sculpt_volume_on_plane(centre, Vec3::Z, 0.0, 3.0 * radius)
+    }
+
+    /// Restrict capture to the reach of a drag whose centre travels up to
+    /// `travel` in the press plane, with radius at most `support`.
+    pub fn begin_sculpt_volume_on_plane(
+        &mut self,
+        centre: Vec3,
+        plane_normal: Vec3,
+        travel: f64,
+        support: f64,
+    ) -> bool {
         self.clear_sculpt_volume();
-        if !centre.is_finite() || !(radius.is_finite() && radius > 0.0) {
+        let Some(bounds) =
+            crate::sculpt_volume::CaptureBounds::new(centre, plane_normal, travel, support)
+        else {
             return false;
-        }
-        let half_extent = crate::sculpt_volume::Capture::half_extent(radius);
-        if !(half_extent as f32).is_finite() || half_extent as f32 <= 0.0 {
-            return false;
-        }
+        };
         let Some(revision) = self.published_revision_ref() else {
             return false;
         };
@@ -2273,8 +2282,7 @@ impl ClipmapRenderer {
                 crate::sculpt_volume::Capture {
                     has_materials: revision.list.has_explicit_materials(),
                     revision,
-                    centre,
-                    half_extent,
+                    bounds,
                     warp: None,
                     corpus,
                     scene_bindings,
@@ -2291,7 +2299,7 @@ impl ClipmapRenderer {
             .as_mut()
             .and_then(|volume| volume.capture.as_mut())
         {
-            capture.warp = warp.filter(|warp| capture.accepts(*warp));
+            capture.warp = warp.filter(|warp| capture.bounds.accepts(*warp));
         }
     }
 
