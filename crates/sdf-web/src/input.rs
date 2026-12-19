@@ -244,6 +244,9 @@ impl Input {
                 }));
                 PointerGesture::Sculpt
             }
+            // A plain drag paints in the sculpt workspace, so Shift+drag is
+            // the explicit orbit gesture; off-clay presses still fall back.
+            0 if self.sculpt_mode && shift => PointerGesture::Drag(DragMode::Orbit),
             0 if self.compact_controls => PointerGesture::TapOrSwivel {
                 touch,
                 tap: Some(PendingTap {

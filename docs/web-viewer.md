@@ -198,8 +198,8 @@ shading work as the number of colored edits grows. Append
 | Input | Action |
 |---|---|
 | Drag on the sculpture | Sculpt with the current Add/Subtract or deformation brush |
-| Drag off the sculpture | Orbit |
-| Right-drag / Shift+left-drag | Pan |
+| Shift+left-drag, or drag off the sculpture | Orbit |
+| Right-drag | Pan |
 | W/A/S/D or arrows | Move |
 | Q / E | Move down / up |
 | Shift / Ctrl | 4× / 0.25× move speed |
