@@ -684,7 +684,9 @@ impl App {
 
         populate_scene_select(&document, &hud.scene_select, false)?;
         populate_scene_select(&document, &hud.sculpt_scene_select, true)?;
+        populate_scene_select(&document, &hud.sculpt_m_scene, true)?;
         populate_quality_select(&document, &hud.quality_select)?;
+        populate_quality_select(&document, &hud.sculpt_m_quality)?;
         for (index, landing) in three_uprights::LANDINGS.iter().enumerate() {
             let option = document
                 .create_element("option")?
@@ -695,7 +697,9 @@ impl App {
         }
         hud.sync_scene_selects(scene);
         hud.quality_select.set_value(&quality.to_string());
+        hud.sculpt_m_quality.set_value(&quality.to_string());
         hud.shadows.set_checked(shadows);
+        hud.sculpt_m_shadows.set_checked(shadows);
 
         wire_controls(&hud, &input);
 
@@ -2857,11 +2861,15 @@ impl App {
         if self.hud.sculpt_material.value() != preset {
             self.hud.sculpt_material.set_value(&preset);
         }
+        if self.hud.sculpt_m_material.value() != preset {
+            self.hud.sculpt_m_material.set_value(&preset);
+        }
         self.hud
             .sync_sculpt_material(self.material_preset, &self.custom_material, self.edit_tool);
         let material = self.material_editor_material();
         self.hud.material_editor.sync(material);
         self.hud.sculpt_material_editor.sync(material);
+        self.hud.sculpt_m_material_editor.sync(material);
     }
 
     /// Aim through an explicit camera/output mapping at a CSS-pixel position.
@@ -3823,26 +3831,37 @@ impl App {
         self.hud.sync_sculpt_brush(self.edit_tool);
         let size_cm = (self.brush * 100.0).round().clamp(5.0, 80.0);
         let size = format!("{size_cm:.0}");
-        if self.hud.sculpt_size.value() != size {
-            self.hud.sculpt_size.set_value(&size);
+        let size_text = format!("{:.0} cm", self.brush_radius() * 100.0);
+        for (range, value) in [
+            (&self.hud.sculpt_size, &self.hud.sculpt_size_value),
+            (&self.hud.sculpt_m_size, &self.hud.sculpt_m_size_value),
+        ] {
+            if range.value() != size {
+                range.set_value(&size);
+            }
+            value.set_inner_text(&size_text);
         }
-        self.hud
-            .sculpt_size_value
-            .set_inner_text(&format!("{:.0} cm", self.brush_radius() * 100.0));
+        self.hud.sculpt_m_size_label.set_inner_text(&size_text);
         let strength = format!("{:.0}", self.deformation_strength * 100.0);
-        if self.hud.sculpt_strength.value() != strength {
-            self.hud.sculpt_strength.set_value(&strength);
+        for (range, value) in [
+            (&self.hud.sculpt_strength, &self.hud.sculpt_strength_value),
+            (&self.hud.sculpt_m_strength, &self.hud.sculpt_m_strength_value),
+        ] {
+            if range.value() != strength {
+                range.set_value(&strength);
+            }
+            value.set_inner_text(&format!("{strength}%"));
         }
-        self.hud
-            .sculpt_strength_value
-            .set_inner_text(&format!("{strength}%"));
         let smooth = format!("{smoothness:.0}");
-        if self.hud.sculpt_smoothness.value() != smooth {
-            self.hud.sculpt_smoothness.set_value(&smooth);
+        for (range, value) in [
+            (&self.hud.sculpt_smoothness, &self.hud.sculpt_smoothness_value),
+            (&self.hud.sculpt_m_smoothness, &self.hud.sculpt_m_smoothness_value),
+        ] {
+            if range.value() != smooth {
+                range.set_value(&smooth);
+            }
+            value.set_inner_text(&format!("{smoothness:.0}%"));
         }
-        self.hud
-            .sculpt_smoothness_value
-            .set_inner_text(&format!("{smoothness:.0}%"));
         let undo_available = if self.is_sculpt() {
             self.has_active_deformation() || !self.sculpt_strokes.is_empty()
         } else {
@@ -3853,9 +3872,10 @@ impl App {
                     .is_some_and(|session| session.history_len() > 0)
         };
         self.hud.sculpt_undo.set_disabled(!undo_available);
-        self.hud
-            .sculpt_redo
-            .set_disabled(!self.is_sculpt() || self.sculpt_redo.is_empty());
+        self.hud.sculpt_m_undo.set_disabled(!undo_available);
+        let redo_available = self.is_sculpt() && !self.sculpt_redo.is_empty();
+        self.hud.sculpt_redo.set_disabled(!redo_available);
+        self.hud.sculpt_m_redo.set_disabled(!redo_available);
         set_global(
             "__sdfStrokes",
             &JsValue::from_f64(
@@ -3974,6 +3994,7 @@ fn populate_quality_select(document: &Document, select: &HtmlSelectElement) -> R
 fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
     wire_material_editor(&hud.material_editor, input);
     wire_material_editor(&hud.sculpt_material_editor, input);
+    wire_material_editor(&hud.sculpt_m_material_editor, input);
     {
         let select = hud.landing_select.clone();
         let input = Rc::clone(input);
@@ -4008,7 +4029,11 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
             .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    for select in [&hud.scene_select, &hud.sculpt_scene_select] {
+    for select in [
+        &hud.scene_select,
+        &hud.sculpt_scene_select,
+        &hud.sculpt_m_scene,
+    ] {
         let source = select.clone();
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
@@ -4019,28 +4044,24 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = select.add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
-        let select = hud.quality_select.clone();
+    for select in [&hud.quality_select, &hud.sculpt_m_quality] {
+        let source = select.clone();
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            if let Ok(index) = select.value().parse::<usize>() {
+            if let Ok(index) = source.value().parse::<usize>() {
                 input.borrow_mut().quality_request = Some(index);
             }
         });
-        let _ = hud
-            .quality_select
-            .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
+        let _ = select.add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
-        let checkbox = hud.shadows.clone();
+    for checkbox in [&hud.shadows, &hud.sculpt_m_shadows] {
+        let source = checkbox.clone();
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            input.borrow_mut().shadows_request = Some(checkbox.checked());
+            input.borrow_mut().shadows_request = Some(source.checked());
         });
-        let _ = hud
-            .shadows
-            .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
+        let _ = checkbox.add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
         closure.forget();
     }
     {
@@ -4082,7 +4103,11 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
             .add_event_listener_with_callback("input", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    for select in [hud.material_select.clone(), hud.sculpt_material.clone()] {
+    for select in [
+        hud.material_select.clone(),
+        hud.sculpt_material.clone(),
+        hud.sculpt_m_material.clone(),
+    ] {
         let source = select.clone();
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
@@ -4103,56 +4128,44 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
             .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
+    for button in [&hud.reset, &hud.sculpt_m_reset] {
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             input.borrow_mut().reset_camera = true;
         });
-        let _ = hud
-            .reset
-            .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
+        let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
+    for button in [&hud.frame, &hud.sculpt_m_frame] {
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             input.borrow_mut().frame_scene = true;
         });
-        let _ = hud
-            .frame
-            .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
+        let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
+    for button in [&hud.fullscreen, &hud.sculpt_m_fullscreen] {
         let canvas = hud.canvas.clone();
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             let _ = canvas.request_fullscreen();
         });
-        let _ = hud
-            .fullscreen
-            .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
-        closure.forget();
-    }
-    {
-        let button = hud.sculpt_add.clone();
-        let input = Rc::clone(input);
-        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            input.borrow_mut().brush_add_request = Some(true);
-        });
         let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
-        let button = hud.sculpt_subtract.clone();
-        let input = Rc::clone(input);
-        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            input.borrow_mut().brush_add_request = Some(false);
-        });
-        let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
-        closure.forget();
+    for (buttons, add) in [
+        ([&hud.sculpt_add, &hud.sculpt_m_add], true),
+        ([&hud.sculpt_subtract, &hud.sculpt_m_subtract], false),
+    ] {
+        for button in buttons {
+            let input = Rc::clone(input);
+            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                input.borrow_mut().brush_add_request = Some(add);
+            });
+            let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
+            closure.forget();
+        }
     }
-    {
-        let button = hud.sculpt_grab.clone();
+    for button in [&hud.sculpt_grab, &hud.sculpt_m_grab] {
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             input.borrow_mut().edit_mode_request = Some(EditTool::Grab.index() as u8);
@@ -4160,10 +4173,9 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
-        let input = Rc::clone(input);
-        let range = hud.sculpt_size.clone();
+    for range in [&hud.sculpt_size, &hud.sculpt_m_size] {
         let source = range.clone();
+        let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             if let Ok(centimetres) = source.value().parse::<f64>() {
                 input.borrow_mut().brush_request = Some(centimetres / 100.0);
@@ -4172,10 +4184,9 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = range.add_event_listener_with_callback("input", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
-        let input = Rc::clone(input);
-        let range = hud.sculpt_strength.clone();
+    for range in [&hud.sculpt_strength, &hud.sculpt_m_strength] {
         let source = range.clone();
+        let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             if let Ok(percent) = source.value().parse::<f64>() {
                 input.borrow_mut().deformation_strength_request = Some(percent / 100.0);
@@ -4184,10 +4195,9 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = range.add_event_listener_with_callback("input", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
-        let input = Rc::clone(input);
-        let range = hud.sculpt_smoothness.clone();
+    for range in [&hud.sculpt_smoothness, &hud.sculpt_m_smoothness] {
         let source = range.clone();
+        let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             if let Ok(percent) = source.value().parse::<f64>() {
                 input.borrow_mut().smoothness_request = Some(percent / 100.0);
@@ -4196,8 +4206,7 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = range.add_event_listener_with_callback("input", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
-        let button = hud.sculpt_undo.clone();
+    for button in [&hud.sculpt_undo, &hud.sculpt_m_undo] {
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             input.borrow_mut().undo = true;
@@ -4205,13 +4214,54 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    {
-        let button = hud.sculpt_redo.clone();
+    for button in [&hud.sculpt_redo, &hud.sculpt_m_redo] {
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             input.borrow_mut().redo = true;
         });
         let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+    // Mobile foldout buttons: one panel open at a time, tracked by the
+    // data-foldout attribute on #sculpt-ui (see sculpt.css). A tap on the
+    // canvas closes whichever panel is open.
+    let fold_buttons = [
+        (hud.sculpt_m_fold_material.clone(), "material"),
+        (hud.sculpt_m_fold_brush.clone(), "brush"),
+        (hud.sculpt_m_fold_more.clone(), "more"),
+    ];
+    for (button, name) in &fold_buttons {
+        let ui = hud.sculpt_ui.clone();
+        let all = fold_buttons.clone();
+        let name = *name;
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            let current = ui.get_attribute("data-foldout").unwrap_or_default();
+            let next = if current == name { "" } else { name };
+            if next.is_empty() {
+                let _ = ui.remove_attribute("data-foldout");
+            } else {
+                let _ = ui.set_attribute("data-foldout", next);
+            }
+            for (other, other_name) in &all {
+                let expanded = if *other_name == next { "true" } else { "false" };
+                let _ = other.set_attribute("aria-expanded", expanded);
+            }
+        });
+        let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+    {
+        let ui = hud.sculpt_ui.clone();
+        let all = fold_buttons.clone();
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            let _ = ui.remove_attribute("data-foldout");
+            for (other, _) in &all {
+                let _ = other.set_attribute("aria-expanded", "false");
+            }
+        });
+        let _ = hud
+            .canvas
+            .add_event_listener_with_callback("pointerdown", closure.as_ref().unchecked_ref());
         closure.forget();
     }
 }
@@ -4288,6 +4338,33 @@ struct Hud {
     sculpt_swatch: HtmlElement,
     sculpt_undo: HtmlButtonElement,
     sculpt_redo: HtmlButtonElement,
+    // Mobile chrome (compact/touch viewports): duplicates of the sculpt
+    // controls above, wired to the same input state.
+    sculpt_m_add: HtmlButtonElement,
+    sculpt_m_subtract: HtmlButtonElement,
+    sculpt_m_grab: HtmlButtonElement,
+    sculpt_m_undo: HtmlButtonElement,
+    sculpt_m_redo: HtmlButtonElement,
+    sculpt_m_scene: HtmlSelectElement,
+    sculpt_m_fold_material: HtmlButtonElement,
+    sculpt_m_fold_brush: HtmlButtonElement,
+    sculpt_m_fold_more: HtmlButtonElement,
+    sculpt_m_swatch: HtmlElement,
+    sculpt_m_subtitle: HtmlElement,
+    sculpt_m_size_label: HtmlElement,
+    sculpt_m_size: HtmlInputElement,
+    sculpt_m_size_value: HtmlElement,
+    sculpt_m_smoothness: HtmlInputElement,
+    sculpt_m_smoothness_value: HtmlElement,
+    sculpt_m_strength: HtmlInputElement,
+    sculpt_m_strength_value: HtmlElement,
+    sculpt_m_material: HtmlSelectElement,
+    sculpt_m_material_editor: MaterialEditorControls,
+    sculpt_m_quality: HtmlSelectElement,
+    sculpt_m_shadows: HtmlInputElement,
+    sculpt_m_reset: HtmlElement,
+    sculpt_m_frame: HtmlElement,
+    sculpt_m_fullscreen: HtmlElement,
     brush_cursor: HtmlElement,
     adapter: Option<HtmlElement>,
     scene_select: HtmlSelectElement,
@@ -4349,6 +4426,31 @@ impl Hud {
             sculpt_swatch: element(document, "sculpt-swatch")?,
             sculpt_undo: element(document, "sculpt-undo")?,
             sculpt_redo: element(document, "sculpt-redo")?,
+            sculpt_m_add: element(document, "sculpt-m-add")?,
+            sculpt_m_subtract: element(document, "sculpt-m-subtract")?,
+            sculpt_m_grab: element(document, "sculpt-m-grab")?,
+            sculpt_m_undo: element(document, "sculpt-m-undo")?,
+            sculpt_m_redo: element(document, "sculpt-m-redo")?,
+            sculpt_m_scene: element(document, "sculpt-m-scene")?,
+            sculpt_m_fold_material: element(document, "sculpt-m-fold-material")?,
+            sculpt_m_fold_brush: element(document, "sculpt-m-fold-brush")?,
+            sculpt_m_fold_more: element(document, "sculpt-m-fold-more")?,
+            sculpt_m_swatch: element(document, "sculpt-m-swatch")?,
+            sculpt_m_subtitle: element(document, "sculpt-m-subtitle")?,
+            sculpt_m_size_label: element(document, "sculpt-m-size-label")?,
+            sculpt_m_size: element(document, "sculpt-m-size")?,
+            sculpt_m_size_value: element(document, "sculpt-m-size-value")?,
+            sculpt_m_smoothness: element(document, "sculpt-m-smoothness")?,
+            sculpt_m_smoothness_value: element(document, "sculpt-m-smoothness-value")?,
+            sculpt_m_strength: element(document, "sculpt-m-strength")?,
+            sculpt_m_strength_value: element(document, "sculpt-m-strength-value")?,
+            sculpt_m_material: element(document, "sculpt-m-material")?,
+            sculpt_m_material_editor: MaterialEditorControls::new(document, "sculpt-m-material")?,
+            sculpt_m_quality: element(document, "sculpt-m-quality")?,
+            sculpt_m_shadows: element(document, "sculpt-m-shadows")?,
+            sculpt_m_reset: element(document, "sculpt-m-reset")?,
+            sculpt_m_frame: element(document, "sculpt-m-frame")?,
+            sculpt_m_fullscreen: element(document, "sculpt-m-fullscreen")?,
             brush_cursor: element(document, "brush-cursor")?,
             adapter: document
                 .get_element_by_id("adapter")
@@ -4382,6 +4484,7 @@ impl Hud {
         let index = scene.index().to_string();
         self.scene_select.set_value(&index);
         self.sculpt_scene_select.set_value(&index);
+        self.sculpt_m_scene.set_value(&index);
     }
 
     /// Update the sculpt shelf's header chrome for the selected material.
@@ -4399,56 +4502,61 @@ impl Hud {
             }
         };
         self.sculpt_subtitle.set_inner_text(&subtitle);
-        match albedo {
-            Some([r, g, b]) => {
-                let lift = |channel: u8| -> u8 {
-                    (f64::from(channel) + (255.0 - f64::from(channel)) * 0.38).round() as u8
-                };
-                let edge = |channel: u8| -> u8 { (f64::from(channel) * 0.62).round() as u8 };
-                let background = format!(
-                    "radial-gradient(circle at 34% 28%, rgb({},{},{}), rgb({},{},{}) 57%, rgb({},{},{}))",
-                    lift(r),
-                    lift(g),
-                    lift(b),
-                    r,
-                    g,
-                    b,
-                    edge(r),
-                    edge(g),
-                    edge(b),
-                );
-                self.sculpt_swatch
-                    .style()
-                    .set_property("background", &background)
-                    .ok();
-            }
-            None => {
-                self.sculpt_swatch
-                    .style()
-                    .remove_property("background")
-                    .ok();
+        self.sculpt_m_subtitle.set_inner_text(&subtitle);
+        let background = albedo.map(|[r, g, b]| {
+            let lift = |channel: u8| -> u8 {
+                (f64::from(channel) + (255.0 - f64::from(channel)) * 0.38).round() as u8
+            };
+            let edge = |channel: u8| -> u8 { (f64::from(channel) * 0.62).round() as u8 };
+            format!(
+                "radial-gradient(circle at 34% 28%, rgb({},{},{}), rgb({},{},{}) 57%, rgb({},{},{}))",
+                lift(r),
+                lift(g),
+                lift(b),
+                r,
+                g,
+                b,
+                edge(r),
+                edge(g),
+                edge(b),
+            )
+        });
+        for swatch in [&self.sculpt_swatch, &self.sculpt_m_swatch] {
+            match &background {
+                Some(background) => {
+                    swatch.style().set_property("background", background).ok();
+                }
+                None => {
+                    swatch.style().remove_property("background").ok();
+                }
             }
         }
     }
 
     fn sync_sculpt_brush(&self, tool: EditTool) {
         let adds = tool.adds_material();
-        let _ = self.sculpt_add.set_attribute(
-            "aria-pressed",
-            if adds == Some(true) { "true" } else { "false" },
-        );
-        let _ = self.sculpt_subtract.set_attribute(
-            "aria-pressed",
-            if adds == Some(false) { "true" } else { "false" },
-        );
-        let _ = self.sculpt_grab.set_attribute(
-            "aria-pressed",
-            if tool == EditTool::Grab {
-                "true"
-            } else {
-                "false"
-            },
-        );
+        for button in [&self.sculpt_add, &self.sculpt_m_add] {
+            let _ = button.set_attribute(
+                "aria-pressed",
+                if adds == Some(true) { "true" } else { "false" },
+            );
+        }
+        for button in [&self.sculpt_subtract, &self.sculpt_m_subtract] {
+            let _ = button.set_attribute(
+                "aria-pressed",
+                if adds == Some(false) { "true" } else { "false" },
+            );
+        }
+        for button in [&self.sculpt_grab, &self.sculpt_m_grab] {
+            let _ = button.set_attribute(
+                "aria-pressed",
+                if tool == EditTool::Grab {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+        }
         let _ = self
             .sculpt_ui
             .toggle_attribute_with_force("data-deformation", tool.is_deformation());
@@ -4460,6 +4568,7 @@ impl Hud {
             self.sculpt_tool_hint.set_inner_text(hint);
         }
         self.sculpt_smoothness.set_disabled(tool.is_deformation());
+        self.sculpt_m_smoothness.set_disabled(tool.is_deformation());
     }
 
     fn sync_brush_operation(&self, tool: EditTool) {

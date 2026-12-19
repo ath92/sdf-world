@@ -417,83 +417,216 @@
   opacity: 0.36;
 }
 
-@media (max-width: 720px), (any-pointer: coarse) {
-  .sculpt-panel {
-    max-height: calc(100dvh - 40px);
-    overflow: auto;
-  }
-
-  .sculpt-hint {
-    display: none;
-  }
+/* Mobile chrome (toolbar, scene select, foldout buttons and panels) exists
+   only inside the compact/touch media query below. */
+.m-toolbar,
+.m-scene,
+.m-foldouts {
+  display: none;
 }
 
-@media (max-width: 720px) and (orientation: portrait), (any-pointer: coarse) and (orientation: portrait) {
-  :root {
-    --sculpt-shelf-height: min(270px, 42dvh);
-    --sculpt-shelf-bottom: calc(10px + env(safe-area-inset-bottom));
+@media (max-width: 720px), (any-pointer: coarse) {
+  /* The scene fills the screen; the desktop shelf panel is replaced by the
+     floating chrome below. */
+  #view[data-sculpt-mode] ~ #sculpt-ui .sculpt-panel,
+  #view[data-sculpt-mode] ~ #sculpt-ui .sculpt-hint,
+  #view[data-sculpt-mode] ~ #sculpt-ui .sculpt-exit:not(.m-exit) {
+    display: none;
   }
 
-  #view[data-sculpt-mode]:has(~ #sculpt-ui:not([hidden])) {
-    height: calc(100dvh - var(--sculpt-shelf-height) - var(--sculpt-shelf-bottom));
-  }
-
-  .sculpt-panel {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    align-content: start;
-    gap: 8px 12px;
-    top: auto;
-    right: 10px;
-    bottom: var(--sculpt-shelf-bottom);
-    left: 10px;
-    width: auto;
-    height: var(--sculpt-shelf-height);
-    padding: 12px 14px;
-  }
-
-  .sculpt-heading,
-  .sculpt-material-field,
-  .sculpt-color-field,
-  .sculpt-actions {
-    grid-column: 1 / -1;
-  }
-
-  .sculpt-heading {
+  .m-toolbar {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 6px;
+    position: fixed;
+    left: 50%;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    transform: translateX(-50%);
+    padding: 6px;
+    border: 1px solid var(--sculpt-line);
+    border-radius: 999px;
+    background: rgba(15, 14, 13, 0.82);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
+    pointer-events: auto;
   }
 
-  .sculpt-head,
-  .sculpt-field,
-  .sculpt-group,
-  .sculpt-color-field,
-  .sculpt-range {
+  .m-tool {
+    width: 48px;
+    height: 48px;
+    min-height: 48px;
+    padding: 0;
+    border-radius: 50%;
+  }
+
+  .m-tool .sculpt-icon {
+    font-size: 22px;
+  }
+
+  .m-tool:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .m-toolbar-divider {
+    width: 1px;
+    align-self: stretch;
+    margin: 6px 2px;
+    background: var(--sculpt-line);
+  }
+
+  .m-scene {
+    display: block;
+    position: fixed;
+    top: calc(10px + env(safe-area-inset-top));
+    left: 10px;
+    width: min(190px, 52vw);
+    pointer-events: auto;
+  }
+
+  .m-scene .sculpt-label {
+    margin-bottom: 4px;
+    text-shadow: 0 1px 3px #000;
+  }
+
+  .m-foldouts {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    position: fixed;
+    top: calc(10px + env(safe-area-inset-top));
+    right: 10px;
+    max-width: calc(100vw - 20px);
+    pointer-events: none;
+  }
+
+  .m-fold-button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 6px 14px 6px 8px;
+    border: 1px solid var(--sculpt-line);
+    border-radius: 999px;
+    background: rgba(15, 14, 13, 0.82);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: var(--sculpt-ink);
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    pointer-events: auto;
+  }
+
+  .m-fold-button[aria-expanded="true"] {
+    border-color: rgba(255, 228, 200, 0.5);
+    background: rgba(48, 38, 30, 0.92);
+  }
+
+  .m-fold-button .sculpt-swatch {
+    width: 30px;
+    height: 30px;
+  }
+
+  .m-fold-icon-only {
+    width: 44px;
+    padding: 6px;
+    justify-content: center;
+  }
+
+  .m-fold-icon {
+    width: 30px;
+    font-size: 17px;
+    line-height: 1;
+    text-align: center;
+  }
+
+  .m-fold-label {
+    max-width: 34vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .m-panel {
+    display: none;
+    box-sizing: border-box;
+    width: min(280px, calc(100vw - 20px));
+    max-height: calc(100dvh - 240px);
+    overflow: auto;
+    padding: 12px 14px;
+    border: 1px solid var(--sculpt-line);
+    border-radius: 16px;
+    background: linear-gradient(180deg, rgba(34, 31, 28, 0.96), rgba(17, 16, 15, 0.96));
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+    backdrop-filter: blur(18px) saturate(1.1);
+    -webkit-backdrop-filter: blur(18px) saturate(1.1);
+    pointer-events: auto;
+  }
+
+  #sculpt-ui[data-foldout="material"] #sculpt-m-panel-material,
+  #sculpt-ui[data-foldout="brush"] #sculpt-m-panel-brush,
+  #sculpt-ui[data-foldout="more"] #sculpt-m-panel-more {
+    display: block;
+  }
+
+  /* Grab/deformation mode has no material: hide its button and panel. These
+     must follow the show rules above to win at equal specificity. */
+  #sculpt-ui[data-deformation] #sculpt-m-fold-material,
+  #sculpt-ui[data-deformation] #sculpt-m-panel-material {
+    display: none;
+  }
+
+  .m-panel .sculpt-field,
+  .m-panel .sculpt-range,
+  .m-panel .sculpt-color-field {
+    margin-bottom: 10px;
+  }
+
+  .m-panel .sculpt-material-field {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .m-check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+    cursor: pointer;
+  }
+
+  .m-check .sculpt-label {
     margin-bottom: 0;
   }
 
-  .sculpt-material-field {
-    margin-top: 0;
+  .m-panel-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
   }
 
-  .sculpt-scene-field {
-    flex: 1;
-    min-width: 0;
+  .m-panel-buttons button {
+    flex: 1 1 auto;
+    padding: 8px 10px;
+    border: 1px solid var(--sculpt-line);
+    border-radius: 10px;
+    background: rgba(255, 240, 220, 0.045);
+    color: #d9cbbc;
+    font-family: var(--sans);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
   }
 
-  .sculpt-note {
-    display: none;
-  }
-
-  .sculpt-range {
-    grid-template-columns: 44px minmax(0, 1fr) 36px;
-    gap: 5px;
-  }
-
-  .sculpt-actions {
-    margin-top: 0;
-    padding-top: 7px;
+  .sculpt-exit.m-exit {
+    position: static;
+    display: inline-block;
   }
 }
 
@@ -544,16 +677,4 @@
   border-radius: 50%;
   transform: translate(-50%, -50%);
   background: rgba(255, 255, 255, 0.65);
-}
-
-@media (max-width: 720px) and (orientation: portrait), (any-pointer: coarse) and (orientation: portrait) {
-  .sculpt-group {
-    grid-column: 1 / -1;
-  }
-  .sculpt-operation {
-    gap: 5px;
-  }
-  .sculpt-tool-hint {
-    margin-top: 5px;
-  }
 }

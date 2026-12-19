@@ -189,6 +189,110 @@
         <span><b>Scroll</b> zoom</span>
       </div>
       <a class="sculpt-exit" href="./index.html">World viewer <span aria-hidden="true">↗</span></a>
+
+      <!-- Mobile chrome (compact/touch viewports only, see sculpt.css). These
+           controls duplicate the panel above with their own IDs and are wired
+           to the same input state in Rust. -->
+      <div class="m-toolbar" role="group" aria-label="Sculpt tools">
+        <button id="sculpt-m-add" class="sculpt-op m-tool" type="button" title="Add clay" aria-label="Add" aria-pressed="true">
+          <span class="sculpt-icon" aria-hidden="true">➕</span>
+        </button>
+        <button id="sculpt-m-subtract" class="sculpt-op m-tool" type="button" title="Subtract clay" aria-label="Subtract" aria-pressed="false">
+          <span class="sculpt-icon" aria-hidden="true">➖</span>
+        </button>
+        <button id="sculpt-m-grab" class="sculpt-op m-tool" type="button" title="Grab the surface" aria-label="Grab" aria-pressed="false">
+          <span class="sculpt-icon" aria-hidden="true">🤏</span>
+        </button>
+        <span class="m-toolbar-divider" aria-hidden="true"></span>
+        <button id="sculpt-m-undo" class="sculpt-op m-tool" type="button" title="Undo last edit" aria-label="Undo" disabled>
+          <span class="sculpt-icon" aria-hidden="true">↶</span>
+        </button>
+        <button id="sculpt-m-redo" class="sculpt-op m-tool" type="button" title="Redo last edit" aria-label="Redo" disabled>
+          <span class="sculpt-icon" aria-hidden="true">↷</span>
+        </button>
+      </div>
+
+      <label class="m-scene">
+        <span class="sculpt-label">Scene</span>
+        <select id="sculpt-m-scene" class="sculpt-select"></select>
+      </label>
+
+      <div class="m-foldouts" role="group" aria-label="Sculpt settings">
+        <button id="sculpt-m-fold-material" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-material">
+          <span id="sculpt-m-swatch" class="sculpt-swatch" aria-hidden="true"></span>
+          <span id="sculpt-m-subtitle" class="m-fold-label">Inherit surface</span>
+        </button>
+        <button id="sculpt-m-fold-brush" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-brush">
+          <span class="m-fold-icon" aria-hidden="true">🖌</span>
+          <span id="sculpt-m-size-label" class="m-fold-label">25 cm</span>
+        </button>
+        <button id="sculpt-m-fold-more" class="m-fold-button m-fold-icon-only" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-more" aria-label="More settings">
+          <span class="m-fold-icon" aria-hidden="true">⋯</span>
+        </button>
+
+        <div id="sculpt-m-panel-material" class="m-panel">
+          <label class="sculpt-field sculpt-material-field">
+            <span class="sculpt-label">Material <span class="sculpt-note">for + Add dabs</span></span>
+            <select id="sculpt-m-material" class="sculpt-select">
+              <option value="0">Inherit surface</option>
+              <option value="1">Brushed metal</option>
+              <option value="2">Polished metal</option>
+              <option value="3">Copper</option>
+              <option value="4">Matte plastic</option>
+              <option value="5">Custom</option>
+            </select>
+          </label>
+          <label class="sculpt-color-field">
+            <span class="sculpt-label">Color</span>
+            <input id="sculpt-m-material-color" class="sculpt-color" type="color" value="#e4ddd0" aria-label="Custom material color" />
+          </label>
+          <label class="sculpt-range">
+            <span class="sculpt-label">Metal</span>
+            <input id="sculpt-m-material-metalness" type="range" min="0" max="100" step="1" value="0" />
+            <output id="sculpt-m-material-metalness-value" class="sculpt-value">0%</output>
+          </label>
+          <label class="sculpt-range">
+            <span class="sculpt-label">Rough</span>
+            <input id="sculpt-m-material-roughness" type="range" min="0" max="100" step="1" value="65" />
+            <output id="sculpt-m-material-roughness-value" class="sculpt-value">65%</output>
+          </label>
+        </div>
+
+        <div id="sculpt-m-panel-brush" class="m-panel">
+          <label class="sculpt-range">
+            <span class="sculpt-label">Size</span>
+            <input id="sculpt-m-size" type="range" min="5" max="80" step="1" value="25" />
+            <output id="sculpt-m-size-value" class="sculpt-value">25 cm</output>
+          </label>
+          <label class="sculpt-range" data-csg-only>
+            <span class="sculpt-label">Smooth</span>
+            <input id="sculpt-m-smoothness" type="range" min="0" max="100" step="1" value="50" />
+            <output id="sculpt-m-smoothness-value" class="sculpt-value">50%</output>
+          </label>
+          <label class="sculpt-range" data-deformation-only>
+            <span class="sculpt-label">Strength</span>
+            <input id="sculpt-m-strength" type="range" min="10" max="100" step="1" value="100" />
+            <output id="sculpt-m-strength-value" class="sculpt-value">100%</output>
+          </label>
+        </div>
+
+        <div id="sculpt-m-panel-more" class="m-panel">
+          <label class="sculpt-field">
+            <span class="sculpt-label">Output</span>
+            <select id="sculpt-m-quality" class="sculpt-select"></select>
+          </label>
+          <label class="m-check">
+            <input id="sculpt-m-shadows" type="checkbox" checked />
+            <span class="sculpt-label">Sun shadows</span>
+          </label>
+          <div class="m-panel-buttons">
+            <button id="sculpt-m-reset" type="button">Reset camera</button>
+            <button id="sculpt-m-frame" type="button">Frame scene</button>
+            <button id="sculpt-m-fullscreen" type="button">Fullscreen</button>
+          </div>
+          <a class="sculpt-exit m-exit" href="./index.html">World viewer <span aria-hidden="true">↗</span></a>
+        </div>
+      </div>
     </section>
     <div id="brush-cursor" aria-hidden="true" hidden></div>
 
