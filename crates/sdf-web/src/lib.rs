@@ -139,10 +139,6 @@ const SCULPT_BRUSH_PRESETS: [f64; 9] = [0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.50
 /// Sculpt sphere dabs are emitted this many projected brush radii apart while
 /// dragging. Each dab is an independent sphere edit, as in the world brush.
 const SCULPT_DAB_SPACING_FRACTION: f64 = 0.25;
-/// Fine-level cells an edit must touch before Sculpt publishes it coarse-first.
-/// One eighth of the 64³ level keeps ordinary 25–30 cm brushes atomic and
-/// targets the larger brushes whose fine bake dominates the frame.
-const SCULPT_PROGRESSIVE_EDIT_MIN_CELLS: usize = 32_768;
 /// Deformation previews replace the previous preview, so their fine-level bake
 /// is repeated for every pointer sample. Lowering this threshold defers the
 /// finest level even for small brushes, publishing coarse approximations first
@@ -627,6 +623,7 @@ struct App {
     sculpt_dab_base: Option<(Node, f64)>,
     sculpt_deformation: Option<ActiveDeformation>,
     sculpt_volume_enabled: bool,
+    adaptive_sculpt_edits: bool,
     sculpt_volume: Option<SculptVolumePreview>,
     sculpt_volume_sequence: u64,
     /// Drop pointer samples while a deformation preview is in flight and,
@@ -799,6 +796,7 @@ impl App {
             sculpt_last_stamp: None,
             sculpt_dab_base: None,
             sculpt_deformation: None,
+            adaptive_sculpt_edits: false,
             sculpt_volume_enabled: input::query_param("sculpt_preview").as_deref()
                 != Some("adaptive"),
             sculpt_volume: None,
@@ -1462,12 +1460,21 @@ impl App {
     }
 
     fn advance_stream(&mut self, between_frames: Option<Duration>) {
+        let sculpt_edits = if self.is_sculpt() {
+            self.total_edits()
+        } else {
+            0
+        };
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
+        if self.adaptive_sculpt_edits {
+            let minimum = preview_pacing::sculpt_edit_min_cells(sculpt_edits);
+            renderer.set_progressive_edit_min_cells(Some(minimum));
+        }
         let started = Instant::now();
         if let (Some(worker), Some(stream)) = (&mut self.edit_worker, renderer.stream_mut()) {
-            worker.poll(stream, self.perf.as_ref());
+            worker.poll(stream, self.perf.as_ref(), sculpt_edits);
         }
         let eye = self.camera.eye();
         let forward = self.camera.forward();
@@ -3015,8 +3022,15 @@ impl App {
             .flatten();
         let new_base = (sculpt && (pointer_timestamp.is_some() || self.sculpt_dab_base.is_none()))
             .then(|| (revision.scene.clone(), revision.lipschitz.max(1.0)));
+        // After overlapping Grabs the global gradient bound can exhaust
+        // the ordinary picker's step budget even far from the deformation.
+        // Use the cursor's interval-guided trace on the same stroke snapshot.
         let hit = match stroke_base {
+            Some((base, lipschitz)) if *lipschitz > 2.0 => base.trace_deformed(&ray),
             Some((base, lipschitz)) => trace_scene(&ray, *lipschitz, |point| base.eval(point)),
+            None if sculpt && self.pending_stamps.is_empty() && revision.lipschitz > 2.0 => {
+                revision.scene.trace_deformed(&ray)
+            }
             None => trace_scene(&ray, revision.lipschitz.max(1.0), |point| {
                 self.pending_stamps
                     .iter()
@@ -3492,6 +3506,7 @@ impl App {
             renderer.set_materials(materials)?;
         }
         renderer.set_shadows(self.shadows);
+        self.adaptive_sculpt_edits = false;
         if sculpt {
             renderer.set_focus_bias(SCULPT_FOCUS_BIAS);
             renderer.set_studio_background(true);
@@ -3499,14 +3514,14 @@ impl App {
                 let edit_override = input::query_param("perf_progressive_cells")
                     .and_then(|value| value.parse::<usize>().ok())
                     .filter(|cells| *cells > 0);
-                let minimum = edit_override.unwrap_or(SCULPT_PROGRESSIVE_EDIT_MIN_CELLS);
+                self.adaptive_sculpt_edits = edit_override.is_none();
                 let deformation_override = input::query_param("perf_progressive_deformation_cells")
                     .and_then(|value| value.parse::<usize>().ok())
                     .filter(|cells| *cells > 0)
                     .or(edit_override);
                 let deformation_minimum =
                     deformation_override.unwrap_or(SCULPT_DEFORMATION_PROGRESSIVE_EDIT_MIN_CELLS);
-                renderer.set_progressive_edit_min_cells(Some(minimum));
+                renderer.set_progressive_edit_min_cells(edit_override);
                 renderer.set_progressive_deformation_min_cells(Some(deformation_minimum));
             }
         }

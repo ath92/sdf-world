@@ -347,22 +347,15 @@ pub(crate) fn undominated_interval(
 }
 
 pub(crate) fn fold_interval(acc: Interval, op: EditOp, b: Interval) -> Interval {
-    match op {
-        EditOp::Union => Interval::new(acc.lo.min(b.lo), acc.hi.min(b.hi)),
-        EditOp::Intersect => Interval::new(acc.lo.max(b.lo), acc.hi.max(b.hi)),
-        EditOp::Subtract => {
-            let b = b.neg();
-            Interval::new(acc.lo.max(b.lo), acc.hi.max(b.hi))
-        }
-        EditOp::SmoothUnion { k } => Interval::new(acc.lo.min(b.lo) - k * 0.25, acc.hi.min(b.hi)),
-        EditOp::SmoothSubtract { k } => {
-            let b = b.neg();
-            Interval::new(acc.lo.max(b.lo), acc.hi.max(b.hi) + k * 0.25)
-        }
-        EditOp::SmoothIntersect { k } => {
-            Interval::new(acc.lo.max(b.lo), acc.hi.max(b.hi) + k * 0.25)
-        }
-    }
+    // Even the polynomial smooth min/max are monotone in both inputs.
+    // Applying the worst-case k/4 widening at every dab compounds across
+    // long strokes and leaves unrelated edits active. Subtraction reverses b.
+    let (lo, hi) = if op.is_subtract() {
+        (b.hi, b.lo)
+    } else {
+        (b.lo, b.hi)
+    };
+    Interval::new(op.fold(acc.lo, lo), op.fold(acc.hi, hi))
 }
 
 /// Every edit id in the list, in order: the unpruned bake.
@@ -418,6 +411,16 @@ pub fn field_bounds(
     {
         // Wrapped fields can jump at cell boundaries. Asset LODs can differ
         // from the canonical field sampled by fold_active.
+        return folded;
+    }
+
+    // With exact sphere ranges and monotone operators, the enclosure is
+    // already at most one box diagonal wide. Avoid 27 extra history walks
+    // per brick. A looser reuse proof can only cause an extra rebake.
+    if active
+        .iter()
+        .all(|&id| list.edits()[id as usize].node.translated_sphere().is_some())
+    {
         return folded;
     }
 
@@ -542,6 +545,52 @@ pub fn prune_domain(domain: &BrickmapDomain, cell: u32) -> crate::math::Aabb {
 mod tests {
     use super::*;
     use crate::{EditList, Node};
+
+    #[test]
+    fn smooth_interval_extrema_follow_the_ordered_fold() {
+        let a = Interval::new(-0.2, 0.3);
+        let b = Interval::new(-0.1, 0.45);
+        for op in [
+            EditOp::SmoothUnion { k: 0.4 },
+            EditOp::SmoothSubtract { k: 0.4 },
+            EditOp::SmoothIntersect { k: 0.4 },
+        ] {
+            let range = fold_interval(a, op, b);
+            let corners = [a.lo, a.hi]
+                .into_iter()
+                .flat_map(|x| [b.lo, b.hi].map(|y| op.fold(x, y)));
+            assert_eq!(range.lo, corners.clone().fold(f64::INFINITY, f64::min));
+            assert_eq!(range.hi, corners.fold(f64::NEG_INFINITY, f64::max));
+        }
+    }
+
+    #[test]
+    fn long_smooth_strokes_preserve_brick_samples_and_bounds() {
+        let domain = BrickmapDomain::new(Vec3::new(0.9, -0.1, -0.1), 64, 0.2).unwrap();
+        let mut list = EditList::new(Node::sphere(1.0));
+        for i in 0..320 {
+            let op = if i % 40 < 20 {
+                EditOp::SmoothUnion { k: 0.2 }
+            } else {
+                EditOp::SmoothSubtract { k: 0.2 }
+            };
+            let centre = Vec3::new(1.0, (i % 20) as f64 * 0.1 - 1.0, 0.1);
+            list.push(op, Node::translate(centre, Node::sphere(0.3)));
+        }
+        let active = dominance_active_edits(&list, &domain, 0);
+        assert!(active.len() < list.len());
+        assert_eq!(
+            bake_brick(&list, &active, &domain, 0),
+            bake_brick(&list, &all_edits(&list), &domain, 0)
+        );
+        let bounds = domain.brick_aabb(0);
+        let (lo, hi) = field_bounds(&list, &active, &bounds, 1.0);
+        assert!(hi - lo <= bounds.size().length() + 1e-6);
+        for i in 0..=32 {
+            let p = bounds.min + bounds.size() * (f64::from(i) / 32.0);
+            assert!((lo..=hi).contains(&list.eval(p)));
+        }
+    }
 
     #[test]
     fn field_bounds_cover_a_scaled_sphere_between_probes() {

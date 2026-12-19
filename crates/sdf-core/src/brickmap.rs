@@ -1244,6 +1244,12 @@ impl CellPlanner {
         if !survives {
             return Ok(None);
         }
+        // Occupancy callers only descend with the returned node for blocks
+        // larger than one brick. At a leaf the interval already answered
+        // their question. Avoid a second walk and interning an unused tree.
+        if half == 1 {
+            return Ok(Some(index));
+        }
         let prune_started = clock.map(Clock::now);
         let pruned = match self.cache.get(&key) {
             Some(&pruned) => pruned,
@@ -1965,7 +1971,11 @@ impl Planner {
 
     fn leaf_interval(&mut self, index: usize, domain: &Aabb) -> Result<Interval, CompileError> {
         if let CsgKey::Leaf(id) = self.nodes[index].key {
-            if let node @ Node::Deform { .. } = &self.leaves[id as usize] {
+            let node = &self.leaves[id as usize];
+            if let Some(interval) = node.sphere_interval(domain) {
+                return Ok(interval);
+            }
+            if matches!(node, Node::Deform { .. }) {
                 return Ok(node.interval(domain));
             }
         }

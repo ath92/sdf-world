@@ -6,6 +6,10 @@
 //   node scripts/sculpt_addition_bench.mjs --url http://127.0.0.1:8090/ \
 //     --out /tmp/sculpt_addition_bench.json
 //
+// For sustained CSG latency, pass --modes history --history-edits 320 --size 40.
+// Repeat 20 additions and 20 subtractions on the same grid, waiting for first
+// submission between clicks and full refinement only after the final click.
+//
 // Attach to an already-running Chrome DevTools endpoint (default :9222). The
 // benchmark builds the regular Clay Sphere with 20 smooth additions, applies
 // 18 Grab operations, then measures eight more smooth additions: four away
@@ -40,6 +44,8 @@ const width = Number(args.get('width') ?? 1280);
 const height = Number(args.get('height') ?? 720);
 const adds = Number(args.get('adds') ?? 20);
 const grabs = Number(args.get('grabs') ?? 18);
+const historyEdits = Number(args.get('history-edits') ?? 320);
+const historySize = Number(args.get('size') ?? 40);
 const editMs = args.get('edit-ms');
 const settleMs = Number(args.get('settle-ms') ?? 0);
 const outPath = args.get('out');
@@ -49,6 +55,7 @@ const modeNames = (args.get('modes') ?? 'baseline,baseline-serial,deformed')
   .map((name) => name.trim())
   .filter(Boolean);
 const knownModes = {
+  history: { worker: true, grabs: 0, history: true },
   baseline: { worker: true, grabs: 0 },
   'baseline-serial': { worker: false, grabs: 0 },
   deformed: { worker: true, grabs },
@@ -56,6 +63,16 @@ const knownModes = {
 };
 for (const name of modeNames) {
   if (!knownModes[name]) throw new Error(`unknown mode: ${name}`);
+}
+
+if (modeNames.includes('history') &&
+    (!Number.isInteger(historyEdits) || historyEdits < 40 || historyEdits % 40)) {
+  throw new Error('--history-edits must be a positive multiple of 40');
+}
+
+if (modeNames.includes('history') &&
+    (!Number.isInteger(historySize) || historySize < 5 || historySize > 80)) {
+  throw new Error('--size must be a whole number of centimetres from 5 to 80');
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -85,6 +102,15 @@ const probeSpecs = [
   { group: 'center', x: 680, y: 360 },
   { group: 'center', x: 640, y: 300 },
 ];
+
+function historyProbe(i) {
+  const n = i % 20;
+  return {
+    group: i % 40 < 20 ? 'add' : 'subtract',
+    x: width / 2 + ((n % 5) - 2) * 65,
+    y: height / 2 + (Math.floor(n / 5) - 1.5) * 65,
+  };
+}
 
 function modeUrl(mode) {
   const url = new URL(baseUrl);
@@ -161,7 +187,7 @@ async function runMode(name, mode) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
       if (await evaluate(expression)) return true;
-      await sleep(50);
+      await sleep(mode.history ? 8 : 50);
     }
     return false;
   };
@@ -190,13 +216,9 @@ async function runMode(name, mode) {
   const idleExpr = `(() => {
     const samples = window.__sdfPerf.snapshot();
     const stream = samples.filter(sample => sample.kind === 'stream').at(-1);
-    return !!stream && stream.queuedRevisions === 0 && stream.pending === 0;
+    return !!stream && stream.queuedRevisions === 0 && stream.pending === 0 &&
+      ${mode.history ? 'stream.cameraPending === 0 && stream.detailRemaining === 0' : 'true'};
   })()`;
-  const waitIdle = async (timeout = 20000) => {
-    const ok = await waitFor(idleExpr, timeout);
-    await sleep(80);
-    return ok;
-  };
   const status = `({
     strokes: window.__sdfStrokes,
     edits: window.__sdfEdits,
@@ -231,7 +253,8 @@ async function runMode(name, mode) {
     await sleep(100);
     let expectedStrokes = 0;
     let expectedEdits = 0;
-    for (let i = 0; i < adds; i++) {
+    const initialAdds = mode.history ? 0 : adds;
+    for (let i = 0; i < initialAdds; i++) {
       const x = width / 2 + ((i % 5) - 2) * 95;
       const y = height / 2 + (Math.floor(i / 5) - 2) * 75;
       await evaluate('window.__sdfPerf.clear()');
@@ -281,9 +304,9 @@ async function runMode(name, mode) {
     }
 
     if (settleMs > 0) await sleep(settleMs);
-    // Probe additions: away from the centre first, then over the deformation.
+    // The deformation probes start away from the centre. History repeats one grid.
     await button('add');
-    await set('size', 12);
+    await set('size', mode.history ? historySize : 12);
     await set('smoothness', 50);
     await sleep(100);
     await evaluate(`(() => {
@@ -299,8 +322,13 @@ async function runMode(name, mode) {
     })()`);
 
     const probes = [];
-    for (let i = 0; i < probeSpecs.length; i++) {
-      const spec = probeSpecs[i];
+    const count = mode.history ? historyEdits : probeSpecs.length;
+    for (let i = 0; i < count; i++) {
+      const spec = mode.history ? historyProbe(i) : probeSpecs[i];
+      if (mode.history && i % 20 === 0) {
+        await button(spec.group);
+        await sleep(60);
+      }
       await evaluate(`window.__benchSampleBoundsBefore = (() => {
         const stream = window.__sdfPerf.snapshot().filter(sample => sample.kind === 'stream').at(-1);
         return stream?.sampleBounds ?? 0;
@@ -308,11 +336,14 @@ async function runMode(name, mode) {
       await click(spec.x, spec.y);
       expectedStrokes += 1;
       expectedEdits += 1;
+      // HUD counters refresh only every 200 ms. In a sustained run use the
+      // submitted revision to pace clicks, then check the counters at the end.
+      const submitted = `window.__sdfPerf.snapshot().some(sample => sample.kind === 'edit-to-submit')`;
       const settled = await waitFor(
-        `window.__sdfStrokes === ${expectedStrokes} &&
-         window.__sdfEdits === ${expectedEdits} &&
-         window.__sdfPerf.snapshot().some(sample => sample.kind === 'edit-to-submit') &&
-         ${idleExpr}`,
+        mode.history
+          ? submitted
+          : `window.__sdfStrokes === ${expectedStrokes} &&
+             window.__sdfEdits === ${expectedEdits} && ${submitted} && ${idleExpr}`,
         30000,
       );
       if (!settled) {
@@ -320,7 +351,7 @@ async function runMode(name, mode) {
           `probe ${i + 1} at ${spec.x},${spec.y} did not settle: ${JSON.stringify(await evaluate(status))}`,
         );
       }
-      await sleep(120);
+      if (!mode.history) await sleep(120);
       const probe = await evaluate(`(() => {
         const samples = window.__sdfPerf.snapshot();
         const edit = samples.find(sample => sample.kind === 'edit-to-submit');
@@ -349,14 +380,25 @@ async function runMode(name, mode) {
           longTasks: window.__benchLongTasks.map(entry => entry.duration),
         };
       })()`);
+      if (mode.history && (probe.edit.revision !== expectedEdits || !probe.edit.fromPointer)) {
+        throw new Error(`expected pointer revision ${expectedEdits}, got ${JSON.stringify(probe.edit)}`);
+      }
       probes.push({
         ...spec,
-        status: await evaluate(status),
+        status: mode.history ? undefined : await evaluate(status),
         ...probe,
       });
       await evaluate('window.__benchLongTasks = []');
     }
 
+    if (mode.history) {
+      const settled = await waitFor(
+        `window.__sdfStrokes === ${expectedStrokes} &&
+         window.__sdfEdits === ${expectedEdits} && ${idleExpr}`,
+        30000,
+      );
+      if (!settled) throw new Error('history edits did not finish refining');
+    }
     const finalState = await evaluate(status);
     if (finalState.error) throw new Error(`viewer error: ${finalState.error}`);
     const relevantErrors = consoleLines.filter((line) =>
@@ -415,7 +457,7 @@ async function runMode(name, mode) {
         group: probe.group,
         x: probe.x,
         y: probe.y,
-        status: probe.status,
+        ...(mode.history ? { revision: probe.edit.revision } : { status: probe.status }),
         editMs: round(probe.edit?.ms),
         queueToAdmissionMs: round(probe.edit?.queueToAdmissionMs),
         admissionToPublishMs: round(probe.edit?.admissionToPublishMs),
@@ -441,11 +483,16 @@ async function runMode(name, mode) {
       query: url,
       configuredWorker: mode.worker,
       configuredGrabs: mode.grabs,
-      additions: adds,
+      additions: mode.history ? historyEdits / 2 : adds,
+      ...(mode.history && { subtractions: historyEdits / 2, sizeCm: historySize }),
       probeCount: cleaned.length,
       summary: {
-        offCenter: summaryFor(probes.filter((probe) => probe.group === 'off-center')),
-        center: summaryFor(probes.filter((probe) => probe.group === 'center')),
+        ...(mode.history
+          ? { first40: summaryFor(probes.slice(0, 40)), last40: summaryFor(probes.slice(-40)) }
+          : {
+              offCenter: summaryFor(probes.filter((probe) => probe.group === 'off-center')),
+              center: summaryFor(probes.filter((probe) => probe.group === 'center')),
+            }),
         longTasks: cleaned.reduce((total, probe) => total + probe.longTasks, 0),
       },
       probes: cleaned,
@@ -454,6 +501,13 @@ async function runMode(name, mode) {
       exceptions,
       consoleErrors: relevantErrors,
     };
+    if (mode.history) {
+      console.error(
+        `benchmark ${name}: first 40 median ${result.summary.first40.medianMs} ms, ` +
+          `last 40 median ${result.summary.last40.medianMs} ms, p95 ${result.summary.last40.p95Ms} ms`,
+      );
+      return result;
+    }
     console.error(
       `benchmark ${name}: centre additions median ` +
         `${result.summary.center.medianMs} ms, off-centre ` +
@@ -473,8 +527,8 @@ async function runMode(name, mode) {
 
 const report = {
   settings: {
-    adds,
-    grabs,
+    ...(modeNames.some((name) => name !== 'history') && { adds, grabs }),
+    ...(modeNames.includes('history') && { historyEdits, historySize }),
     width,
     height,
     editMs: editMs ?? null,

@@ -25,7 +25,7 @@ use wasm_bindgen::{JsCast, prelude::*};
 use web_sys::{ErrorEvent, MessageEvent, Worker, WorkerOptions, WorkerType};
 use web_time::Instant;
 
-use crate::{perf::Perf, scenes::SceneId};
+use crate::{perf::Perf, preview_pacing::edit_offload_min_cells, scenes::SceneId};
 use sdf_core::platform::Platform;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,9 +34,6 @@ const MAX_SAFE_REVISION: u64 = (1 << 53) - 1;
 const MAX_EDIT_WORKERS: usize = 8;
 /// Offloaded edits are split into shards of at least this many target cells.
 const MIN_CELLS_PER_WORKER: usize = 256;
-/// Small local edits stay on the caller; the round trip only pays off once
-/// the dirty set is large enough.
-const MIN_OFFLOAD_CELLS: usize = 512;
 /// Magic for the u32 deformation payload sent beside each shard request.
 const FIELD_WIRE_MAGIC: u32 = 0x5344_4646;
 const SHAPE_SPHERE: u32 = 0;
@@ -172,7 +169,7 @@ impl BrowserEditWorker {
         })
     }
 
-    pub fn poll(&mut self, stream: &mut ClipmapStream, perf: Option<&Perf>) {
+    pub fn poll(&mut self, stream: &mut ClipmapStream, perf: Option<&Perf>, sculpt_edits: usize) {
         if self.disabled {
             return;
         }
@@ -205,7 +202,7 @@ impl BrowserEditWorker {
             }
         }
         stream.set_external_edit_planning(true);
-        stream.set_edit_offload_min_cells(MIN_OFFLOAD_CELLS);
+        stream.set_edit_offload_min_cells(edit_offload_min_cells(sculpt_edits));
         let Some(pending) = self.pending.as_mut() else {
             if received.iter().any(Option::is_some) {
                 self.fallback(stream, perf, "unexpected edit worker reply");

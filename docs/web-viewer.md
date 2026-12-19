@@ -282,17 +282,22 @@ proofs retain conservative field bounds. Before field-carrying workers, this
 cut the 18-Grab centre probe from 237.9 ms to 99.6 ms at the default 2 ms edit
 slice. Workers now carry fields: repeated final runs measured the same centre
 probe at 25.7–27.3 ms (off-centre 5.6–6.8 ms) against an 18.75–19.0 ms worker
-baseline, while workers-disabled runs measured 71.6–99.6 ms. Additions with
-fewer than 512 direct target cells stay on the caller. The addition benchmark
-below reproduces both paths; measurements and remaining steps are in the
-deformation plan.
+baseline, while workers-disabled runs measured 71.6–99.6 ms. The worker threshold
+starts at 512 direct target cells. After 64 Sculpt edits it falls with the
+length of the history, reaching 64 cells at 512 edits. Small brushes can
+then use workers as the cost of checking each cell grows. The addition
+benchmark below reproduces both paths.
 
 ![Grab selected after a deformation sequence that moved the copper material on Clay Sphere](../artifacts/sculpt_deform_clay.png)
 
-Large edits publish coarse-first. When the camera is settled and a local stamp
-would rebake at least 32,768 fine cells (roughly a 40 cm brush and up at the
-Clay Sphere opening view), the transaction updates the fallback levels and
-immediately publishes them while marking the affected L0 cells unresolved.
+Sculpt publishes expensive Add and Subtract edits coarse-first. The more
+edits a brick has to revisit, the sooner this helps. The fine-cell threshold
+starts at 32,768 and falls to 4,096 after 64 edits, with a floor of 3,072
+(262,144 divided by the edit count, clamped to 3,072–32,768). This keeps
+the default 25 cm brush on Clay Sphere at full resolution. Use
+`perf_progressive_cells=N` to hold it fixed. When the camera is settled,
+the edit reaches the threshold and L1 also needs an update, the transaction
+publishes the fallback levels while marking the affected L0 cells unresolved.
 The tracer shows the new edit through L1 at once, and the ordinary region
 scheduler refills L0 while you keep sculpting. Time to first visible feedback
 drops; full-resolution convergence can take longer than an atomic rebake,
@@ -1088,6 +1093,20 @@ node scripts/sculpt_addition_bench.mjs \
   --url "http://127.0.0.1:8080/" --modes deformed,deformed-serial \
   --out /tmp/sdf-sculpt-field-workers.json \
   --out-image /tmp/sdf-sculpt-field-workers.png
+```
+
+Use `--modes history` to measure latency as the sculpture accumulates edits.
+Each cycle adds 20 smooth spheres and subtracts 20 on the same grid. The
+next click follows the first submitted frame for the previous click, so fine
+refinement can overlap later clicks. The report compares the first and last
+40 clicks and checks the final stroke and edit counts after refinement.
+`--size` sets the radius in centimetres. For the previous fixed threshold,
+add `?perf_progressive_cells=32768` to the URL.
+
+```bash
+node scripts/sculpt_addition_bench.mjs \
+  --url "http://127.0.0.1:8080/" --modes history --history-edits 320 --size 40 \
+  --out /tmp/sdf-sculpt-history.json --out-image /tmp/sdf-sculpt-history.png
 ```
 
 `scripts/web_smoke.mjs` also exercises painting. It checks that holding produces

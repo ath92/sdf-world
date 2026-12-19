@@ -1,5 +1,18 @@
-//! Per-gesture feedback for the browser's cooperative planner and timer.
-//! All inputs are wall-clock observations. GPU timestamps are optional in WebGPU.
+//! Sculpt preview thresholds and feedback for the browser's planner and timer.
+
+/// A fine brick can revisit the authored history for occupancy, active edits
+/// and bounds. Budget one 64³ level's worth of cell/edit pairs. Keep the
+/// default 25 cm brush atomic on Clay Sphere even in a long session. Below
+/// this floor a coarse pass and its fine refill cost more than a single bake.
+pub(crate) fn sculpt_edit_min_cells(edits: usize) -> usize {
+    (64 * 64 * 64 / edits.max(1)).clamp(3_072, 32_768)
+}
+
+/// Short histories can plan small edits on the caller. As the cost per cell
+/// grows, move even small brushes and coarse remainders onto the workers.
+pub(crate) fn edit_offload_min_cells(sculpt_edits: usize) -> usize {
+    (32_768 / sculpt_edits.max(1)).clamp(64, 512)
+}
 
 /// Keep the default edit slice available even on a busy frame.
 pub(crate) const EDIT_PLAN_MS: f64 = 2.0;

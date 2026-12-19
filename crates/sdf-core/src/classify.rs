@@ -38,7 +38,8 @@
 //! The records returned here (`CellOut`) are the CPU analogue of the GPU's
 //! `CellOut` scratch: the active list a bake consumes, the exact-box enclosure
 //! the next revision's reuse proof publishes, and the occupied flag. The shader
-//! mirrors this module operation for operation so the two can be diffed.
+//! uses the same ordered fold, with wider conservative bounds for smooth
+//! operators (up to k/4 per step) than the CPU's monotone endpoint bounds.
 
 use std::collections::BTreeMap;
 

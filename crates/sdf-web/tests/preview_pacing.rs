@@ -35,3 +35,23 @@ fn timer_accounts_for_work_and_backs_off_on_queue_pressure() {
     }
     assert_eq!(pacing.finish_frame(6.0, true), 16);
 }
+
+#[test]
+fn longer_sculpt_histories_defer_fine_work_but_keep_small_details_atomic() {
+    use preview_pacing::sculpt_edit_min_cells;
+    assert_eq!(sculpt_edit_min_cells(0), 32_768);
+    assert_eq!(sculpt_edit_min_cells(8), 32_768);
+    assert_eq!(sculpt_edit_min_cells(64), 4_096);
+    assert_eq!(sculpt_edit_min_cells(128), 3_072);
+    assert_eq!(sculpt_edit_min_cells(usize::MAX), 3_072);
+}
+
+#[test]
+fn small_coarse_edits_can_use_workers_after_long_strokes() {
+    use preview_pacing::edit_offload_min_cells;
+    assert_eq!(edit_offload_min_cells(0), 512);
+    assert_eq!(edit_offload_min_cells(64), 512);
+    assert_eq!(edit_offload_min_cells(128), 256);
+    assert_eq!(edit_offload_min_cells(512), 64);
+    assert_eq!(edit_offload_min_cells(usize::MAX), 64);
+}

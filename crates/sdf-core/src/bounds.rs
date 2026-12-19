@@ -12,7 +12,7 @@
 //! interval, which is sound and simply keeps those edits active.
 
 use crate::interval::Interval;
-use crate::math::{Aabb, Vec3};
+use crate::math::{Aabb, Quat, Vec3};
 use crate::primitive::Primitive;
 use crate::scene::Node;
 
@@ -26,15 +26,11 @@ fn box_distance(a: &Aabb, b: &Aabb) -> f64 {
 
 /// Largest distance from any corner of `domain` to `point`.
 fn farthest_corner(domain: &Aabb, point: Vec3) -> f64 {
-    let mut best = 0.0f64;
-    for x in [domain.min.x, domain.max.x] {
-        for y in [domain.min.y, domain.max.y] {
-            for z in [domain.min.z, domain.max.z] {
-                best = best.max((Vec3::new(x, y, z) - point).length());
-            }
-        }
-    }
-    best
+    // Each axis can independently choose its more distant endpoint.
+    (domain.min - point)
+        .abs()
+        .max((domain.max - point).abs())
+        .length()
 }
 
 /// The largest box contained in the primitive's shape, as a radius around its
@@ -164,6 +160,32 @@ fn primitive_interval(primitive: &Primitive, domain: &Aabb, centre: Vec3) -> Int
 }
 
 impl Node {
+    /// Sculpt dabs are spheres with at most a translation. Their exact range
+    /// needs neither an eight-corner inverse transform nor an interval tape.
+    pub(crate) fn translated_sphere(&self) -> Option<(Vec3, f64)> {
+        let (centre, node) = match self {
+            Self::Transform { transform, child }
+                if transform.rotation == Quat::IDENTITY && transform.scale == Vec3::ONE =>
+            {
+                (transform.translation, child.as_ref())
+            }
+            _ => (Vec3::ZERO, self),
+        };
+        match node {
+            Self::Primitive(Primitive::Sphere { radius }) => Some((centre, *radius)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sphere_interval(&self, domain: &Aabb) -> Option<Interval> {
+        let (centre, radius) = self.translated_sphere()?;
+        Some(primitive_interval(
+            &Primitive::Sphere { radius },
+            domain,
+            centre,
+        ))
+    }
+
     /// Whether distance to the finite node AABB bounds the field from below
     /// at points strictly outside the box.
     ///
@@ -202,6 +224,9 @@ impl Node {
             Self::Primitive(primitive) => primitive_interval(primitive, domain, Vec3::ZERO),
             Self::Deform { field, child } => child.interval(&field.source_bounds(domain)),
             Self::Transform { transform, child } => {
+                if let Some(interval) = self.sphere_interval(domain) {
+                    return interval;
+                }
                 // Transform the box and bound the child over the enclosing box:
                 // a superset of the true region is still sound.
                 let mut local = Aabb::empty();
@@ -349,6 +374,20 @@ mod tests {
             "hi {}",
             interval.hi
         );
+    }
+
+    #[test]
+    fn translated_sphere_extrema_can_lie_on_a_face_and_an_opposite_corner() {
+        let sphere = Node::translate(Vec3::new(1.0, -2.0, 3.0), Node::sphere(0.75));
+        let domain = Aabb::new(Vec3::new(-1.0, -2.5, 4.0), Vec3::new(2.0, 0.0, 5.0));
+        let expected = Interval::new(
+            sphere.eval(Vec3::new(1.0, -2.0, 4.0)),
+            sphere.eval(Vec3::new(-1.0, 0.0, 5.0)),
+        );
+        assert_eq!(sphere.interval(&domain), expected);
+        assert_eq!(sphere.sphere_interval(&domain), Some(expected));
+        let scaled = Node::scale(Vec3::new(1.0, 0.5, 1.0), Node::sphere(1.0));
+        assert_eq!(scaled.sphere_interval(&domain), None);
     }
 
     #[test]
