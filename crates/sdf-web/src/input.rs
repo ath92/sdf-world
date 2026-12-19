@@ -878,7 +878,15 @@ pub fn install(
                 2 => 400.0,
                 _ => 1.0,
             };
-            input.borrow_mut().add_scroll(wheel.delta_y() * scale);
+            // Desktop trackpad pinch arrives as ctrl+wheel (Chrome, Firefox)
+            // with the opposite sign of the touch pinch: pinch-open sends
+            // deltaY < 0, the same sign browsers use for page zoom-in. Flip
+            // it so spreading fingers zooms in, matching the touch path;
+            // plain wheel keeps its direction.
+            let delta = wheel.delta_y() * scale;
+            input
+                .borrow_mut()
+                .add_scroll(if wheel.ctrl_key() { -delta } else { delta });
         }) as Box<dyn FnMut(web_sys::Event)>);
         let options = AddEventListenerOptions::new();
         options.set_passive(false);
