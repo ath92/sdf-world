@@ -242,18 +242,25 @@
       };
 
       try {
+        // Resolve asset URLs against document.baseURI explicitly. The Pages
+        // deploy points <base href> at a versioned release directory, but
+        // WebKit (iOS Safari) resolves module imports against the document URL
+        // and ignores <base>, which 404s the bundle there. Absolute URLs
+        // resolve identically in every browser.
+        const asset = (path) => new URL(path, document.baseURI).href;
+
         // Version the module and wasm URLs from a manifest the build script
         // writes, so a normal reload picks up a fresh bundle instead of a
         // cached old wasm/js pair after rebuilding.
-        const build = await fetch('./pkg/build.json', { cache: 'no-store' });
+        const build = await fetch(asset('./pkg/build.json'), { cache: 'no-store' });
         if (!build.ok) {
           throw new Error('browser bundle is missing pkg/build.json; run scripts/build_web.sh');
         }
         const { version } = await build.json();
         const stamp = encodeURIComponent(version);
-        const { default: init, start } = await import(`./pkg/sdf_web.js?v=${stamp}`);
-        await init({ module_or_path: new URL(`./pkg/sdf_web_bg.wasm?v=${stamp}`, import.meta.url) });
-        await start(`./edit_worker.js?v=${stamp}`);
+        const { default: init, start } = await import(asset(`./pkg/sdf_web.js?v=${stamp}`));
+        await init({ module_or_path: asset(`./pkg/sdf_web_bg.wasm?v=${stamp}`) });
+        await start(asset(`./edit_worker.js?v=${stamp}`));
       } catch (error) {
         fail(error);
       }
