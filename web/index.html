@@ -7,7 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=21" />
-    <link rel="stylesheet" href="./sculpt.css?v=6" />
+    <link rel="stylesheet" href="./sculpt.css?v=7" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -136,7 +136,22 @@
           </div>
           <div id="sculpt-tool-hint" class="sculpt-tool-hint" aria-live="polite">Alt swaps Add and Subtract.</div>
         </div>
-        <label class="sculpt-field" data-csg-only>
+        <label class="sculpt-range">
+          <span class="sculpt-label">Size</span>
+          <input id="sculpt-size" type="range" min="5" max="80" step="1" value="25" />
+          <output id="sculpt-size-value" class="sculpt-value">25 cm</output>
+        </label>
+        <label class="sculpt-range" data-csg-only>
+          <span class="sculpt-label">Smooth</span>
+          <input id="sculpt-smoothness" type="range" min="0" max="100" step="1" value="50" />
+          <output id="sculpt-smoothness-value" class="sculpt-value">50%</output>
+        </label>
+        <label class="sculpt-range" data-deformation-only>
+          <span class="sculpt-label">Strength</span>
+          <input id="sculpt-strength" type="range" min="10" max="100" step="1" value="100" />
+          <output id="sculpt-strength-value" class="sculpt-value">100%</output>
+        </label>
+        <label class="sculpt-field sculpt-material-field" data-csg-only>
           <span class="sculpt-label">Material <span class="sculpt-note">for + Add dabs</span></span>
           <select id="sculpt-material" class="sculpt-select">
             <option value="0">Inherit surface</option>
@@ -160,21 +175,6 @@
           <span class="sculpt-label">Rough</span>
           <input id="sculpt-material-roughness" type="range" min="0" max="100" step="1" value="65" />
           <output id="sculpt-material-roughness-value" class="sculpt-value">65%</output>
-        </label>
-        <label class="sculpt-range">
-          <span class="sculpt-label">Size</span>
-          <input id="sculpt-size" type="range" min="5" max="80" step="1" value="25" />
-          <output id="sculpt-size-value" class="sculpt-value">25 cm</output>
-        </label>
-        <label class="sculpt-range" data-csg-only>
-          <span class="sculpt-label">Smooth</span>
-          <input id="sculpt-smoothness" type="range" min="0" max="100" step="1" value="50" />
-          <output id="sculpt-smoothness-value" class="sculpt-value">50%</output>
-        </label>
-        <label class="sculpt-range" data-deformation-only>
-          <span class="sculpt-label">Strength</span>
-          <input id="sculpt-strength" type="range" min="10" max="100" step="1" value="100" />
-          <output id="sculpt-strength-value" class="sculpt-value">100%</output>
         </label>
         <div class="sculpt-actions">
           <button id="sculpt-undo" type="button" title="Undo last edit (Z)" disabled>Undo <kbd>Z</kbd></button>
