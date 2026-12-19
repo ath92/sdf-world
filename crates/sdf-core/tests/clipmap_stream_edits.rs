@@ -1207,3 +1207,58 @@ fn deformation_batches_publish_coarse_first_when_enabled() {
     }
     stream.validate_published().unwrap();
 }
+
+#[test]
+fn held_previews_skip_fine_boxes_even_when_no_new_cells_are_deferred() {
+    let base = Node::sphere(1.0);
+    let clipmap = Clipmap::around(
+        ClipmapConfig {
+            coverage: Coverage::RingRegions(1),
+            ..config(3, 4.0)
+        },
+        Vec3::ZERO,
+    )
+    .unwrap();
+    let capacity = atlas_capacity(512);
+    let plan = ClipmapPlan::plan(&base, clipmap, capacity).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, capacity).unwrap();
+    stream.set_revision(initial_revision(&base));
+    stream.seed_bounds().unwrap();
+    stream.set_hold_fine_regions(true);
+    let mut session = EditSession::new(base).unwrap();
+    let before = session.deformation();
+    let mut first_work = None;
+    for strength in [0.2, 0.4, 0.6] {
+        let warp = Warp::pinch(Vec3::Z, 0.6, Vec3::Z, strength).unwrap();
+        assert!(session.set_deformation(before.preview(warp)));
+        let target = session.freeze();
+        assert!(stream.queue_revision(target.clone()));
+        let stats = stream.maybe_recenter(Vec3::ZERO).unwrap();
+        let work = stream.pending_bricks();
+        if let Some(first) = first_work {
+            assert_eq!(
+                stats.deferred_edit_cells, 0,
+                "fine cells already unresolved"
+            );
+            assert_eq!(work, first, "repeated preview planned held cells");
+        } else {
+            assert!(stats.deferred_edit_cells > 0);
+            assert!(work > 0);
+            first_work = Some(work);
+        }
+        let jobs = drain(
+            &mut stream,
+            &target.scene,
+            &target.list,
+            &target.index,
+            4096,
+        );
+        assert!(jobs.iter().all(|job| job.level > 0));
+        stream.publish().unwrap();
+        stream.validate_published().unwrap();
+        // Leave exactly enough room to admit the same coarse work next
+        // time. Already unresolved fine cells must not reserve atlas slots.
+        let available = stream.allocator_mut().available();
+        stream.set_edit_headroom(available - work);
+    }
+}

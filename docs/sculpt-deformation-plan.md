@@ -38,6 +38,7 @@ Move existing geometry and its materials in Sculpt with Grab (Pinch/Expand remai
 - [x] Trim the sculpt shelf to one equal-width icon row for Add, Subtract and Grab. Pinch and Expand are no longer selectable from the UI; their deformation code and undo snapshots remain. The browser smoke asserts the three icon buttons and exercises Grab only.
 - [x] Verify native and Wasm builds, tests, browser visual changes, undo/redo, subsequent CSG, material, consolidation, streaming and input responsiveness. Update viewer documentation and record actual results here.
 - [x] Follow up on remaining bottlenecks, precision, memory use, GPU composition and worker support based on measurements. Leave reproducible next steps for anything outstanding.
+- [x] Skip already unresolved fine boxes during every held preview, adapt the browser's planning slice and timer, and measure distinct submitted previews with `scripts/sculpt_preview_bench.mjs`. See [Live preview cadence](#live-preview-cadence) for the current behavior and browser comparisons.
 
 ## Interfaces for parallel work
 
@@ -544,10 +545,68 @@ matches the undo-entry count, and verifies that one Undo removes one dab. The
 full `--sculpt-deform` smoke and the baseline sculpt addition benchmark passed
 against the rebuilt release bundle.
 
+## Live preview cadence
+
+The 2026-12-19 change keeps the committed lattice and the existing coarse
+renderer. While L0 is held, each eligible preview now discards all fine
+planning work, even if an earlier preview already marked every cell as
+unresolved. Admission excludes all skipped cells from the atlas reservation.
+The refill counter increases only for newly unresolved cells. A regression
+test using Pinch at a fixed location now plans 1,728 cells on every step.
+Previously the second step planned 12,376.
+
+Preview scheduling lives on the active gesture. Only its own queued or
+in-flight revision gets a 2–8 ms slice. The planner accounts for time already
+spent in the callback and reduces the next budget if the callback exceeds
+10 ms. While previews are arriving, the timer targets a 60 Hz frame period
+with an 8–16 ms wait after each callback. A full GPU queue defers enqueueing
+the next preview, preserves the latest target, and increases the delay.
+Twelve successful submissions allow a 1 ms reduction. Releasing the pointer
+bypasses this gate and returns to the ordinary edit budget and timer.
+
+### Browser measurements
+
+Compare the release Wasm viewer at `1e032c8` with these changes using
+[the Grab benchmark](web-viewer.md#measuring-grab-previews). Run headless
+Chrome 159.0.8154.112 with WebGPU on macOS arm64 at 1280×720, with
+`perf=1&perf_gpu=1`. Each run starts in a fresh tab. The pointer travels a
+270° arc over approximately two seconds, with 120 moves at 17 ms intervals.
+Pull is a percentage of the projected brush radius. The history case adds
+six alternating 10 px Grabs before the measured gesture.
+
+The table reports the median of three runs for each build and gesture.
+Each pair shows baseline → updated. Updates count distinct submitted preview
+revisions during motion. The gap column measures the 95th percentile of
+time between changes within each run. Input delivery ends at the document
+capture listener. Neither metric includes scanout.
+
+| Scene | Size slider | Pull | Updates/s | Preview gap p95 (ms) | Input delivery p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clay Sphere | 80 | 45% | 19.6 → 55.8 | 96.5 → 18.3 | 15.8 → 15.6 |
+| Terracotta Portrait | 40 | 75% | 13.7 → 53.3 | 153.7 → 21.9 | 15.8 → 15.9 |
+| Portrait after six Grabs | 40 | 75% | 10.9 → 51.4 | 156.8 → 23.1 | 15.4 → 16.5 |
+| Snow Cone | 30 | 75% | 19.7 → 41.3 | 77.2 → 40.2 | 15.4 → 17.7 |
+| Portrait, large pull | 60 | 85% | 9.8 → 27.6 | 135.6 → 45.1 | 16.2 → 19.3 |
+
+Chrome reported no long tasks during motion in any of the 30 runs. The
+larger CPU slice had a measurable cost. On the large pull, p95 callback
+duration grew from 3.6 to 9.7 ms and p95 gaps between all submitted frames
+grew from 20.7 to 27.2 ms, even as the sculpture updated more often. Across
+the 15 runs per build, the GPU queue prevented submission on 7 callbacks
+before and 19 after. All releases submitted a separate revision with the
+ordinary 2 ms foreground edit budget. Fine-level convergence was outside
+the timed window.
+
+The Sculpt smoke passed on Clay Sphere and Terracotta Portrait, including
+undo/redo, a subsequent cut, orbit and per-dab undo. With profiling off,
+the 320×320 center crop of Portrait after the 75% pull matched the baseline
+PNG byte for byte. A separate control with `perf_edit_ms=2&perf_tick_ms=16`
+confirmed both timing overrides remained fixed through the drag.
+
 ## Remaining follow-up
 
-- **Preview rebake cost and total convergence.** Coarse-first previews, the preview throttle, and the default L0 hold reduce repeated fine-level rebakes, accepted preview revisions, and immediate edit latency (see the large-brush section). The hold defers fine work to release; at 400 ms preview spacing the 1.5 s drag's release-to-fine tail was 348–437 ms versus 354 ms off, so it is not a reliable wall-clock win (Terracotta improved; the 80 cm case was within noise). If that tail is the priority, the next levers are faster post-release regional refill or suppressing previews for the largest supports.
-- **Large-pull slot headroom.** An 80 cm brush with a 140 px pull needs about 61k dirty bricks after coarse-first deferral against about 57.6k free slots on the 320³ Clay atlas and is rejected; the even larger 180 px pull needs about 80k. Raising the atlas capacity, improving deformation cell pruning, or limiting the effective pull would address this; coarse-first publication reduces repeated work but does not increase slot capacity.
+- **Preview cost and convergence.** Large pulls can still take several callbacks to plan and bake. If the large-brush cadence remains too low, compare a temporary GPU volume captured at press with the current coarse preview. Keep the existing lattice commit and check the transition to the final surface, especially around silhouettes and material boundaries. The benchmark excludes post-release fine refill.
+- **Large-pull slot headroom.** Earlier runs rejected 140 px and 180 px pulls with an 80 cm Clay brush. The held-cell accounting fix reduces reservations for overlapping previews. The atlas capacity is unchanged. Recheck these pulls independently before changing capacity.
 - **Box-seeded deformation revisions.** Field transport closes the worker gap for proof-seeded local edits, but a revision that changes a deformation map still seeds geometric edit boxes rather than target cells. Those revisions remain on the serial path. Extending the worker request to accept box work (or turning a bounded subset into target cells) would let live Grab/Pinch previews and releases use the pool too; keep the current serial fallback and verify field identity and recent-map parity.
 - **Worker field latency and offload threshold.** The field-worker centre probe now measures 25.7–27.3 ms versus 18.75–19.0 ms with the undeformed worker baseline; the remaining difference is the larger field-affected target and active-list work, not the serial planner. The 512-target offload threshold keeps small additions on the main thread (off-centre 5.6–6.8 ms); re-evaluate it and `perf_edit_ms` if click latency below or above the threshold regresses. Profile `edit-worker-submit` `fieldBytes`/`fields`/`lattices` before changing the wire again.
 - **Long-session memory.** The browser runs cover 30 gestures, history sharing and undo. They do not measure browser heap, Wasm memory or GPU buffer growth over hundreds of gestures. A sparse brick holds 49,152 bytes of samples, and undo snapshots retain old allocations; edit workers also retain their referenced lattice set and Wasm heaps. A long-session probe should record all of those together with published upload bytes before setting a memory budget.

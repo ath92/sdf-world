@@ -1416,10 +1416,8 @@ impl ClipmapStream {
     pub fn has_unresolved_regions_excluding_held(&self) -> bool {
         self.missing_regions
             .iter()
-            .enumerate()
-            .any(|(index, regions)| {
-                !(self.hold_fine_regions && index == 0) && !regions.is_empty()
-            })
+            .skip(usize::from(self.hold_fine_regions))
+            .any(|regions| !regions.is_empty())
     }
 
     /// Entering cells still unplanned in a parked camera transaction.
@@ -3032,7 +3030,7 @@ impl ClipmapStream {
                 stats.edit_changes = mutation.changes.len() as u32;
                 stats.dirty_edit_cells = dirty;
                 stats.conservative = mutation.scope == RevisionScope::Conservative;
-                let mut deferred_edit_cells = 0usize;
+                let mut skipped_fine_cells = 0usize;
                 let all_deform = !mutation.changes.is_empty()
                     && mutation
                         .changes
@@ -3042,12 +3040,10 @@ impl ClipmapStream {
                     || (all_deform && update.scope == RevisionScope::Batch);
                 let progressive_min = if all_deform {
                     if self.hold_fine_regions {
-                        // During a deformation gesture with L0 held, always
-                        // defer fine-level edit cells so only coarse levels
-                        // rebake during the drag. L0 refills happen on release
-                        // when the hold is cleared and the region scheduler
-                        // picks up the unresolved cells.
-                        Some(1)
+                        // Even a stationary support (e.g. Pinch) must drop
+                        // its fine boxes when every cell is already unresolved.
+                        // Public thresholds are always at least one.
+                        Some(0)
                     } else {
                         self.progressive_deformation_min_cells.or_else(|| {
                             (update.scope == RevisionScope::Local)
@@ -3072,9 +3068,12 @@ impl ClipmapStream {
                         && update.levels[0].boxes.is_empty()
                         && coarse_updated
                     {
-                        deferred_edit_cells =
+                        let (skipped, newly_deferred) =
                             Self::defer_regional_edit_cells(&mut update.levels[0], grid, min_cells);
-                        stats.deferred_edit_cells = deferred_edit_cells as u64;
+                        // Only newly unresolved cells count toward the refill
+                        // stats, but none of the skipped cells needs a slot.
+                        skipped_fine_cells = skipped;
+                        stats.deferred_edit_cells = newly_deferred as u64;
                     }
                 }
                 // Conservative is verification-driven now. Replacement slots
@@ -3085,7 +3084,7 @@ impl ClipmapStream {
                 let needed = if mutation.scope == RevisionScope::Conservative {
                     dirty_resident
                 } else {
-                    (dirty as usize).saturating_sub(deferred_edit_cells)
+                    (dirty as usize).saturating_sub(skipped_fine_cells)
                 };
                 if self.allocator.available() < needed.saturating_add(self.edit_headroom) {
                     return Err(ClipmapError::EditRejected {
@@ -3123,43 +3122,43 @@ impl ClipmapStream {
     ///
     /// The coarse levels already carry the new revision, so the tracer can
     /// fall back to them immediately. The cells are picked up by the ordinary
-    /// missing-region scheduler after publication. Returns how many resolved
-    /// cells were downgraded.
-    fn defer_regional_edit_cells(level: &mut PendingLevel, grid: usize, min_cells: usize) -> usize {
-        let Some(cells) = level.cells.as_ref() else {
-            return 0;
+    /// missing-region scheduler after publication. Returns (work removed,
+    /// newly unresolved cells). A zero threshold forces deferral during a hold.
+    fn defer_regional_edit_cells(
+        level: &mut PendingLevel,
+        grid: usize,
+        min_cells: usize,
+    ) -> (usize, usize) {
+        let Some(cells) = level.cells.as_mut() else {
+            return (0, 0);
         };
         let mut seen = vec![false; grid * grid * grid];
-        let mut affected = Vec::new();
-        for &cell in &level.direct_cells {
-            if !seen[cell as usize] {
-                seen[cell as usize] = true;
-                affected.push(cell);
+        let mut skipped = 0;
+        let mut deferred = Vec::new();
+        let mut visit = |cell: usize| {
+            if !seen[cell] {
+                seen[cell] = true;
+                skipped += 1;
+                if cells[cell] != UNRESOLVED_SLOT {
+                    deferred.push(cell as u32);
+                }
             }
+        };
+        for &cell in &level.direct_cells {
+            visit(cell as usize);
         }
         for box_ in &level.edit_boxes {
             for z in box_.min[2]..=box_.max[2] {
                 for y in box_.min[1]..=box_.max[1] {
                     for x in box_.min[0]..=box_.max[0] {
-                        let cell = grid_index(x as usize, y as usize, z as usize, grid) as u32;
-                        if !seen[cell as usize] {
-                            seen[cell as usize] = true;
-                            affected.push(cell);
-                        }
+                        visit(grid_index(x as usize, y as usize, z as usize, grid));
                     }
                 }
             }
         }
-        let deferred: Vec<u32> = affected
-            .into_iter()
-            .filter(|&cell| cells[cell as usize] != UNRESOLVED_SLOT)
-            .collect();
-        if deferred.len() < min_cells.max(1) {
-            return 0;
+        if deferred.len() < min_cells {
+            return (0, 0);
         }
-        let Some(cells) = level.cells.as_mut() else {
-            return 0;
-        };
         for cell in &deferred {
             cells[*cell as usize] = UNRESOLVED_SLOT;
         }
@@ -3167,7 +3166,7 @@ impl ClipmapStream {
         level.edit_boxes.clear();
         level.edit_scan = None;
         level.planned = None;
-        deferred.len()
+        (skipped, deferred.len())
     }
 
     /// Mark every retained brick an edit may change, and turn those cells into

@@ -121,12 +121,12 @@ Useful for sharing a view and for captures:
 &perf_edit_worker=0    disable the default edit-planning worker for comparison
 &perf_edit_workers=N   override the edit-planner pool size (default: Sculpt adapts to CPU count)
 &perf_edit_priority=1 try publishing edits on resident coverage before camera moves
-&perf_progressive=0 disable coarse-first edit publication in Sculpt
+&perf_progressive=0 disable threshold-based coarse publication (the L0 hold is independent)
 &perf_progressive_cells=N override the CSG fine-cell threshold for coarse-first Sculpt edits
-&perf_progressive_deformation_cells=N override the deformation fine-cell threshold (default 4096)
+&perf_progressive_deformation_cells=N override the deformation threshold outside a hold (default 512)
 &perf_deform_preview_throttle=0 disable dropping/coalescing deformation previews during a drag
 &perf_hold_l0_until_release=0 refill L0 after each deformation preview instead of holding it until release
-&perf_deform_preview_interval_ms=N minimum coarse preview spacing while L0 is held (default 400)
+&perf_deform_preview_interval_ms=N spacing with unresolved coarse regions during a hold (default 400)
 &perf_gpu=1        collect GPU trace-pass timestamps with perf=1 when supported
 &perf_turn_scale=0 keep the selected resolution throughout a fast turn
 &perf_frame_queue=0 disable the WebGPU frame queue limit for comparison
@@ -298,22 +298,50 @@ drops; full-resolution convergence can take longer than an atomic rebake,
 especially when a long drag leaves fine regions across the swept path.
 Grab gestures hold their L0 refill until pointer release by default; see below.
 
-Deformation-only revisions use a separate 4,096-cell threshold. A
-Grab drag generates successive full-support previews, so large
-brushes update the fallback levels for each accepted preview instead of
-rebaking L0 for every pointer sample. By default the gesture holds L0
-unresolved until the pointer is released, so only coarse levels update during
-the drag; pointer samples are coalesced and consecutive coarse previews are
-spaced by at least 400 ms. Releasing the pointer queues the final edit and then
-resumes L0 refill. This defers fine work to release rather than reliably
-shortening total convergence. Ordinary 25–30 cm pulls, including a 40 px pull,
-stay atomic. Use `perf_progressive=0` to compare with the atomic path,
-`perf_progressive_cells=N` to move the CSG threshold,
-`perf_progressive_deformation_cells=N` to move the deformation threshold,
-`perf_hold_l0_until_release=0` to fill after every preview,
-`perf_deform_preview_interval_ms=N` to change the held-preview spacing, and
-`perf_deform_preview_throttle=0` to restore the previous one-queued-preview
-pipeline.
+During a Grab, the viewer holds the finest level (L0) until release whenever
+the camera is settled and a coarse fallback is updating. This skips fine
+planning even where an earlier preview already left the cells unresolved.
+While the renderer is busy, the gesture retains its latest target. The
+400 ms preview interval only applies if a coarser level also has unresolved
+regions during the hold. Release bypasses preview throttling, commits the
+final target and resumes L0 refill. Outside the hold, deformation-only
+revisions use a 512-cell threshold for coarse-first publication.
+
+The foreground planner can spend 2–8 ms on the active preview. It allows
+less time when input or other frame work has already used part of the 10 ms
+callback target. An overrun reduces the following slice, which then recovers
+by up to 1 ms per callback. The frame timer aims for a 60 Hz cadence by
+subtracting callback time from the target period and waiting 8–16 ms.
+When the GPU queue fills, the viewer skips enqueueing another preview and
+backs off. It shortens the delay gradually after successful presentations.
+A stationary press, a pause of more than 100 ms since the last preview, and
+release use the ordinary 16 ms delay. Non-preview edits retain the 2 ms slice.
+
+Use `perf_hold_l0_until_release=0` to allow refill during a drag. Combine it
+with `perf_progressive=0` for atomic publication. The two threshold overrides
+are `perf_progressive_cells` and `perf_progressive_deformation_cells`.
+`perf_deform_preview_throttle=0` allows one queued preview while another
+is pending. The GPU queue limit still applies.
+
+### Measuring Grab previews
+
+Run the following against a served viewer and a separate Chrome profile with
+remote debugging enabled. The benchmark enables `perf=1` automatically.
+
+```sh
+node scripts/sculpt_preview_bench.mjs --port 9222 \
+  --url 'http://127.0.0.1:8080/?scene=example:sculpt_portrait&perf_gpu=1' \
+  --size 40 --pull-percent 75 --prior 6 --out /tmp/portrait.json
+node scripts/sculpt_preview_bench.mjs --read /tmp/portrait.json
+```
+
+The benchmark sends 120 pointer moves along a 270° arc at a target interval
+of 17 ms. `updatesHz` counts distinct preview revisions in submitted frames
+from the first motion until release. `gapP95Ms` measures gaps between those
+updates. Compare with `submittedFramesHz`, which also counts frames showing
+unchanged geometry. `inputDeliveryP95Ms` covers the event timestamp through
+delivery to a capture listener. These measurements stop short of display
+latency. The benchmark also checks that a separate commit reaches submission.
 
 ## Three Uprights
 
@@ -511,8 +539,8 @@ console.table(samples.filter(s => s.kind === 'edit-to-submit'))
 console.table(samples.filter(s => s.kind === 'stream' && (s.pending || s.published)))
 ```
 
-- `timerGapMs` is the wall time between frame callbacks. The default 16 ms
-  timeout is scheduled after each callback finishes.
+- `timerGapMs` is the wall time from the end of one callback to the start
+  of the next. `timerDelayMs` records the delay requested for that callback.
 - Stream samples break out admission/recenter, corpus preparation, planning,
   bake submission, detail and publication. Compare `planMs`,
   `planDeadlineReached`, `planCellsResolved` and `workBudget` while
@@ -540,8 +568,10 @@ console.table(samples.filter(s => s.kind === 'stream' && (s.pending || s.publish
   a field is present; undeformed scenes do not perform these readbacks. Stale
   slots are filtered by a per-slot generation before bounds are installed.
 
-For controlled comparisons with `perf=1`, change `perf_tick_ms` (default
-16), `perf_edit_ms` (default 2), `perf_camera_ms` (default 4),
+With `perf=1`, explicit `perf_tick_ms` and `perf_edit_ms` values independently
+pin the timer and planning slice, including during Grab. Use
+`perf_tick_ms=16&perf_edit_ms=2` to disable both adaptations.
+Other controls include `perf_camera_ms` (default 4),
 `perf_edit_cells` (default 8192), or `stream_budget` (default 512, camera
 work). Keep scene, pose and output resolution fixed.
 The edit and camera deadlines are cooperative and can be exceeded by work
@@ -927,7 +957,8 @@ The flight values are single-run measurements at the same starting pose.
   letterboxes as needed. Portrait traces into a narrower region of the same
   texture using the viewport's aspect, then fills the canvas.
 - **Frame loop.** `requestAnimationFrame` is not reliably driven for a WebGPU
-  canvas in headless Chrome, so the shell uses a 16 ms `setTimeout` loop.
+  canvas in headless Chrome, so the shell uses a `setTimeout` loop with a
+  16 ms delay that adapts during deformation previews.
   Browser scheduling and WebGPU submission can add time on top of that delay.
 - **Synchronous build.** Scene generation, clipmap planning, and the atlas bake
   are synchronous. The shell paints a loading overlay by yielding two

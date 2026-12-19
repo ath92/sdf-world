@@ -101,8 +101,8 @@ extern "C" {
 
 pub(crate) struct Perf {
     clock: Performance,
-    pub tick_ms: i32,
-    pub edit_plan_ms: f64,
+    pub tick_ms: Option<i32>,
+    pub edit_plan_ms: Option<f64>,
     pub camera_plan_ms: f64,
     probe_camera: bool,
     pub last_frame_end: Option<f64>,
@@ -148,10 +148,9 @@ impl Perf {
             clock,
             tick_ms: query_param("perf_tick_ms")
                 .and_then(|value| value.parse().ok())
-                .filter(|value| (0..=100).contains(value))
-                .unwrap_or(crate::FRAME_DELAY_MS),
-            edit_plan_ms: plan_budget("perf_edit_ms", crate::EDIT_PLAN_MS),
-            camera_plan_ms: plan_budget("perf_camera_ms", crate::CAMERA_PLAN_MS),
+                .filter(|value| (0..=100).contains(value)),
+            edit_plan_ms: plan_budget("perf_edit_ms"),
+            camera_plan_ms: plan_budget("perf_camera_ms").unwrap_or(crate::CAMERA_PLAN_MS),
             probe_camera: query_param("perf_camera_probe").as_deref() == Some("1"),
             last_frame_end: None,
         })
@@ -173,7 +172,7 @@ impl Perf {
         record(kind, start, end, &detail);
     }
 
-    pub fn frame(&mut self, start: f64, frame: u64, presented: bool) {
+    pub fn frame(&mut self, start: f64, frame: u64, presented: bool, delay_ms: i32) {
         let end = self.now();
         self.span(
             "frame",
@@ -186,7 +185,7 @@ impl Perf {
                     "timerGapMs",
                     self.last_frame_end.map_or(0.0, |last| start - last),
                 ),
-                ("timerDelayMs", f64::from(self.tick_ms)),
+                ("timerDelayMs", f64::from(delay_ms)),
             ],
         );
         self.last_frame_end = Some(self.now());
@@ -419,9 +418,8 @@ impl Perf {
     }
 }
 
-fn plan_budget(key: &str, default: f64) -> f64 {
+fn plan_budget(key: &str) -> Option<f64> {
     query_param(key)
         .and_then(|value| value.parse().ok())
         .filter(|value| (0.1..=100.0).contains(value))
-        .unwrap_or(default)
 }

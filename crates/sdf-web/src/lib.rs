@@ -21,6 +21,7 @@ mod gpu;
 mod input;
 mod mesh_csg;
 mod perf;
+mod preview_pacing;
 mod scenes;
 mod shooter;
 
@@ -35,6 +36,7 @@ use edit_worker::BrowserEditWorker;
 use gpu::{Gpu, StreamFence};
 use input::{Input, SculptEvent};
 use perf::Perf;
+use preview_pacing::{EDIT_PLAN_MS, FRAME_DELAY_MS, PreviewPacing};
 use scenes::SceneId;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, atlas_capacity};
 use sdf_core::deform::{DEFORM_SPACING, MAX_GRAB_FRACTION, MAX_PINCH_STRENGTH};
@@ -165,13 +167,11 @@ const WORLD_ATLAS_SIDE: u32 = 512;
 const SCULPT_CLAY_ATLAS_SIDE: u32 = 320;
 const SCULPT_EXAMPLE_ATLAS_SIDE: u32 = 256;
 const DEFAULT_STREAM_BUDGET: usize = 512;
-const FRAME_DELAY_MS: i32 = 16;
 const TURN_TRACE_HEIGHT: u32 = 540;
 const FAST_TURN_DEGREES_PER_SECOND: f64 = 35.0;
 const TURN_QUALITY_HOLD: Duration = Duration::from_millis(120);
 /// Camera distances traveled per viewport height of finger separation.
 const PINCH_TRAVEL_SCALE: f64 = 4.0;
-const EDIT_PLAN_MS: f64 = 2.0;
 const CAMERA_PLAN_MS: f64 = 4.0;
 const BACKGROUND_PLAN_CAP: Duration = Duration::from_millis(4);
 const FRAME_RESERVE: Duration = Duration::from_millis(2);
@@ -470,10 +470,26 @@ struct ActiveDeformation {
     target: (f64, f64),
     released: bool,
     last_warp: Option<Warp>,
+    last_preview: Option<(u64, Instant)>,
+    pacing: PreviewPacing,
     stroke: DeformationStroke,
 }
 
 impl ActiveDeformation {
+    /// A previous commit, undo or dab can still be draining when the next
+    /// gesture starts. Only accelerate this gesture's own preview revision.
+    fn preview_budget_ms(&self, renderer: &ClipmapRenderer, started: Instant) -> Option<f64> {
+        let (number, _) = self.last_preview?;
+        let stream = renderer.stream()?;
+        let revision = stream
+            .pending_revision()
+            .or_else(|| stream.next_queued_revision())?;
+        (!self.released && revision.number == number).then(|| {
+            self.pacing
+                .plan_budget_ms(started.elapsed().as_secs_f64() * 1000.0)
+        })
+    }
+
     /// Return the brush centre offset and effective radius in CSS pixels.
     /// Widen long grabs to keep the inverse map smooth without letting the
     /// grabbed point slip behind the ring. Limit the total pull to one radius.
@@ -594,10 +610,8 @@ struct App {
     /// Hold finest-region refill for a deformation gesture so repeated coarse
     /// previews do not keep rebaking the finest level. Cleared on release.
     hold_l0_until_release: bool,
-    /// Minimum spacing between coarse deformation previews while the finest
-    /// level is held. `perf_deform_preview_interval_ms` overrides it.
+    /// With L0 held, only a backlog at a coarser level imposes this delay.
     deform_preview_interval: Duration,
-    last_deform_preview: Option<Instant>,
     sculpt_events: VecDeque<SculptEvent>,
     sculpt_history_actions: VecDeque<SculptHistoryAction>,
     sculpt_strokes: Vec<SculptStroke>,
@@ -760,7 +774,6 @@ impl App {
             hold_l0_until_release: input::query_param("perf_hold_l0_until_release").as_deref()
                 != Some("0"),
             deform_preview_interval,
-            last_deform_preview: None,
             sculpt_events: VecDeque::new(),
             sculpt_history_actions: VecDeque::new(),
             sculpt_strokes: Vec::new(),
@@ -1235,6 +1248,22 @@ impl App {
         presented
     }
 
+    /// A stationary press and a paused drag use the ordinary viewer timer.
+    fn next_preview_delay(&mut self, presented: bool) -> i32 {
+        let Some(active) = self.sculpt_deformation.as_mut().filter(|a| !a.released) else {
+            return FRAME_DELAY_MS;
+        };
+        let Some((_, last)) = active.last_preview else {
+            return FRAME_DELAY_MS;
+        };
+        if last.elapsed() > Duration::from_millis(100) {
+            return FRAME_DELAY_MS;
+        }
+        active
+            .pacing
+            .finish_frame(self.last.elapsed().as_secs_f64() * 1000.0, presented)
+    }
+
     /// Height in CSS pixels of the displayed (possibly letterboxed) trace.
     fn shown_view_height(&self) -> f64 {
         let output = self.last_output;
@@ -1410,6 +1439,22 @@ impl App {
         let forward = self.camera.forward();
         let fov = self.camera.fov_y;
         let perf_start = self.perf.as_ref().map(Perf::now);
+        let callback_start = if between_frames.is_some() {
+            started
+        } else {
+            self.last
+        };
+        let plan_ms = self
+            .perf
+            .as_ref()
+            .and_then(|perf| perf.edit_plan_ms)
+            .or_else(|| {
+                self.sculpt_deformation
+                    .as_ref()?
+                    .preview_budget_ms(renderer, callback_start)
+            })
+            .unwrap_or(EDIT_PLAN_MS);
+        renderer.set_stream_plan_budget_ms(plan_ms);
         let (budget, result) = if let Some(cap) = between_frames {
             let budget = self.stream_budget.min(DEFAULT_STREAM_BUDGET);
             (
@@ -2035,6 +2080,8 @@ impl App {
             target: (x, y),
             released: false,
             last_warp: None,
+            last_preview: None,
+            pacing: PreviewPacing::default(),
             stroke: DeformationStroke {
                 after: before.clone(),
                 before,
@@ -2042,7 +2089,6 @@ impl App {
         });
         self.status = format!("{} · r {:.2} m", tool.label(), self.brush_radius());
         self.set_fine_region_hold(self.hold_l0_until_release);
-        self.last_deform_preview = None;
         true
     }
 
@@ -2050,9 +2096,8 @@ impl App {
     /// samples are dropped while a preview revision is still in flight; outside
     /// a fine-region hold, unresolved published fine regions also delay the
     /// next preview, so only the latest target is queued when the renderer is
-    /// ready. When the finest level is held until release, unresolved regions
-    /// do not block coarse previews, but consecutive previews are spaced by
-    /// `deform_preview_interval` to coalesce stale targets. A release always
+    /// ready. During a hold, only unresolved regions above L0 impose
+    /// `deform_preview_interval` between previews. A release always
     /// bypasses the throttle and is retried until the final position can be
     /// queued. With `perf_deform_preview_throttle=0` the older
     /// one-queued-preview behavior is restored.
@@ -2069,9 +2114,9 @@ impl App {
             return true;
         }
         let now = Instant::now();
-        let preview_due = self
-            .last_deform_preview
-            .is_none_or(|last| now.duration_since(last) >= self.deform_preview_interval);
+        let preview_due = active
+            .last_preview
+            .is_none_or(|(_, last)| now.duration_since(last) >= self.deform_preview_interval);
         let blocked = self
             .renderer
             .as_ref()
@@ -2095,7 +2140,9 @@ impl App {
                                 unresolved
                             }))
             });
-        if !self.can_queue_sculpt_edit() || (!active.released && blocked) {
+        // Keep the newest target in the gesture until a frame can show it.
+        // Never delay the release revision behind the presentation queue.
+        if !self.can_queue_sculpt_edit() || (!commit && (blocked || !self.gpu.can_present())) {
             return false;
         }
         let perf_start = self.perf.as_ref().map(Perf::now);
@@ -2148,7 +2195,7 @@ impl App {
             self.status = "deformation waiting for the renderer".into();
         }
         if queued && !commit {
-            self.last_deform_preview = Some(Instant::now());
+            active.last_preview = Some((revision_number, Instant::now()));
         }
         queued
     }
@@ -3227,11 +3274,6 @@ impl App {
                 renderer.set_progressive_deformation_min_cells(Some(deformation_minimum));
             }
         }
-        renderer.set_stream_plan_budget_ms(
-            self.perf
-                .as_ref()
-                .map_or(EDIT_PLAN_MS, |perf| perf.edit_plan_ms),
-        );
         if let Some(cells) = input::query_param("perf_edit_cells")
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|cells| *cells > 0)
@@ -4316,15 +4358,14 @@ type FrameSlot = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
 /// screenshots in CI) does not reliably drive it for a WebGPU canvas. Schedule
 /// the next callback after this one finishes to yield to the browser.
 fn start_loop(state: Rc<RefCell<App>>) {
-    let tick_ms = state
-        .borrow()
-        .perf
-        .as_ref()
-        .map_or(FRAME_DELAY_MS, |perf| perf.tick_ms);
+    let fixed_delay = state.borrow().perf.as_ref().and_then(|perf| perf.tick_ms);
+    let initial_delay = fixed_delay.unwrap_or(FRAME_DELAY_MS);
+    let mut scheduled_delay = initial_delay;
     let frame_slot: FrameSlot = Rc::new(RefCell::new(None));
     let loop_slot = Rc::clone(&frame_slot);
     *frame_slot.borrow_mut() = Some(Closure::wrap(Box::new(move || {
         let mut background_deadline = None;
+        let mut next_delay = initial_delay;
         let keep_going = match state.try_borrow_mut() {
             Ok(mut app) => {
                 let prior_frame = app.frame_count;
@@ -4332,10 +4373,12 @@ fn start_loop(state: Rc<RefCell<App>>) {
                 let keep_going = app.frame();
                 let frame = app.frame_count;
                 if let (Some(perf), Some(start)) = (&mut app.perf, profile) {
-                    perf.frame(start, frame, frame > prior_frame);
+                    perf.frame(start, frame, frame > prior_frame, scheduled_delay);
                 }
+                let adaptive_delay = app.next_preview_delay(frame > prior_frame);
+                next_delay = fixed_delay.unwrap_or(adaptive_delay);
                 app.next_frame_at = (keep_going && frame > prior_frame)
-                    .then(|| Instant::now() + Duration::from_millis(tick_ms as u64));
+                    .then(|| Instant::now() + Duration::from_millis(next_delay as u64));
                 if app.can_schedule_background_stream() {
                     background_deadline = app.next_frame_at;
                 }
@@ -4344,7 +4387,8 @@ fn start_loop(state: Rc<RefCell<App>>) {
             Err(_) => true,
         };
         if keep_going {
-            schedule(&loop_slot, tick_ms);
+            scheduled_delay = next_delay;
+            schedule(&loop_slot, next_delay);
             if let (Some(next_frame_at), Some(window)) = (background_deadline, web_sys::window()) {
                 let state = Rc::clone(&state);
                 let callback = Closure::once_into_js(move || {
@@ -4361,7 +4405,7 @@ fn start_loop(state: Rc<RefCell<App>>) {
             }
         }
     }) as Box<dyn FnMut()>));
-    schedule(&frame_slot, tick_ms);
+    schedule(&frame_slot, initial_delay);
     // The loop owns itself for the lifetime of the page.
     std::mem::forget(frame_slot);
 }

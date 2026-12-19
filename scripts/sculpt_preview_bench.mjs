@@ -1,0 +1,296 @@
+#!/usr/bin/env node
+// Measure live Grab preview cadence in a served viewer using Node 24 and a
+// separate Chrome profile with --remote-debugging-port=9222. Examples:
+//   node scripts/sculpt_preview_bench.mjs --port 9222 \
+//     --url 'http://127.0.0.1:8080/?scene=example:sculpt_portrait&perf_gpu=1' \
+//     --size 40 --pull-percent 75 --prior 6 --out /tmp/portrait.json
+//   node scripts/sculpt_preview_bench.mjs --read /tmp/portrait.json
+//
+// One 270° arc, ramping to the requested fraction of the projected brush
+// radius over its first fifth. Only count distinct revisions actually submitted
+// between first movement and release. Submission excludes GPU and display latency.
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { parseArgs } from 'node:util';
+
+const flags = [
+  'read', 'out', 'url', 'scene', 'port', 'width', 'height', 'size', 'strength',
+  'pull-percent', 'moves', 'move-ms', 'prior',
+];
+const { values: args } = parseArgs({
+  options: {
+    ...Object.fromEntries(flags.map(name => [name, { type: 'string' }])),
+    help: { type: 'boolean', short: 'h' },
+  },
+});
+if (args.help) {
+  console.log(`Run with Node 24 and an open Chrome DevTools endpoint.
+  --url URL          Viewer URL (default http://127.0.0.1:8080/, enables perf=1)
+  --scene NAME       Override scene (default example:sculpt_snow_cone)
+  --port N           Local Chrome debugging port (9222)
+  --width W --height H  CSS viewport at device scale 1 (1280 × 720)
+  --size N           Brush size slider, 5–80 (30)
+  --strength N       Brush strength, 10–100 (100)
+  --pull-percent N   Arc radius as percentage of brush radius (75)
+  --moves N          Target number of moves (120)
+  --move-ms N        Target time between moves (17 ms)
+  --prior N          Alternating 10 px Grabs before measurement (0)
+  --out PATH         Save raw perf trace
+  --read PATH        Summarize a saved trace without launching a test`);
+  process.exit(0);
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const round = value => Number.isFinite(value) ? +value.toFixed(2) : null;
+const gaps = times => times.slice(1).map((t, i) => t - times[i]);
+
+function median(values) {
+  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return round(sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2);
+}
+
+function p95(values) {
+  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+  return round(sorted[Math.ceil(sorted.length * 0.95) - 1]);
+}
+
+function summarize(trace) {
+  const { samples, times, status, scene, radius, url, r, prior, exceptions, longTasks } = trace;
+  assert(samples.length < 4096, 'Performance ring buffer full. Reduce --moves or --move-ms.');
+  const errors = samples.filter(s => s.kind === 'stream-error' || s.failed).length;
+  const consoleErrors = trace.consoleLines.filter(line => /^error:|uncaptured error|validation error/i.test(line));
+  assert(!status.error && !exceptions.length && !consoleErrors.length && !errors,
+    JSON.stringify({ status, exceptions, consoleErrors, errors }));
+  assert.equal(status.strokes, (prior ?? 0) + 1, 'Expected one new Grab stroke');
+  const moves = times.filter(e => e[0] === 'pointermove');
+  const start = moves[0]?.[1];
+  const release = times.find(e => e[0] === 'pointerup');
+  const end = release?.[1];
+  assert(times[0]?.[0] === 'pointerdown' && start < end, 'Missing or invalid Grab gesture');
+  const commit = samples.find(s => s.kind === 'edit-enqueue' && s.accepted && s.start >= release[2]);
+  assert(commit && samples.some(s => s.kind === 'present-submit' && s.revision === commit.revision),
+    'No submitted commit after release');
+  const motion = samples.filter(s => s.start >= start && s.end < end);
+  const of = kind => motion.filter(s => s.kind === kind);
+  const presents = of('present-submit');
+  // A published revision can be skipped under GPU backpressure. edit-to-submit
+  // can credit several edits to one frame, so match the actual frame revision.
+  const accepted = new Set(of('edit-enqueue').filter(s => s.accepted).map(s => s.revision));
+  const changes = presents.filter(s => accepted.delete(s.revision)).map(s => s.end);
+  assert(changes.length, 'No changed revision submitted during movement');
+  const intervals = gaps(changes);
+  const hz = n => round(n * 1000 / (end - start));
+  const tasks = longTasks?.filter(t => t.start < end && t.start + t.duration > start);
+  const delivered = moves.map(([, timestamp, handler]) => handler - timestamp);
+  const submitted = of('edit-to-submit').filter(s => s.revision === s.submittedRevision);
+  return {
+    scene, radius, radiusPx: r, url, motionMs: round(end - start), strokes: status.strokes,
+    moves: moves.length, inputDeliveryP95Ms: p95(delivered), inputDeliveryMedianMs: median(delivered),
+    changes: changes.length, updatesHz: hz(changes.length), submittedFramesHz: hz(presents.length),
+    gapMedianMs: median(intervals), gapP95Ms: p95(intervals), maxGapMs: round(Math.max(...intervals)),
+    timeToFirstMs: round(changes[0] - start), lastToReleaseMs: round(end - changes.at(-1)),
+    medianEnqueueMs: median(of('edit-enqueue').map(s => s.ms)),
+    medianAdmissionToPublishMs: median(submitted.map(s => s.admissionToPublishMs).filter(v => v >= 0)),
+    medianPublishToSubmitMs: median(submitted.map(s => s.publishToSubmitMs).filter(v => v >= 0)),
+    planningDeadlineHits: of('stream').filter(s => s.planDeadlineReached).length,
+    workerSubmissions: of('edit-worker-submit').length,
+    backpressure: of('frame-backpressure').length,
+    frameCallbackP95Ms: p95(of('frame').map(s => s.ms)),
+    frameGapP95Ms: p95(gaps(presents.map(s => s.end))),
+    longTasks: tasks?.length ?? null,
+    longestTaskMs: tasks ? round(Math.max(0, ...tasks.map(t => t.duration))) : null,
+  };
+}
+
+if (args.read) {
+  console.log(JSON.stringify(summarize(JSON.parse(readFileSync(args.read, 'utf8')))));
+  process.exit(0);
+}
+
+function number(name, fallback, min, max = Number.MAX_SAFE_INTEGER) {
+  const n = Number(args[name] ?? fallback);
+  assert(Number.isSafeInteger(n) && n >= min && n <= max, `Invalid --${name}: ${args[name]}`);
+  return n;
+}
+
+const port = number('port', 9222, 1, 65535);
+const width = number('width', 1280, 1);
+const height = number('height', 720, 1);
+const size = number('size', 30, 5, 80);
+const strength = number('strength', 100, 10, 100);
+const pullPercent = number('pull-percent', 75, 1);
+const moveCount = number('moves', 120, 2);
+const moveMs = number('move-ms', 17, 1);
+const prior = number('prior', 0, 0);
+const url = new URL(args.url ?? 'http://127.0.0.1:8080/');
+url.searchParams.set('perf', '1');
+if (args.scene || !url.searchParams.has('scene')) {
+  url.searchParams.set('scene', args.scene ?? 'example:sculpt_snow_cone');
+}
+
+async function connect() {
+  const response = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' });
+  assert(response.ok, `Chrome DevTools returned ${response.status}`);
+  const target = await response.json();
+  const socket = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => {
+    socket.addEventListener('open', resolve, { once: true });
+    socket.addEventListener('error', reject, { once: true });
+  });
+  let nextId = 1;
+  const pending = new Map();
+  const consoleLines = [];
+  const exceptions = [];
+  socket.addEventListener('close', () => {
+    for (const { reject } of pending.values()) reject(new Error('DevTools connection closed'));
+    pending.clear();
+  });
+  socket.addEventListener('message', event => {
+    const message = JSON.parse(event.data);
+    if (pending.has(message.id)) {
+      const { resolve, reject } = pending.get(message.id);
+      pending.delete(message.id);
+      if (message.error) reject(new Error(message.error.message));
+      else resolve(message.result);
+    } else if (message.method === 'Runtime.consoleAPICalled') {
+      const text = message.params.args.map(arg => arg.value ?? arg.description ?? '').join(' ');
+      consoleLines.push(`${message.params.type}: ${text}`);
+    } else if (message.method === 'Runtime.exceptionThrown') {
+      const detail = message.params.exceptionDetails;
+      exceptions.push(detail.exception?.description ?? detail.text);
+    }
+  });
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+  return { socket, send, consoleLines, exceptions };
+}
+
+const { socket, send, consoleLines, exceptions } = await connect();
+async function evaluate(expression) {
+  const { result, exceptionDetails } = await send('Runtime.evaluate', {
+    expression, returnByValue: true, awaitPromise: true,
+  });
+  if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+  return result.value;
+}
+
+async function waitFor(expression, timeout, description) {
+  const deadline = Date.now() + timeout;
+  do {
+    if (await evaluate(expression)) return;
+    if (exceptions.length) throw new Error(exceptions.join('\n'));
+    await sleep(50);
+  } while (Date.now() < deadline);
+  throw new Error(`Timed out waiting for ${description}: ${consoleLines.slice(-4).join(' | ')}`);
+}
+
+const mouse = (type, x, y, held = false) => send('Input.dispatchMouseEvent', {
+  type, x, y, button: type === 'mouseMoved' && !held ? 'none' : 'left',
+  buttons: held ? 1 : 0, clickCount: type === 'mouseMoved' ? 0 : 1,
+});
+
+// The HUD stroke count includes an active drag. Require a revision enqueued
+// after the release handler so a submitted preview cannot satisfy this check.
+const strokeSubmitted = count => `window.__sdfStrokes === ${count} && (() => {
+  const samples = window.__sdfPerf.snapshot();
+  const last = samples.find(s => s.kind === 'edit-enqueue' && s.accepted && s.start >= window.grabRelease);
+  return last && samples.some(s => s.kind === 'present-submit' && s.revision === last.revision);
+})()`;
+
+try {
+  await send('Page.enable');
+  await send('Runtime.enable');
+  await send('Emulation.setDeviceMetricsOverride', {
+    width, height, deviceScaleFactor: 1, mobile: false,
+  });
+  const navigation = await send('Page.navigate', { url: url.href });
+  assert(!navigation.errorText, navigation.errorText);
+  await waitFor('window.__sdfReady === true', 120000, 'viewer startup');
+  await evaluate('if (!document.getElementById("start").hidden) document.getElementById("start").click()');
+  await waitFor('!document.getElementById("sculpt-ui").hidden && window.__sdfFrames > 2',
+    30000, 'sculpt workspace');
+  await sleep(900);
+  await evaluate('document.getElementById("sculpt-grab").click()');
+  for (const [id, value] of [['size', size], ['strength', strength]]) {
+    await evaluate(`(() => {
+      const e = document.getElementById('sculpt-${id}');
+      e.value = '${value}';
+      e.dispatchEvent(new Event('input', { bubbles: true }));
+      e.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+  }
+  await sleep(250);
+  assert(await evaluate('document.getElementById("sculpt-grab").getAttribute("aria-pressed") === "true"'),
+    'Grab did not activate');
+  await evaluate(`document.addEventListener('pointerup', () => {
+    window.grabRelease = performance.now();
+  }, { capture: true })`);
+  const x = width / 2, y = height / 2;
+  for (let n = 0; n < prior; n++) {
+    await mouse('mouseMoved', x, y);
+    await mouse('mousePressed', x, y, true);
+    const dx = n % 2 === 0 ? 10 : -10;
+    await mouse('mouseMoved', x + dx, y, true);
+    await mouse('mouseReleased', x + dx, y);
+    await waitFor(strokeSubmitted(n + 1), 8000, `prior Grab ${n + 1}`);
+    await sleep(600);
+  }
+
+  await mouse('mouseMoved', x, y);
+  await evaluate(`(() => {
+    window.__sdfPerf.clear();
+    window.times = [];
+    for (const kind of ['pointerdown', 'pointermove', 'pointerup']) {
+      document.addEventListener(kind, e => {
+        times.push([kind, e.timeStamp, performance.now(), e.clientX, e.clientY]);
+      }, { capture: true });
+    }
+    window.longTasks = null;
+    if (PerformanceObserver.supportedEntryTypes.includes('longtask')) {
+      window.longTasks = [];
+      window.taskObserver = new PerformanceObserver(list => {
+        for (const t of list.getEntries()) longTasks.push({ start: t.startTime, duration: t.duration });
+      });
+      taskObserver.observe({ type: 'longtask' });
+    }
+  })()`);
+  await mouse('mousePressed', x, y, true);
+  await sleep(100);
+  const r = await evaluate("parseFloat(document.getElementById('brush-cursor').style.width) / 2");
+  assert(r > 0, 'Missing brush radius');
+  const start = performance.now();
+  let px, py;
+  for (let i = 1; i <= moveCount; i++) {
+    await sleep(Math.max(0, start + i * moveMs - performance.now()));
+    const t = i / moveCount;
+    const theta = 1.5 * Math.PI * t;
+    const rr = pullPercent / 100 * r * Math.min(1, t * 5);
+    px = x + rr * Math.cos(theta);
+    py = y + rr * Math.sin(theta);
+    await mouse('mouseMoved', px, py, true);
+  }
+  await mouse('mouseReleased', px, py);
+  await sleep(950);
+  await waitFor(strokeSubmitted(prior + 1), 8000, 'committed Grab');
+  const data = await evaluate(`({
+    times, longTasks, samples: window.__sdfPerf.snapshot(),
+    status: {
+      strokes: window.__sdfStrokes, edits: window.__sdfEdits, error: window.__sdfError ?? null,
+      status: document.getElementById('hud-status')?.innerText,
+    },
+    radius: document.getElementById('sculpt-size-value').textContent, scene: window.__sdfScene,
+  })`);
+  const trace = {
+    ...data, url: url.href, exceptions, consoleLines, r, prior,
+    workload: { width, height, size, strength, pullPercent, moveCount, moveMs },
+  };
+  if (args.out) writeFileSync(args.out, JSON.stringify(trace));
+  console.log(JSON.stringify(summarize(trace)));
+} finally {
+  try { await send('Page.close'); } catch { /* Tab already closed. */ }
+  socket.close();
+}
