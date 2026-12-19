@@ -3623,8 +3623,12 @@ impl App {
         if sculpt {
             // The modeling workspace opens directly: no Start click, no
             // pointer capture, and the cursor stays a visible brush ring.
+            // iOS Safari has no Pointer Lock API at all, so only exit when
+            // a lock is actually held (which implies the API exists).
             if let Some(document) = web_sys::window().and_then(|window| window.document()) {
-                document.exit_pointer_lock();
+                if document.pointer_lock_element().is_some() {
+                    document.exit_pointer_lock();
+                }
             }
             self.input.borrow_mut().mark_started();
         }
