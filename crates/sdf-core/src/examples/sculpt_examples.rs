@@ -5,7 +5,7 @@ use std::f64::consts::TAU;
 
 use crate::{CameraPose, EditList, EditOp, Material, MaterialId, Node, Quat, Transform, Vec3};
 
-pub const SCULPT_EXAMPLE_SCALE: f64 = 16.0;
+pub const SCULPT_EXAMPLE_SCALE: f64 = 4.0;
 
 pub struct SculptExample {
     pub name: &'static str,
