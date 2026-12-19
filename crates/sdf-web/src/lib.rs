@@ -257,21 +257,11 @@ pub async fn start(edit_worker_url: Option<String>) -> Result<(), JsValue> {
         let mut app = app.borrow_mut();
         let walking = app.input.borrow().walking();
         app.player = walking.then(PlayerPhysics::default);
-        let explicit_pose = app.pose_name.is_some();
+        // Compact sculpt framing (first build and scene switches) happens
+        // inside rebuild(), where the new scene's bounds are known.
         if let Err(error) = app.rebuild() {
             app.fail(&error);
             return Ok(());
-        }
-        // The authored scene pose is composed for landscape; through a narrow
-        // portrait frustum it crops the subject. On compact/touch viewports
-        // frame the scene once at startup — the same move as the Frame scene
-        // button — unless a pose was explicitly requested. Home follows so
-        // Reset camera keeps the framed view.
-        if app.is_sculpt() && app.input.borrow().compact_controls() && !explicit_pose {
-            let bounds = app.bounds;
-            app.camera = app.home;
-            app.camera.frame(bounds);
-            app.home = app.camera;
         }
     }
 
@@ -3708,6 +3698,15 @@ impl App {
             } else if let Some(pose) = pose {
                 self.camera.look_from(pose.eye, pose.target);
             } else {
+                self.camera.frame(bounds);
+            }
+            // The authored scene pose is composed for landscape; through a
+            // narrow portrait frustum it crops the subject. On compact/touch
+            // viewports frame sculpt scenes instead — the same move as the
+            // Frame scene button — unless a pose was explicitly requested.
+            // This covers the first build and later scene switches; home
+            // follows below so Reset camera keeps the framed view.
+            if sculpt && self.pose_name.is_none() && self.input.borrow().compact_controls() {
                 self.camera.frame(bounds);
             }
             self.pose_name = None;
