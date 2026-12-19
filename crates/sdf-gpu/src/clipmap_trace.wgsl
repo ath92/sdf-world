@@ -922,6 +922,7 @@ fn trace_cached_pinned(
 fn trace_with_floor(
     ro: vec3<f32>,
     rd: vec3<f32>,
+    lo: f32,
     limit: f32,
     counters: ptr<function, vec4<u32>>,
 ) -> Hit {
@@ -934,21 +935,21 @@ fn trace_with_floor(
         fine_count++;
     }
     if (fine_count == 0u) {
-        return trace_cached_pinned(ro, rd, 0.0, limit, counters);
+        return trace_cached_pinned(ro, rd, lo, limit, counters);
     }
     let outer = levels[fine_count - 1u].origin_extent;
     let ab = intersect_aabb(ro, rd, outer.xyz, outer.xyz + vec3<f32>(outer.w));
-    let enter = max(ab.x, 0.0);
+    let enter = max(ab.x, lo);
     // Limit the fine trace separately from the minimum-detail coverage.
     let fine_limit = select(limit, min(PINNED_MID_START, limit), PINNED_MID_START > 0.0);
     let exit = min(ab.y, fine_limit);
     if (enter >= exit) {
-        return trace_cached_pinned(ro, rd, 0.0, limit, counters);
+        return trace_cached_pinned(ro, rd, lo, limit, counters);
     }
 
     var steps = 0u;
-    if (enter > 0.0) {
-        let hit = trace_cached_pinned(ro, rd, 0.0, enter, counters);
+    if (enter > lo) {
+        let hit = trace_cached_pinned(ro, rd, lo, enter, counters);
         if (hit.hit) { return hit; }
         steps += hit.steps;
     }
@@ -960,7 +961,7 @@ fn trace_with_floor(
             let begin_blend = max(enter, exit - PINNED_BLEND_WIDTH);
             if (fine.t > begin_blend && exit > begin_blend) {
                 let span = 2.0 * params.detail.y;
-                let first = max(0.0, fine.t - span);
+                let first = max(lo, fine.t - span);
                 let last = min(limit, fine.t + span);
                 let parent = trace_pinned_range(ro, rd, first, last, counters);
                 // A nearby crossing with a similar normal is the same surface.
@@ -987,30 +988,31 @@ fn trace_with_floor(
 
 /// Nearest hit along the ray, capped at `tmax`. Primary rendering passes the
 /// camera max distance; secondary shadow/AO rays pass their own cap.
-fn trace_scene_bounded(
+fn trace_scene_range(
     ro: vec3<f32>,
     rd: vec3<f32>,
+    lo: f32,
     tmax: f32,
     counters: ptr<function, vec4<u32>>,
 ) -> Hit {
     let limit = min(params.misc.w, max(tmax, 0.0));
     let count = u32(params.detail.z);
-    if (count == 0u) { return trace_range(ro, rd, 0.0, limit, counters); }
-    if (PINNED_FLOOR) { return trace_with_floor(ro, rd, limit, counters); }
-    var cursor = 0.0;
+    if (count == 0u) { return trace_range(ro, rd, lo, limit, counters); }
+    if (PINNED_FLOOR) { return trace_with_floor(ro, rd, lo, limit, counters); }
+    var cursor = lo;
     var steps = 0u;
     // This diagnostic only uses the pinned map for primary camera rays.
     if (PINNED_MID_START > 0.0) {
         if (any(ro != params.eye.xyz)) {
-            return trace_range(ro, rd, 0.0, limit, counters);
+            return trace_range(ro, rd, lo, limit, counters);
         }
         let near_end = min(PINNED_MID_START, limit);
-        let near_hit = trace_range(ro, rd, 0.0, near_end, counters);
-        if (near_hit.hit || near_end >= limit) {
-            return near_hit;
+        if (near_end > cursor) {
+            let near_hit = trace_range(ro, rd, cursor, near_end, counters);
+            if (near_hit.hit || near_end >= limit) { return near_hit; }
+            cursor = near_end;
+            steps = near_hit.steps;
         }
-        cursor = near_end;
-        steps = near_hit.steps;
     }
     // Each iteration consumes a patch exit, even with overlapping patches.
     for (var segment = 0u; segment <= count; segment++) {
@@ -1083,7 +1085,7 @@ fn trace_terrain_bounded(
     // their entrance, skip its interior, then continue from the exit.
     for (var segment = 0u; segment < 2u; segment++) {
         if (end > begin) {
-            var hit = trace_scene_bounded(ro + rd * begin, rd, end - begin, counters);
+            var hit = trace_sculpt_preview(ro + rd * begin, rd, min(end - begin, params.misc.w), counters);
             if (hit.hit) {
                 hit.t += begin;
                 return hit;
@@ -1313,10 +1315,10 @@ fn shade(hit: Hit, shadow_strength: f32) -> vec3<f32> {
     if (ENABLE_SPHERE_ACTORS && hit.actor_weight > 0.0) {
         let actor = vec3<f32>(0.90, 0.35, 0.09) * (0.25 + 0.75 * diffuse + fill);
         if (hit.actor_weight == 1.0) { return actor; }
-        let terrain = shade_surface(hit.p + params.focus.xyz, normal, diffuse, fill);
+        let terrain = shade_surface(sculpt_material_point(hit), normal, diffuse, fill);
         return mix(terrain, actor, hit.actor_weight);
     }
-    return shade_surface(hit.p + params.focus.xyz, normal, diffuse, fill);
+    return shade_surface(sculpt_material_point(hit), normal, diffuse, fill);
 }
 
 fn daylight_sky(dir: vec3<f32>) -> vec3<f32> {
@@ -1370,10 +1372,10 @@ fn shade_material_surface(
     ndl: f32,
     fill: f32,
 ) -> vec3<f32> {
-    let p = hit.p + params.focus.xyz;
+    let p = sculpt_material_point(hit);
     var mat: SurfaceMaterial;
-    if (hit.mat_h > 0.0 && hit_material_enabled()) {
-        mat = evaluate_hit_material(p, hit.mat_h);
+    if (sculpt_requires_material(hit) || (hit.mat_h > 0.0 && ordinary_hit_material_enabled())) {
+        mat = evaluate_hit_material(p, abs(hit.mat_h));
     } else {
         mat = sample_material(hit);
     }
@@ -1439,7 +1441,7 @@ fn shade_material(hit: Hit, shadow_strength: f32) -> vec3<f32> {
 }
 
 fn shade_lit(hit: Hit, shadow_strength: f32) -> vec3<f32> {
-    if (material_enabled() || hit_material_enabled()) {
+    if (material_enabled() || ordinary_hit_material_enabled() || sculpt_requires_material(hit)) {
         return shade_material(hit, shadow_strength);
     }
     return shade(hit, shadow_strength);

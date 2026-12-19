@@ -1,0 +1,270 @@
+//! A per-gesture captured scene field, evaluated on the GPU and then sampled
+//! using the latest analytic inverse warp. No streaming atlas slots change.
+
+use bytemuck::{Pod, Zeroable};
+use sdf_core::{Vec3, Warp, WarpKind, revision::RevisionRef};
+
+pub(super) const SIDE: u32 = 96;
+pub(super) const TEXTURE_BYTES: u64 = 8 * (SIDE as u64).pow(3);
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct Params {
+    grid: [f32; 4],
+    warp: [f32; 4],
+    motion: [f32; 4],
+    scale: [f32; 4],
+    flags: [u32; 4],
+}
+
+impl Params {
+    pub fn new(source: &Capture, focus: Vec3, hit_material_sampling: bool) -> Self {
+        let centre = source.centre - focus;
+        let (warp, motion) = source.warp.map_or(([0.0; 4], [0.0; 4]), |warp| {
+            let p = warp.center() - focus;
+            let r = warp.radius() as f32;
+            match warp.kind() {
+                WarpKind::Grab { delta } => (
+                    [p.x as f32, p.y as f32, p.z as f32, r],
+                    [delta.x as f32, delta.y as f32, delta.z as f32, 0.0],
+                ),
+                WarpKind::Pinch { normal, strength } => (
+                    [p.x as f32, p.y as f32, p.z as f32, -r],
+                    [
+                        normal.x as f32,
+                        normal.y as f32,
+                        normal.z as f32,
+                        strength as f32,
+                    ],
+                ),
+            }
+        });
+        let has_materials = source.has_materials;
+        Self {
+            grid: [
+                centre.x as f32,
+                centre.y as f32,
+                centre.z as f32,
+                source.half_extent as f32,
+            ],
+            warp,
+            motion,
+            // Warp gradient < 0.77; component-wise trilinear gradients are
+            // bounded by the source Lipschitz bound, hence the factor 0.30.
+            scale: [
+                source.spacing() as f32,
+                (0.30 / source.revision.lipschitz.max(1.0)) as f32,
+                0.0,
+                0.0,
+            ],
+            flags: [
+                u32::from(has_materials),
+                u32::from(has_materials && hit_material_sampling),
+                0,
+                0,
+            ],
+        }
+    }
+}
+
+pub(super) struct Capture {
+    pub revision: RevisionRef,
+    pub centre: Vec3,
+    pub half_extent: f64,
+    pub warp: Option<Warp>,
+    pub has_materials: bool,
+    pub corpus: wgpu::Buffer,
+    pub scene_bindings: wgpu::BindGroup,
+}
+
+impl Capture {
+    pub fn half_extent(radius: f64) -> f64 {
+        // Three brush radii plus a two-voxel interpolation and normal halo.
+        3.0 * radius * f64::from(SIDE) / f64::from(SIDE - 4)
+    }
+    fn spacing(&self) -> f64 {
+        2.0 * self.half_extent / f64::from(SIDE)
+    }
+    pub fn accepts(&self, warp: Warp) -> bool {
+        // The inverse map is injective and identity on its support boundary,
+        // so it maps the support sphere into itself. Only that sphere and the
+        // interpolation/normal halo need to lie in the captured texture.
+        let reach = (warp.center() - self.centre).abs().max_element() + warp.radius();
+        reach <= self.half_extent - self.spacing() * 1.5
+    }
+}
+
+pub(super) struct SculptVolume {
+    pub trace_layout: wgpu::BindGroupLayout,
+    pub bindings: wgpu::BindGroup,
+    pub trace_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
+    pub presentation_pipeline: std::sync::OnceLock<wgpu::ComputePipeline>,
+    pub capture: Option<Capture>,
+    pub params: wgpu::Buffer,
+    // Store the view so a new capture can bind the reusable texture for writing.
+    view: wgpu::TextureView,
+    bake_layout: wgpu::BindGroupLayout,
+    bake_pipeline: wgpu::ComputePipeline,
+    _texture: wgpu::Texture,
+}
+
+impl SculptVolume {
+    pub fn new(device: &wgpu::Device) -> Self {
+        use super::clipmap::{
+            sampled_texture_entry_3d, storage_entry, storage_texture_entry_3d, uniform_entry,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sculpt-source-volume"),
+            size: wgpu::Extent3d {
+                width: SIDE,
+                height: SIDE,
+                depth_or_array_layers: SIDE,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sculpt-source-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sculpt-volume-params"),
+            size: size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sculpt-volume-trace-layout"),
+            entries: &[
+                uniform_entry(0),
+                sampled_texture_entry_3d(1, true),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sculpt-volume-trace-bindings"),
+            layout: &trace_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sculpt-volume-capture-layout"),
+            entries: &[
+                uniform_entry(0),
+                storage_texture_entry_3d(1, FORMAT),
+                storage_entry(crate::hit_material::BINDING, true),
+            ],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sculpt-volume-capture"),
+            source: wgpu::ShaderSource::Wgsl(bake_shader_source().into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sculpt-volume-capture-layout"),
+            bind_group_layouts: &[&bake_layout],
+            push_constant_ranges: &[],
+        });
+        let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sculpt-volume-capture"),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            trace_layout,
+            bindings,
+            params,
+            view,
+            bake_layout,
+            bake_pipeline,
+            trace_pipeline: Default::default(),
+            presentation_pipeline: Default::default(),
+            capture: None,
+            _texture: texture,
+        }
+    }
+
+    pub fn capture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: Capture,
+        hit_material_sampling: bool,
+    ) {
+        queue.write_buffer(
+            &self.params,
+            0,
+            bytemuck::bytes_of(&Params::new(&source, Vec3::ZERO, hit_material_sampling)),
+        );
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sculpt-volume-capture-bindings"),
+            layout: &self.bake_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: crate::hit_material::BINDING,
+                    resource: source.corpus.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("sculpt-volume-capture"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sculpt-volume-capture"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.bake_pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(SIDE.div_ceil(4), SIDE.div_ceil(4), SIDE.div_ceil(4));
+        }
+        queue.submit(Some(encoder.finish()));
+        self.capture = Some(source);
+    }
+}
+
+pub(super) fn bake_shader_source() -> String {
+    let source = concat!(
+        "struct SurfaceMaterial { coverage: f32, albedo: vec3<f32>, metalness: f32, roughness: f32, opacity: f32, };\n",
+        include_str!("sculpt_volume_params.wgsl"),
+        "\n",
+        include_str!("sculpt_volume_bake.wgsl"),
+        "\n",
+    );
+    crate::hit_material::append_shader(source)
+}

@@ -325,6 +325,18 @@ is pending. The GPU queue limit still applies.
 
 ### Measuring Grab previews
 
+To try the experimental GPU preview, open
+`?scene=example:sculpt_portrait&sculpt_preview=volume`, select **Grab** and
+drag the nose. Remove `sculpt_preview=volume` to compare the default adaptive
+clipmap preview. Both paths use the same deformation history and release bake.
+
+The volume path captures the published sculpture around the pick on pointer
+down. Each move changes an inverse warp applied while tracing the captured
+field. The renderer keeps the last warp visible until the committed revision
+is published. A gesture that starts while an earlier edit is still queued
+can use the adaptive preview instead. The volume uses the default hit material
+mode. Leave `sculpt_material=baked` off when testing it.
+
 Run the following against a served viewer and a separate Chrome profile with
 remote debugging enabled. The benchmark enables `perf=1` automatically.
 
@@ -333,11 +345,15 @@ node scripts/sculpt_preview_bench.mjs --port 9222 \
   --url 'http://127.0.0.1:8080/?scene=example:sculpt_portrait&perf_gpu=1' \
   --size 40 --pull-percent 75 --prior 6 --out /tmp/portrait.json
 node scripts/sculpt_preview_bench.mjs --read /tmp/portrait.json
+node scripts/sculpt_preview_bench.mjs --port 9222 \
+  --url 'http://127.0.0.1:8080/?scene=example:sculpt_portrait&perf_gpu=1&sculpt_preview=volume' \
+  --size 40 --pull-percent 75 --prior 6 --out /tmp/portrait-volume.json
 ```
 
 The benchmark sends 120 pointer moves along a 270° arc at a target interval
-of 17 ms. `updatesHz` counts distinct preview revisions in submitted frames
-from the first motion until release. `gapP95Ms` measures gaps between those
+of 17 ms. `updatesHz` counts distinct previews in submitted frames from the
+first motion until release. The adaptive path tracks scene revisions and
+the volume path tracks warp updates. `gapP95Ms` measures gaps between those
 updates. Compare with `submittedFramesHz`, which also counts frames showing
 unchanged geometry. `inputDeliveryP95Ms` covers the event timestamp through
 delivery to a capture listener. These measurements stop short of display

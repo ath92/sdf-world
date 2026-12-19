@@ -81,8 +81,8 @@ pub struct BrushPress {
 #[derive(Clone, Copy)]
 pub enum SculptEvent {
     Press(BrushPress),
-    Move((f64, f64)),
-    Release((f64, f64)),
+    Move((f64, f64), f64),
+    Release((f64, f64), Option<f64>),
 }
 
 #[derive(Default)]
@@ -215,7 +215,7 @@ impl Input {
                     // If the first finger has not been consumed by a frame,
                     // two-finger navigation never creates a stray dab.
                     let press = self.sculpt_events.iter().rposition(|event| {
-                        matches!(event, SculptEvent::Press(_) | SculptEvent::Release(_))
+                        matches!(event, SculptEvent::Press(_) | SculptEvent::Release(..))
                     });
                     if let Some(index) = press
                         .filter(|&index| matches!(self.sculpt_events[index], SculptEvent::Press(_)))
@@ -223,8 +223,10 @@ impl Input {
                         self.sculpt_events.truncate(index);
                         self.drag = None;
                     } else {
-                        self.sculpt_events
-                            .push(SculptEvent::Release(self.last_position));
+                        self.sculpt_events.push(SculptEvent::Release(
+                            self.last_position,
+                            Some(pointer.time_stamp()),
+                        ));
                     }
                 }
                 self.gesture = Some(PointerGesture::Pinch {
@@ -307,7 +309,7 @@ impl Input {
         self.look_dy += position.1 - from.1;
     }
 
-    fn move_pointer(&mut self, id: i32, buttons: u16, x: f64, y: f64) {
+    fn move_pointer(&mut self, id: i32, buttons: u16, x: f64, y: f64, timestamp: f64) {
         let position = (x, y);
         if !self.pointer_locked {
             // Track hover as well as drags so shots can aim at the cursor.
@@ -342,9 +344,11 @@ impl Input {
         }
         if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
             if buttons & 1 == 0 {
-                self.sculpt_events.push(SculptEvent::Release(position));
+                self.sculpt_events
+                    .push(SculptEvent::Release(position, Some(timestamp)));
             } else {
-                self.sculpt_events.push(SculptEvent::Move(position));
+                self.sculpt_events
+                    .push(SculptEvent::Move(position, timestamp));
             }
         }
         // A chorded mouse release can arrive as pointermove.
@@ -397,7 +401,8 @@ impl Input {
     fn release_pointer(&mut self, pointer: &PointerEvent) {
         if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
             let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
-            self.sculpt_events.push(SculptEvent::Release(position));
+            self.sculpt_events
+                .push(SculptEvent::Release(position, Some(pointer.time_stamp())));
             self.last_position = position;
             self.cursor = Some(position);
         } else if matches!(self.gesture, Some(PointerGesture::TapOrSwivel { .. }))
@@ -461,7 +466,7 @@ impl Input {
     pub fn cancel_pointer(&mut self) {
         if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
             self.sculpt_events
-                .push(SculptEvent::Release(self.last_position));
+                .push(SculptEvent::Release(self.last_position, None));
         }
         self.end_pointer();
         self.drag = None;
@@ -730,6 +735,7 @@ pub fn install(
                         sample.buttons(),
                         f64::from(sample.client_x()),
                         f64::from(sample.client_y()),
+                        sample.time_stamp(),
                     );
                 }
             }
@@ -738,6 +744,7 @@ pub fn install(
                 pointer.buttons(),
                 pointer.client_x() as f64,
                 pointer.client_y() as f64,
+                pointer.time_stamp(),
             );
         }) as Box<dyn FnMut(web_sys::Event)>);
         canvas

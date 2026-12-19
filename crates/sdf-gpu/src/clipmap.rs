@@ -783,6 +783,7 @@ pub struct ClipmapRenderer {
     bake_layout: wgpu::BindGroupLayout,
     bake_bind_groups: Vec<wgpu::BindGroup>,
     trace_bind_group: wgpu::BindGroup,
+    sculpt_volume: Option<crate::sculpt_volume::SculptVolume>,
     bake_params: Vec<wgpu::Buffer>,
     trace_params: wgpu::Buffer,
     pipe_field: crate::dense::CutPipeField,
@@ -1670,6 +1671,7 @@ impl ClipmapRenderer {
             bake_layout: bake_layout.clone(),
             bake_bind_groups,
             trace_bind_group,
+            sculpt_volume: None,
             bake_params,
             trace_params,
             pipe_field,
@@ -2218,6 +2220,106 @@ impl ClipmapRenderer {
         }
     }
 
+    /// Warm the opt-in GPU capture and presentation paths before a sculpt gesture.
+    pub fn prepare_sculpt_volume(&mut self) {
+        if self.sculpt_volume.is_some() {
+            return;
+        }
+        let volume = crate::sculpt_volume::SculptVolume::new(&self.device);
+        volume
+            .presentation_pipeline
+            .set(self.create_sculpt_trace_pipeline(&volume, true))
+            .ok();
+        self.stats.persistent_bytes += crate::sculpt_volume::TEXTURE_BYTES + volume.params.size();
+        self.sculpt_volume = Some(volume);
+    }
+
+    /// Capture the full stable, published scene once. A gesture can then set
+    /// its analytic warp without rebuilding the scene or resampling the volume.
+    pub fn begin_sculpt_volume(&mut self, centre: Vec3, radius: f64) -> bool {
+        self.clear_sculpt_volume();
+        if !centre.is_finite() || !(radius.is_finite() && radius > 0.0) {
+            return false;
+        }
+        let half_extent = crate::sculpt_volume::Capture::half_extent(radius);
+        if !(half_extent as f32).is_finite() || half_extent as f32 <= 0.0 {
+            return false;
+        }
+        let Some(revision) = self.published_revision_ref() else {
+            return false;
+        };
+        let corpus = if let Some(bake) = self
+            .stream_bake
+            .as_ref()
+            .filter(|bake| Arc::ptr_eq(&bake.revision_identity, &revision))
+        {
+            hit_material::build_full(&self.device, &revision.list, &bake.corpus)
+        } else {
+            EditCorpus::pack(&revision.list)
+                .and_then(|corpus| hit_material::build_full(&self.device, &revision.list, &corpus))
+        };
+        let Ok(corpus) = corpus else {
+            return false;
+        };
+        self.prepare_sculpt_volume();
+        let scene_bindings = self.create_trace_bind_group_with(&corpus);
+        self.stats.persistent_bytes += corpus.size();
+        self.sculpt_volume
+            .as_mut()
+            .expect("prepared sculpt volume")
+            .capture(
+                &self.device,
+                &self.queue,
+                crate::sculpt_volume::Capture {
+                    has_materials: revision.list.has_explicit_materials(),
+                    revision,
+                    centre,
+                    half_extent,
+                    warp: None,
+                    corpus,
+                    scene_bindings,
+                },
+                self.hit_material_sampling,
+            );
+        true
+    }
+
+    /// Set only the inverse map. The immutable captured field stays resident.
+    pub fn set_sculpt_volume_warp(&mut self, warp: Option<sdf_core::Warp>) {
+        if let Some(capture) = self
+            .sculpt_volume
+            .as_mut()
+            .and_then(|volume| volume.capture.as_mut())
+        {
+            capture.warp = warp.filter(|warp| capture.accepts(*warp));
+        }
+    }
+
+    /// Whether a nonempty preview still refers to the published scene.
+    pub fn sculpt_volume_active(&self) -> bool {
+        self.sculpt_volume
+            .as_ref()
+            .and_then(|volume| volume.capture.as_ref())
+            .is_some_and(|capture| {
+                capture.warp.is_some()
+                    && self
+                        .published_revision()
+                        .is_some_and(|revision| Arc::ptr_eq(revision, &capture.revision))
+            })
+    }
+
+    /// End the gesture and release its revision corpus, keeping the warmed
+    /// pipelines and reusable volume for the next press.
+    pub fn clear_sculpt_volume(&mut self) {
+        if let Some(capture) = self
+            .sculpt_volume
+            .as_mut()
+            .and_then(|volume| volume.capture.take())
+        {
+            self.stats.persistent_bytes -= capture.corpus.size();
+        }
+    }
+
     /// Number of the revision the published stack bakes against.
     pub fn revision_number(&self) -> u64 {
         self.stream
@@ -2428,6 +2530,10 @@ impl ClipmapRenderer {
             self.presentation_pipeline.take();
             self.actor_presentation_pipeline.take();
             self.trace_pipeline.take();
+            if let Some(volume) = self.sculpt_volume.as_mut() {
+                volume.trace_pipeline.take();
+                volume.presentation_pipeline.take();
+            }
             self.lod_fade = Some(Mutex::new(LodFade {
                 remaining: HashMap::new(),
                 packed: vec![0; self.stats.atlas_capacity.div_ceil(8)],
@@ -4591,6 +4697,9 @@ impl ClipmapRenderer {
             .publish()
             .map_err(|error| format!("clipmap publish: {error}"))?;
         let core_ms = core_started.elapsed().as_secs_f64() * 1000.0;
+        if published.edited {
+            self.clear_sculpt_volume();
+        }
         if let Some(hit_materials) = hit_materials.filter(|_| published.edited) {
             let size = hit_materials.size();
             self.stats.persistent_bytes =
@@ -4938,6 +5047,20 @@ impl ClipmapRenderer {
         self.stats.materials = true;
         self.stats.persistent_bytes += bytes;
         self.trace_bind_group = self.create_trace_bind_group();
+        if let Some(capture) = self
+            .sculpt_volume
+            .as_ref()
+            .and_then(|volume| volume.capture.as_ref())
+        {
+            let bindings = self.create_trace_bind_group_with(&capture.corpus);
+            self.sculpt_volume
+                .as_mut()
+                .unwrap()
+                .capture
+                .as_mut()
+                .unwrap()
+                .scene_bindings = bindings;
+        }
         let mut groups = Vec::with_capacity(self.bake_params.len());
         for index in 0..self.bake_params.len() {
             groups.push(self.create_bake_bind_group(
@@ -4954,6 +5077,10 @@ impl ClipmapRenderer {
 
     /// Rebuild trace bindings from the renderer's owned resources.
     fn create_trace_bind_group(&self) -> wgpu::BindGroup {
+        self.create_trace_bind_group_with(&self.hit_materials)
+    }
+
+    fn create_trace_bind_group_with(&self, hit_materials: &wgpu::Buffer) -> wgpu::BindGroup {
         let maps_view = self
             ._maps
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -5051,7 +5178,7 @@ impl ClipmapRenderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: hit_material::BINDING,
-                    resource: self.hit_materials.as_entire_binding(),
+                    resource: hit_materials.as_entire_binding(),
                 },
             ],
         })
@@ -5806,6 +5933,7 @@ impl ClipmapRenderer {
                 self.macro_occupancy,
                 self.hit_material_sampling,
                 &constants,
+                None,
             )
         })
     }
@@ -5942,6 +6070,7 @@ impl ClipmapRenderer {
                 self.macro_occupancy,
                 self.hit_material_sampling,
                 &constants,
+                None,
             )
         });
         self.render_inner(camera, settings, debug, pipeline, options)
@@ -5989,6 +6118,7 @@ impl ClipmapRenderer {
             self.macro_occupancy,
             self.hit_material_sampling,
             &constants,
+            None,
         );
         self.render_inner(
             camera,
@@ -6011,6 +6141,29 @@ impl ClipmapRenderer {
         })
     }
 
+    fn create_sculpt_trace_pipeline(
+        &self,
+        volume: &crate::sculpt_volume::SculptVolume,
+        presentation: bool,
+    ) -> wgpu::ComputePipeline {
+        let fade = f64::from(u8::from(self.lod_fade.is_some()));
+        let mut constants = vec![
+            ("PRESENTATION_ONLY", f64::from(u8::from(presentation))),
+            ("ENABLE_LOD_FADE", fade),
+        ];
+        constants.extend(self.pinned_constants());
+        Self::create_trace_pipeline(
+            &self.device,
+            &self.trace_layout,
+            "sdf-sculpt-preview-trace",
+            self.atlas_side,
+            self.macro_occupancy,
+            self.hit_material_sampling,
+            &constants,
+            Some(&volume.trace_layout),
+        )
+    }
+
     fn create_trace_pipeline(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -6019,6 +6172,7 @@ impl ClipmapRenderer {
         macro_occupancy: bool,
         hit_material_sampling: bool,
         constants: &[(&str, f64)],
+        sculpt_layout: Option<&wgpu::BindGroupLayout>,
     ) -> wgpu::ComputePipeline {
         let mut constants = constants.to_vec();
         let bricks = atlas_side / 8;
@@ -6030,14 +6184,16 @@ impl ClipmapRenderer {
         if macro_occupancy {
             constants.push(("MACRO_OCCUPANCY", 1.0));
         }
-        let source = trace_shader_source(hit_material_sampling);
+        let source = trace_shader_source(hit_material_sampling, sculpt_layout.is_some());
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
             source: wgpu::ShaderSource::Wgsl(source.into()),
         });
+        let mut layouts = vec![layout];
+        layouts.extend(sculpt_layout);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
-            bind_group_layouts: &[layout],
+            bind_group_layouts: &layouts,
             push_constant_ranges: &[],
         });
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -6071,6 +6227,19 @@ impl ClipmapRenderer {
             .presentation_extent
             .unwrap_or((self.width, self.height));
         let focus = self.plan.clipmap.focus();
+        let active_volume = self.sculpt_volume.as_ref().filter(|_| {
+            options.actors.is_empty()
+                && options.pipe.is_none()
+                && !options.unblended_capture
+                && self.sculpt_volume_active()
+        });
+        if let Some(volume) = active_volume {
+            let capture = volume.capture.as_ref().expect("active sculpt capture");
+            let params =
+                crate::sculpt_volume::Params::new(capture, focus, self.hit_material_sampling);
+            self.queue
+                .write_buffer(&volume.params, 0, bytemuck::bytes_of(&params));
+        }
         let eye = camera.eye - focus;
         let target = camera.target - focus;
         let forward = (target - eye).normalize_or_zero();
@@ -6241,8 +6410,29 @@ impl ClipmapRenderer {
                 label: Some("sdf-clipmap-trace-pass"),
                 timestamp_writes,
             });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.trace_bind_group, &[]);
+            if let Some(volume) = active_volume {
+                let presentation = options.presentation_extent.is_some();
+                let pipeline = if presentation {
+                    &volume.presentation_pipeline
+                } else {
+                    &volume.trace_pipeline
+                }
+                .get_or_init(|| self.create_sculpt_trace_pipeline(volume, presentation));
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(
+                    0,
+                    &volume
+                        .capture
+                        .as_ref()
+                        .expect("active sculpt capture")
+                        .scene_bindings,
+                    &[],
+                );
+                pass.set_bind_group(1, &volume.bindings, &[]);
+            } else {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.trace_bind_group, &[]);
+            }
             pass.dispatch_workgroups(
                 trace_width.div_ceil(TRACE_WORKGROUP.0),
                 trace_height.div_ceil(TRACE_WORKGROUP.1),
@@ -6636,7 +6826,7 @@ fn create_material_atlas(
     (a, a_view, b, b_view)
 }
 
-fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(super) fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -6649,7 +6839,7 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+pub(super) fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -6682,7 +6872,7 @@ fn storage_texture_entry_2d(
     }
 }
 
-fn storage_texture_entry_3d(
+pub(super) fn storage_texture_entry_3d(
     binding: u32,
     format: wgpu::TextureFormat,
 ) -> wgpu::BindGroupLayoutEntry {
@@ -6698,7 +6888,10 @@ fn storage_texture_entry_3d(
     }
 }
 
-fn sampled_texture_entry_3d(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
+pub(super) fn sampled_texture_entry_3d(
+    binding: u32,
+    filterable: bool,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -6743,7 +6936,7 @@ fn bake_shader_source() -> String {
     crate::sampled_field_shader(source, &["constants", "pruned_consts"])
 }
 
-fn trace_shader_source(hit_material_sampling: bool) -> String {
+fn trace_shader_source(hit_material_sampling: bool, sculpt_volume: bool) -> String {
     let trace_source = concat!(
         include_str!("material.wgsl"),
         "\n",
@@ -6751,19 +6944,23 @@ fn trace_shader_source(hit_material_sampling: bool) -> String {
         "\n",
         include_str!("clipmap_trace.wgsl"),
     );
+    if sculpt_volume {
+        let source = format!(
+            "{trace_source}\n{}\n{}",
+            include_str!("sculpt_volume_params.wgsl"),
+            include_str!("sculpt_volume_trace.wgsl")
+        );
+        return hit_material::append_shader(&source);
+    }
+    let trace_source = format!("{trace_source}\n
+        fn ordinary_hit_material_enabled() -> bool {{ return hit_material_enabled(); }}
+        fn sculpt_requires_material(hit: Hit) -> bool {{ return false; }}
+        fn sculpt_material_point(hit: Hit) -> vec3<f32> {{ return hit.p + params.focus.xyz; }}
+        fn trace_sculpt_preview(ro: vec3<f32>, rd: vec3<f32>, limit: f32, counters: ptr<function, vec4<u32>>) -> Hit {{
+            return trace_scene_range(ro, rd, 0.0, limit, counters);
+        }}");
     if hit_material_sampling {
-        crate::sampled_field_shader(
-            &format!(
-                "{trace_source}\n{}\n{}\n{}\n{}\n{}\n{}",
-                include_str!("fbm_terrain.wgsl"),
-                include_str!("tape_range.wgsl"),
-                include_str!("material_fold.wgsl"),
-                include_str!("hit_material.wgsl"),
-                include_str!("deform.wgsl"),
-                include_str!("sampled_field.wgsl").replace("FIELD_DATA", "hit_constants"),
-            ),
-            &[],
-        )
+        hit_material::append_shader(&trace_source)
     } else {
         format!(
             "{trace_source}\n
@@ -6824,7 +7021,10 @@ mod deform_shader_tests {
     fn deformation_bake_and_hit_material_shaders_validate() {
         for (name, source) in [
             ("bake", super::bake_shader_source()),
-            ("hit", super::trace_shader_source(true)),
+            ("hit", super::trace_shader_source(true, false)),
+            ("trace", super::trace_shader_source(false, false)),
+            ("sculpt trace", super::trace_shader_source(true, true)),
+            ("sculpt capture", crate::sculpt_volume::bake_shader_source()),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|error| panic!("{name} WGSL: {}", error.emit_to_string(&source)));

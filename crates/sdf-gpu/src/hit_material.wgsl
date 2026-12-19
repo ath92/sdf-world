@@ -55,7 +55,7 @@ fn hit_edit_is_dominated(record: u32, op: u32, k: f32, acc: f32, p: vec3<f32>) -
     return distance > max(lower_limit, 0.0) + slack;
 }
 
-fn evaluate_hit_material(p: vec3<f32>, voxel: f32) -> SurfaceMaterial {
+fn evaluate_hit_state(p: vec3<f32>, voxel: f32) -> MaterialSample {
     asset_sample_spacing = voxel;
     var state = MaterialSample(1e30, empty_material());
     var mapped = DeformPoint(0u, p);
@@ -81,6 +81,10 @@ fn evaluate_hit_material(p: vec3<f32>, voxel: f32) -> SurfaceMaterial {
         }
         state = fold_material_distance(state, distance, op, k, hit_materials[record + 5u]);
     }
-    let m = state.material;
+    return state;
+}
+
+fn evaluate_hit_material(p: vec3<f32>, voxel: f32) -> SurfaceMaterial {
+    let m = evaluate_hit_state(p, voxel).material;
     return SurfaceMaterial(m.coverage, m.albedo, m.metalness, m.roughness, m.opacity);
 }

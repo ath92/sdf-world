@@ -28,7 +28,28 @@ pub(crate) fn build(
     }) else {
         return Ok(empty(device));
     };
-    let count = last + 1;
+    build_count(device, list, corpus, last + 1)
+}
+
+/// The complete ordered scene, including operands after the last material.
+pub(crate) fn build_full(
+    device: &wgpu::Device,
+    list: &EditList,
+    corpus: &EditCorpus,
+) -> Result<wgpu::Buffer, String> {
+    build_count(device, list, corpus, list.len())
+}
+
+fn build_count(
+    device: &wgpu::Device,
+    list: &EditList,
+    corpus: &EditCorpus,
+    count: usize,
+) -> Result<wgpu::Buffer, String> {
+    if count == 0 {
+        return Ok(empty(device));
+    }
+    let last = count - 1;
     let last_info = corpus.info[last];
     let instrs = &corpus.instrs[..(last_info.instr_offset + last_info.instr_count) as usize * 2];
     let constants = if corpus.info[..count]
@@ -91,4 +112,20 @@ fn upload(device: &wgpu::Device, words: &[u32]) -> wgpu::Buffer {
         contents: bytemuck::cast_slice(words),
         usage: wgpu::BufferUsages::STORAGE,
     })
+}
+
+/// Shared ordered tape, deformation, and material evaluator for tracing and capture.
+pub(crate) fn append_shader(source: &str) -> String {
+    crate::sampled_field_shader(
+        &format!(
+            "{source}\n{}\n{}\n{}\n{}\n{}\n{}",
+            include_str!("fbm_terrain.wgsl"),
+            include_str!("tape_range.wgsl"),
+            include_str!("material_fold.wgsl"),
+            include_str!("hit_material.wgsl"),
+            include_str!("deform.wgsl"),
+            include_str!("sampled_field.wgsl").replace("FIELD_DATA", "hit_constants"),
+        ),
+        &[],
+    )
 }

@@ -468,11 +468,22 @@ struct ActiveDeformation {
     up: Vec3,
     press: (f64, f64),
     target: (f64, f64),
+    target_timestamp: Option<f64>,
     released: bool,
+    volume_preview: bool,
     last_warp: Option<Warp>,
     last_preview: Option<(u64, Instant)>,
     pacing: PreviewPacing,
     stroke: DeformationStroke,
+}
+
+/// One captured volume can outlive its gesture until the authored revision is
+/// published. The uniform warp is independent of the session's applied warp.
+#[derive(Default)]
+struct SculptVolumePreview {
+    displayed_warp: Option<Warp>,
+    update_id: u64,
+    commit_revision: Option<u64>,
 }
 
 impl ActiveDeformation {
@@ -603,6 +614,9 @@ struct App {
     /// climbing its own dabs. The next press captures a fresh snapshot.
     sculpt_dab_base: Option<(Node, f64)>,
     sculpt_deformation: Option<ActiveDeformation>,
+    sculpt_volume_enabled: bool,
+    sculpt_volume: Option<SculptVolumePreview>,
+    sculpt_volume_sequence: u64,
     /// Drop pointer samples while a deformation preview is in flight and,
     /// outside a fine-region hold, while its fine refill is pending. A release
     /// commit always bypasses this throttle.
@@ -769,6 +783,10 @@ impl App {
             sculpt_last_stamp: None,
             sculpt_dab_base: None,
             sculpt_deformation: None,
+            sculpt_volume_enabled: input::query_param("sculpt_preview").as_deref()
+                == Some("volume"),
+            sculpt_volume: None,
+            sculpt_volume_sequence: 0,
             deform_preview_throttle: input::query_param("perf_deform_preview_throttle").as_deref()
                 != Some("0"),
             hold_l0_until_release: input::query_param("perf_hold_l0_until_release").as_deref()
@@ -1573,6 +1591,7 @@ impl App {
     }
 
     fn present_scene(&mut self, frame_started: Instant, output: ViewOutput) -> bool {
+        self.retire_sculpt_volume();
         let Some(renderer) = self.renderer.as_ref() else {
             return true;
         };
@@ -1630,6 +1649,9 @@ impl App {
                     CutPipe::from_camera_with_up(&camera, self.player.is_some(), self.camera.up()),
                 )
             });
+        let volume_render_supported = shot_spheres.is_none()
+            && actors.as_ref().is_none_or(|a| a.spheres().is_empty())
+            && pipe.is_none();
         let result = if let Some(spheres) = shot_spheres {
             renderer.render_presentation_with_actors(
                 &camera, &settings, self.debug, trace_size, spheres, pipe,
@@ -1695,6 +1717,18 @@ impl App {
                     &[
                         ("frame", frame as f64),
                         ("revision", renderer.revision_number() as f64),
+                        (
+                            "previewId",
+                            self.sculpt_volume.as_ref().map_or(0.0, |preview| {
+                                if preview.displayed_warp.is_none()
+                                    || (volume_render_supported && renderer.sculpt_volume_active())
+                                {
+                                    preview.update_id as f64
+                                } else {
+                                    0.0
+                                }
+                            }),
+                        ),
                     ],
                 );
                 perf.camera_coverage(end, frame, &camera, output.aspect, renderer);
@@ -1846,6 +1880,14 @@ impl App {
         }
         if tool != self.edit_tool {
             self.next_spray = None;
+            if let Some(active) = self
+                .sculpt_deformation
+                .as_mut()
+                .filter(|a| a.volume_preview)
+            {
+                active.released = true;
+                self.input.borrow_mut().cancel_pointer();
+            }
         }
         self.edit_tool = tool;
         self.input
@@ -1909,6 +1951,75 @@ impl App {
         }
     }
 
+    fn clear_sculpt_volume(&mut self) {
+        if self.sculpt_volume.take().is_some() {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.clear_sculpt_volume();
+            }
+        }
+    }
+
+    /// Once the real deformation is on the published stack it replaces the
+    /// captured volume for the next render, even if an undo has already queued.
+    fn retire_sculpt_volume(&mut self) {
+        if let Some(revision) = self.sculpt_volume.as_ref().and_then(|p| p.commit_revision) {
+            if self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.revision_number() >= revision)
+            {
+                self.clear_sculpt_volume();
+            }
+        }
+    }
+
+    fn update_sculpt_volume_warp(&mut self, warp: Option<Warp>, timestamp: Option<f64>) -> bool {
+        let preview = self
+            .sculpt_volume
+            .as_mut()
+            .expect("the volume was captured");
+        if warp == preview.displayed_warp {
+            return true;
+        }
+        let started = self.perf.as_ref().map(Perf::now);
+        let renderer = self
+            .renderer
+            .as_mut()
+            .expect("the volume renderer was checked");
+        renderer.set_sculpt_volume_warp(warp);
+        let accepted = warp.is_none() || renderer.sculpt_volume_active();
+        self.sculpt_volume_sequence += 1;
+        if accepted {
+            preview.displayed_warp = warp;
+            preview.update_id = self.sculpt_volume_sequence;
+        }
+        if let (Some(perf), Some(start)) = (&self.perf, started) {
+            perf.span(
+                "sculpt-volume-preview",
+                start,
+                perf.now(),
+                &[
+                    ("previewId", self.sculpt_volume_sequence as f64),
+                    ("inputStart", timestamp.unwrap_or(-1.0)),
+                    ("warped", f64::from(warp.is_some())),
+                    ("accepted", f64::from(accepted)),
+                ],
+            );
+        }
+        accepted
+    }
+
+    fn has_active_deformation(&self) -> bool {
+        self.sculpt_deformation.as_ref().is_some_and(|active| {
+            active.last_warp.is_some()
+                || (active.volume_preview
+                    && self
+                        .sculpt_volume
+                        .as_ref()
+                        .is_some_and(|p| p.displayed_warp.is_some()))
+        })
+    }
+
     /// Record each freshly queued sculpt dab as its own undo step and clear
     /// the redo stack, as a new edit does in the world viewer.
     fn record_sculpt_dabs(&mut self, handles: &[EditHandle]) {
@@ -1923,6 +2034,14 @@ impl App {
 
     fn finish_sculpt_stroke(&mut self) {
         if let Some(active) = self.sculpt_deformation.take() {
+            if active.volume_preview
+                && self
+                    .sculpt_volume
+                    .as_ref()
+                    .is_some_and(|p| p.commit_revision.is_none())
+            {
+                self.clear_sculpt_volume();
+            }
             if active.last_warp.is_some() {
                 self.sculpt_redo.clear();
                 self.sculpt_strokes
@@ -2022,10 +2141,11 @@ impl App {
     }
 
     /// Capture the picked surface and screen-facing plane at pointer press.
-    fn start_deformation(&mut self, tool: EditTool, x: f64, y: f64) -> bool {
+    fn start_deformation(&mut self, tool: EditTool, press: input::BrushPress) -> bool {
         let Some(session) = self.session.as_ref() else {
             return false;
         };
+        let (x, y) = press.position;
         let view = self.sculpt_view();
         let Some(ray) = self.pick_ray_for(&view, x, y) else {
             return false;
@@ -2063,6 +2183,53 @@ impl App {
         let before = session
             .deformation()
             .with_lattice_scale(self.lattice_scale());
+        let number = revision.number;
+        let stable = self.sculpt_volume.is_none()
+            && session.number() == number
+            && self
+                .renderer
+                .as_ref()
+                .and_then(ClipmapRenderer::stream)
+                .is_some_and(|stream| {
+                    stream.queued_revisions() == 0
+                        && stream
+                            .published_revision()
+                            .is_some_and(|published| published.number == number)
+                        && stream
+                            .pending_revision()
+                            .is_none_or(|pending| pending.number == number)
+                });
+        let radius = self.brush_radius();
+        let radius_px = self.brush_radius_px(centre).max(0.5);
+        let volume_preview = if self.sculpt_volume_enabled {
+            let started = self.perf.as_ref().map(Perf::now);
+            let accepted = stable
+                && self.actors.is_none()
+                && self.shooter.is_empty()
+                && self
+                    .renderer
+                    .as_mut()
+                    .is_some_and(|renderer| renderer.begin_sculpt_volume(centre, radius));
+            if accepted {
+                self.sculpt_volume = Some(SculptVolumePreview::default());
+            }
+            if let (Some(perf), Some(start)) = (&self.perf, started) {
+                perf.span(
+                    "sculpt-volume-begin",
+                    start,
+                    perf.now(),
+                    &[
+                        ("revision", number as f64),
+                        ("accepted", f64::from(accepted)),
+                        ("stable", f64::from(stable)),
+                        ("inputStart", press.timestamp),
+                    ],
+                );
+            }
+            accepted
+        } else {
+            false
+        };
         self.sculpt_deformation = Some(ActiveDeformation {
             tool,
             centre,
@@ -2071,14 +2238,16 @@ impl App {
             } else {
                 -ray.dir
             },
-            radius: self.brush_radius(),
-            radius_px: self.brush_radius_px(centre).max(0.5),
+            radius,
+            radius_px,
             strength: self.deformation_strength,
             right,
             up,
             press: (x, y),
             target: (x, y),
+            target_timestamp: Some(press.timestamp),
             released: false,
+            volume_preview,
             last_warp: None,
             last_preview: None,
             pacing: PreviewPacing::default(),
@@ -2088,7 +2257,7 @@ impl App {
             },
         });
         self.status = format!("{} · r {:.2} m", tool.label(), self.brush_radius());
-        self.set_fine_region_hold(self.hold_l0_until_release);
+        self.set_fine_region_hold(!volume_preview && self.hold_l0_until_release);
         true
     }
 
@@ -2107,6 +2276,29 @@ impl App {
         };
         let warp = active.warp();
         let commit = active.released;
+        let volume_preview = active.volume_preview;
+        let timestamp = active.target_timestamp;
+        if volume_preview && !commit {
+            let preview = self
+                .sculpt_volume
+                .as_ref()
+                .expect("the volume was captured");
+            if warp != preview.displayed_warp && !self.gpu.can_present() {
+                return false;
+            }
+            if self.update_sculpt_volume_warp(warp, timestamp) {
+                return true;
+            }
+            // If the renderer rejects a warp unexpectedly, fall back on the
+            // same press snapshot. No live volume updates have changed it.
+            self.clear_sculpt_volume();
+            self.sculpt_deformation
+                .as_mut()
+                .expect("the drag was checked")
+                .volume_preview = false;
+            self.set_fine_region_hold(self.hold_l0_until_release);
+            return self.preview_deformation();
+        }
         if warp.is_none() && active.last_warp.is_none() {
             return true;
         }
@@ -2197,6 +2389,16 @@ impl App {
         if queued && !commit {
             active.last_preview = Some((revision_number, Instant::now()));
         }
+        if queued && volume_preview {
+            if self.update_sculpt_volume_warp(warp, timestamp) {
+                self.sculpt_volume
+                    .as_mut()
+                    .expect("the volume was captured")
+                    .commit_revision = Some(revision_number);
+            } else {
+                self.clear_sculpt_volume();
+            }
+        }
         queued
     }
 
@@ -2204,6 +2406,7 @@ impl App {
     /// recent target; additive/subtractive gestures place sphere dabs from the
     /// live cursor, like the world brush.
     fn paint_sculpt(&mut self, frame: &input::FrameInput, now: Instant) -> bool {
+        self.retire_sculpt_volume();
         self.sculpt_events
             .extend(frame.sculpt_events.iter().copied());
         if self.session.is_none() {
@@ -2215,9 +2418,13 @@ impl App {
             if let Some(active) = self.sculpt_deformation.as_mut() {
                 while !active.released {
                     match self.sculpt_events.front().copied() {
-                        Some(SculptEvent::Move(target)) => active.target = target,
-                        Some(SculptEvent::Release(target)) => {
+                        Some(SculptEvent::Move(target, timestamp)) => {
                             active.target = target;
+                            active.target_timestamp = Some(timestamp);
+                        }
+                        Some(SculptEvent::Release(target, timestamp)) => {
+                            active.target = target;
+                            active.target_timestamp = timestamp.or(active.target_timestamp);
                             active.released = true;
                         }
                         _ => break,
@@ -2256,7 +2463,7 @@ impl App {
                     self.sculpt_events.pop_front();
                     self.finish_sculpt_stroke();
                     self.sculpt_stroke = if tool.is_deformation() {
-                        self.start_deformation(tool, press.position.0, press.position.1)
+                        self.start_deformation(tool, press)
                     } else {
                         self.start_sculpt_dab(
                             press.position.0,
@@ -2268,10 +2475,10 @@ impl App {
                     };
                     owns_pointer |= self.sculpt_stroke;
                 }
-                Some(SculptEvent::Move(_)) => {
+                Some(SculptEvent::Move(..)) => {
                     self.sculpt_events.pop_front();
                 }
-                Some(SculptEvent::Release(_)) => {
+                Some(SculptEvent::Release(..)) => {
                     self.sculpt_events.pop_front();
                     if self.sculpt_stroke {
                         self.finish_sculpt_stroke();
@@ -3004,6 +3211,7 @@ impl App {
         self.sculpt_last_stamp = None;
         self.sculpt_dab_base = None;
         self.sculpt_deformation = None;
+        self.clear_sculpt_volume();
         self.set_fine_region_hold(false);
         self.sculpt_events.clear();
         self.sculpt_history_actions.clear();
@@ -3027,6 +3235,7 @@ impl App {
         self.sculpt_last_stamp = None;
         self.sculpt_dab_base = None;
         self.sculpt_deformation = None;
+        self.clear_sculpt_volume();
         self.set_fine_region_hold(false);
         self.sculpt_events.clear();
         self.sculpt_history_actions.clear();
@@ -3293,6 +3502,9 @@ impl App {
             stream.set_prefer_edits_on_published_stack(
                 input::query_param("perf_edit_priority").as_deref() != Some("0"),
             );
+        }
+        if sculpt && streaming && self.sculpt_volume_enabled {
+            renderer.prepare_sculpt_volume();
         }
 
         // A streaming clipmap owns a revision pipeline; the edit session is
@@ -3628,10 +3840,7 @@ impl App {
             .sculpt_smoothness_value
             .set_inner_text(&format!("{smoothness:.0}%"));
         let undo_available = if self.is_sculpt() {
-            self.sculpt_deformation
-                .as_ref()
-                .is_some_and(|active| active.last_warp.is_some())
-                || !self.sculpt_strokes.is_empty()
+            self.has_active_deformation() || !self.sculpt_strokes.is_empty()
         } else {
             !self.pending_stamps.is_empty()
                 || self
@@ -3646,12 +3855,7 @@ impl App {
         set_global(
             "__sdfStrokes",
             &JsValue::from_f64(
-                (self.sculpt_strokes.len()
-                    + usize::from(
-                        self.sculpt_deformation
-                            .as_ref()
-                            .is_some_and(|active| active.last_warp.is_some()),
-                    )) as f64,
+                (self.sculpt_strokes.len() + usize::from(self.has_active_deformation())) as f64,
             ),
         );
         set_global(

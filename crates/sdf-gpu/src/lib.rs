@@ -20,6 +20,7 @@ pub(crate) mod edit_bake;
 mod gpu_timers;
 mod hit_material;
 mod material;
+mod sculpt_volume;
 pub use brickmap::{
     BakeSource, BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, BrickmapStats, RebakeStats,
     TraceCounters,

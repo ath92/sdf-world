@@ -7,7 +7,7 @@
 //   node scripts/sculpt_preview_bench.mjs --read /tmp/portrait.json
 //
 // One 270° arc, ramping to the requested fraction of the projected brush
-// radius over its first fifth. Only count distinct revisions actually submitted
+// radius over its first fifth. Only count distinct previews actually submitted
 // between first movement and release. Submission excludes GPU and display latency.
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -15,7 +15,7 @@ import { parseArgs } from 'node:util';
 
 const flags = [
   'read', 'out', 'url', 'scene', 'port', 'width', 'height', 'size', 'strength',
-  'pull-percent', 'moves', 'move-ms', 'prior',
+  'pull-percent', 'moves', 'move-ms', 'prior', 'press-ms',
 ];
 const { values: args } = parseArgs({
   options: {
@@ -34,6 +34,7 @@ if (args.help) {
   --pull-percent N   Arc radius as percentage of brush radius (75)
   --moves N          Target number of moves (120)
   --move-ms N        Target time between moves (17 ms)
+  --press-ms N       Pause between press and movement (100 ms)
   --prior N          Alternating 10 px Grabs before measurement (0)
   --out PATH         Save raw perf trace
   --read PATH        Summarize a saved trace without launching a test`);
@@ -71,25 +72,59 @@ function summarize(trace) {
   const commit = samples.find(s => s.kind === 'edit-enqueue' && s.accepted && s.start >= release[2]);
   assert(commit && samples.some(s => s.kind === 'present-submit' && s.revision === commit.revision),
     'No submitted commit after release');
+  const volume = new URL(url).searchParams.get('sculpt_preview') === 'volume';
+  const liveEnqueues = samples.filter(s => s.kind === 'edit-enqueue' && s.start < release[2]);
+  const commits = samples.filter(s => s.kind === 'edit-enqueue' && s.accepted && s.start >= release[2]);
+  if (volume) {
+    const captures = samples.filter(s => s.kind === 'sculpt-volume-begin');
+    assert(captures.length === 1 && captures[0].accepted,
+      'Expected one captured volume for the measured Grab; adaptive fallback is not a volume measurement');
+    assert.equal(liveEnqueues.length, 0, 'Volume preview must not enqueue live edits');
+    assert.equal(commits.length, 1, 'Volume preview must enqueue exactly one accepted commit');
+    assert(!samples.some(s => s.kind === 'sculpt-volume-preview' && s.accepted === 0),
+      'Volume rejected a warp during the measured stroke');
+    assert(samples.some(s => s.kind === 'present-submit' && s.revision === commit.revision && !s.previewId),
+      'Volume must retire when the authored commit is presented');
+  }
   const motion = samples.filter(s => s.start >= start && s.end < end);
   const of = kind => motion.filter(s => s.kind === kind);
   const presents = of('present-submit');
-  // A published revision can be skipped under GPU backpressure. edit-to-submit
-  // can credit several edits to one frame, so match the actual frame revision.
+  // Match each actual frame to its preview update or adaptive revision, even
+  // when backpressure skipped an intermediate update or publication.
   const accepted = new Set(of('edit-enqueue').filter(s => s.accepted).map(s => s.revision));
-  const changes = presents.filter(s => accepted.delete(s.revision)).map(s => s.end);
-  assert(changes.length, 'No changed revision submitted during movement');
+  const updates = new Map(of('sculpt-volume-preview').map(s => [s.previewId, s]));
+  const firstVolumeSubmissions = [];
+  const seen = new Set();
+  const changedPresents = volume ? presents.filter(s => {
+    const update = updates.get(s.previewId);
+    if (!update || seen.has(s.previewId)) return false;
+    seen.add(s.previewId);
+    firstVolumeSubmissions.push({ update, present: s });
+    return true;
+  }) : presents.filter(s => accepted.delete(s.revision));
+  const changes = changedPresents.map(s => s.end);
+  assert(changes.length, 'No changed preview submitted during movement');
   const intervals = gaps(changes);
   const hz = n => round(n * 1000 / (end - start));
   const tasks = longTasks?.filter(t => t.start < end && t.start + t.duration > start);
   const delivered = moves.map(([, timestamp, handler]) => handler - timestamp);
   const submitted = of('edit-to-submit').filter(s => s.revision === s.submittedRevision);
+  const updateLatencies = firstVolumeSubmissions.map(({ update, present }) => present.end - update.start);
+  const inputLatencies = firstVolumeSubmissions
+    .filter(({ update }) => update.inputStart >= 0 && update.inputStart <= update.start)
+    .map(({ update, present }) => present.end - update.inputStart);
   return {
-    scene, radius, radiusPx: r, url, motionMs: round(end - start), strokes: status.strokes,
+    scene, radius, radiusPx: r, url, previewMode: volume ? 'volume' : 'adaptive',
+    motionMs: round(end - start), strokes: status.strokes,
     moves: moves.length, inputDeliveryP95Ms: p95(delivered), inputDeliveryMedianMs: median(delivered),
     changes: changes.length, updatesHz: hz(changes.length), submittedFramesHz: hz(presents.length),
     gapMedianMs: median(intervals), gapP95Ms: p95(intervals), maxGapMs: round(Math.max(...intervals)),
     timeToFirstMs: round(changes[0] - start), lastToReleaseMs: round(end - changes.at(-1)),
+    pressToFirstMs: round(changes[0] - times[0][1]),
+    medianPreviewToSubmitMs: median(updateLatencies), previewToSubmitP95Ms: p95(updateLatencies),
+    medianMoveToSubmitMs: median(inputLatencies), moveToSubmitP95Ms: p95(inputLatencies),
+    liveEnqueues: liveEnqueues.length, commits: commits.length,
+    commitToSubmitMs: round(samples.find(s => s.kind === 'present-submit' && s.revision === commit.revision).end - release[1]),
     medianEnqueueMs: median(of('edit-enqueue').map(s => s.ms)),
     medianAdmissionToPublishMs: median(submitted.map(s => s.admissionToPublishMs).filter(v => v >= 0)),
     medianPublishToSubmitMs: median(submitted.map(s => s.publishToSubmitMs).filter(v => v >= 0)),
@@ -123,6 +158,7 @@ const pullPercent = number('pull-percent', 75, 1);
 const moveCount = number('moves', 120, 2);
 const moveMs = number('move-ms', 17, 1);
 const prior = number('prior', 0, 0);
+const pressMs = number('press-ms', 100, 0);
 const url = new URL(args.url ?? 'http://127.0.0.1:8080/');
 url.searchParams.set('perf', '1');
 if (args.scene || !url.searchParams.has('scene')) {
@@ -258,9 +294,16 @@ try {
       taskObserver.observe({ type: 'longtask' });
     }
   })()`);
+  let r;
+  if (pressMs === 0) {
+    await waitFor("parseFloat(document.getElementById('brush-cursor').style.width) > 0", 2000, 'hover radius');
+    r = await evaluate("parseFloat(document.getElementById('brush-cursor').style.width) / 2");
+  }
   await mouse('mousePressed', x, y, true);
-  await sleep(100);
-  const r = await evaluate("parseFloat(document.getElementById('brush-cursor').style.width) / 2");
+  if (pressMs > 0) {
+    await sleep(pressMs);
+    r = await evaluate("parseFloat(document.getElementById('brush-cursor').style.width) / 2");
+  }
   assert(r > 0, 'Missing brush radius');
   const start = performance.now();
   let px, py;
@@ -286,7 +329,7 @@ try {
   })`);
   const trace = {
     ...data, url: url.href, exceptions, consoleLines, r, prior,
-    workload: { width, height, size, strength, pullPercent, moveCount, moveMs },
+    workload: { width, height, size, strength, pullPercent, moveCount, moveMs, pressMs },
   };
   if (args.out) writeFileSync(args.out, JSON.stringify(trace));
   console.log(JSON.stringify(summarize(trace)));
