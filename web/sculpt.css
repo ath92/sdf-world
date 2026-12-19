@@ -657,6 +657,22 @@
     cursor: pointer;
   }
 
+  .m-gestures {
+    margin-bottom: 10px;
+    color: var(--sculpt-muted);
+    font-size: 11px;
+    line-height: 1.7;
+  }
+
+  .m-gestures .sculpt-label {
+    margin-bottom: 4px;
+  }
+
+  .m-gestures b {
+    color: var(--sculpt-ink);
+    font-weight: 600;
+  }
+
   .sculpt-exit.m-exit {
     position: static;
     display: inline-block;

@@ -1146,6 +1146,12 @@ impl App {
                 moved = true;
             }
         }
+        if let Some((dx, dy)) = frame.three_finger_pan {
+            if self.is_sculpt() {
+                self.camera.pan(dx, dy, frame.viewport_height.max(1.0));
+                moved = true;
+            }
+        }
         if frame.pinch_pixels != 0.0 && frame.viewport_height > 0.0 {
             if self.is_sculpt() {
                 // Sculpt zoom keeps the subject centred instead of flying the

@@ -7,7 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=22" />
-    <link rel="stylesheet" href="./sculpt.css?v=7" />
+    <link rel="stylesheet" href="./sculpt.css?v=9" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -185,6 +185,7 @@
         <span><b>Drag</b> sculpt</span>
         <span><b>Alt</b> invert brush</span>
         <span><b>Shift-drag</b> orbit</span>
+        <span><b>Right-drag</b> pan</span>
         <span><b>WASD</b> move</span>
         <span><b>Scroll</b> zoom</span>
       </div>
@@ -303,6 +304,13 @@
             <button id="sculpt-m-reset" type="button">Reset camera</button>
             <button id="sculpt-m-frame" type="button">Frame scene</button>
             <button id="sculpt-m-fullscreen" type="button">Fullscreen</button>
+          </div>
+          <div class="m-gestures">
+            <span class="sculpt-label">Gestures</span>
+            <div><b>Drag</b> sculpt</div>
+            <div><b>Two-finger drag</b> orbit</div>
+            <div><b>Pinch</b> zoom</div>
+            <div><b>Three-finger drag</b> pan</div>
           </div>
           <a class="sculpt-exit m-exit" href="./index.html">World viewer <span aria-hidden="true">↗</span></a>
         </div>

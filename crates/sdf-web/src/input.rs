@@ -53,6 +53,12 @@ enum PointerGesture {
     Pinch {
         second: TouchContact,
     },
+    /// Three-finger drag pans the sculpt camera; lifting any navigation
+    /// finger ends the gesture instead of reverting to the brush.
+    Pan3 {
+        second: TouchContact,
+        third: TouchContact,
+    },
 }
 
 struct PendingTap {
@@ -112,6 +118,8 @@ pub struct Input {
     look_dy: f64,
     two_finger_dx: f64,
     two_finger_dy: f64,
+    three_finger_dx: f64,
+    three_finger_dy: f64,
     pub edit_mode_request: Option<u8>,
     pub brush_add_request: Option<bool>,
     pub brush_request: Option<f64>,
@@ -201,38 +209,50 @@ impl Input {
         let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
         let touch = pointer.pointer_type() == "touch";
         if self.pointer_id.is_some() {
-            if self.compact_controls
-                && touch
-                && pointer.button() == 0
-                && matches!(
+            if self.compact_controls && touch && pointer.button() == 0 {
+                if matches!(
                     self.gesture,
                     Some(PointerGesture::TapOrSwivel { touch: true, .. } | PointerGesture::Sculpt)
-                )
-            {
-                // In the sculpt workspace the second finger leaves the brush
-                // and becomes an orbit/pinch gesture.
-                if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
-                    // If the first finger has not been consumed by a frame,
-                    // two-finger navigation never creates a stray dab.
-                    let press = self.sculpt_events.iter().rposition(|event| {
-                        matches!(event, SculptEvent::Press(_) | SculptEvent::Release(..))
+                ) {
+                    // In the sculpt workspace the second finger leaves the brush
+                    // and becomes an orbit/pinch gesture.
+                    if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
+                        // If the first finger has not been consumed by a frame,
+                        // two-finger navigation never creates a stray dab.
+                        let press = self.sculpt_events.iter().rposition(|event| {
+                            matches!(event, SculptEvent::Press(_) | SculptEvent::Release(..))
+                        });
+                        if let Some(index) = press
+                            .filter(|&index| matches!(self.sculpt_events[index], SculptEvent::Press(_)))
+                        {
+                            self.sculpt_events.truncate(index);
+                            self.drag = None;
+                        } else {
+                            self.sculpt_events.push(SculptEvent::Release(
+                                self.last_position,
+                                Some(pointer.time_stamp()),
+                            ));
+                        }
+                    }
+                    self.gesture = Some(PointerGesture::Pinch {
+                        second: TouchContact { id, position },
                     });
-                    if let Some(index) = press
-                        .filter(|&index| matches!(self.sculpt_events[index], SculptEvent::Press(_)))
-                    {
-                        self.sculpt_events.truncate(index);
-                        self.drag = None;
-                    } else {
-                        self.sculpt_events.push(SculptEvent::Release(
-                            self.last_position,
-                            Some(pointer.time_stamp()),
-                        ));
+                    return true;
+                }
+                if self.sculpt_mode {
+                    if let Some(PointerGesture::Pinch { second }) = &self.gesture {
+                        // A third finger turns orbit/pinch into a pan gesture.
+                        let second = TouchContact { id: second.id, position: second.position };
+                        self.gesture = Some(PointerGesture::Pan3 {
+                            second,
+                            third: TouchContact { id, position },
+                        });
+                        self.pinch_pixels = 0.0;
+                        self.two_finger_dx = 0.0;
+                        self.two_finger_dy = 0.0;
+                        return true;
                     }
                 }
-                self.gesture = Some(PointerGesture::Pinch {
-                    second: TouchContact { id, position },
-                });
-                return true;
             }
             return false;
         }
@@ -314,6 +334,38 @@ impl Input {
         if !self.pointer_locked {
             // Track hover as well as drags so shots can aim at the cursor.
             self.cursor = Some(position);
+        }
+        if let Some(PointerGesture::Pan3 { second, third }) = self.gesture.as_mut() {
+            let first = self.last_position;
+            let second_pos = second.position;
+            let third_pos = third.position;
+            let before_mid = (
+                (first.0 + second_pos.0 + third_pos.0) / 3.0,
+                (first.1 + second_pos.1 + third_pos.1) / 3.0,
+            );
+            let (first, second_pos, third_pos) = if self.pointer_id == Some(id) {
+                (position, second_pos, third_pos)
+            } else if second.id == id {
+                (first, position, third_pos)
+            } else if third.id == id {
+                (first, second_pos, position)
+            } else {
+                return;
+            };
+            let after_mid = (
+                (first.0 + second_pos.0 + third_pos.0) / 3.0,
+                (first.1 + second_pos.1 + third_pos.1) / 3.0,
+            );
+            self.three_finger_dx += after_mid.0 - before_mid.0;
+            self.three_finger_dy += after_mid.1 - before_mid.1;
+            if self.pointer_id == Some(id) {
+                self.last_position = position;
+            } else if second.id == id {
+                second.position = position;
+            } else {
+                third.position = position;
+            }
+            return;
         }
         if let Some(PointerGesture::Pinch { second }) = self.gesture.as_mut() {
             let (moved, stationary) = if self.pointer_id == Some(id) {
@@ -430,7 +482,14 @@ impl Input {
 
     fn finish_pointer(&mut self, pointer: &PointerEvent, cancelled: bool) {
         let primary = self.pointer_id == Some(pointer.pointer_id());
-        if let Some(PointerGesture::Pinch { second }) = &self.gesture {
+        if let Some(PointerGesture::Pan3 { second, third }) = &self.gesture {
+            if primary || second.id == pointer.pointer_id() || third.id == pointer.pointer_id() {
+                // Lifting any navigation finger ends the pan instead of
+                // turning a remaining finger back into a brush.
+                self.end_pointer();
+                return;
+            }
+        } else if let Some(PointerGesture::Pinch { second }) = &self.gesture {
             if primary || second.id == pointer.pointer_id() {
                 if self.sculpt_mode {
                     // Lifting either navigation finger ends the gesture instead
@@ -473,6 +532,8 @@ impl Input {
         self.pinch_pixels = 0.0;
         self.two_finger_dx = 0.0;
         self.two_finger_dy = 0.0;
+        self.three_finger_dx = 0.0;
+        self.three_finger_dy = 0.0;
         self.brush_presses.clear();
         self.shift_pressed_at = None;
         self.look_dx = 0.0;
@@ -551,6 +612,14 @@ impl Input {
             } else {
                 None
             },
+            three_finger_pan: if self.three_finger_dx != 0.0 || self.three_finger_dy != 0.0 {
+                let pan = (self.three_finger_dx, self.three_finger_dy);
+                self.three_finger_dx = 0.0;
+                self.three_finger_dy = 0.0;
+                Some(pan)
+            } else {
+                None
+            },
             forward: self.axis(&["KeyS", "ArrowDown"], &["KeyW", "ArrowUp"]),
             right: self.axis(&["KeyA", "ArrowLeft"], &["KeyD", "ArrowRight"]),
             up: self.axis(&["KeyQ"], &["KeyE"]),
@@ -619,6 +688,8 @@ pub struct FrameInput {
     pub pinch_pixels: f64,
     /// Two-finger midpoint travel, used as an orbit drag in the sculpt workspace.
     pub two_finger_orbit: Option<(f64, f64)>,
+    /// Three-finger midpoint travel, used as a pan drag in the sculpt workspace.
+    pub three_finger_pan: Option<(f64, f64)>,
     pub forward: f64,
     pub right: f64,
     pub up: f64,
