@@ -142,6 +142,25 @@
   box-shadow: 0 3px 14px rgba(200, 130, 80, 0.24);
 }
 
+/* Add/Subtract use text glyphs instead of emoji so the icon colour follows
+   the button state: bright grey at rest, bright white on hover, dark on the
+   pressed (orange) button. */
+.sculpt-op .sculpt-icon.sculpt-glyph {
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 1;
+  color: #d8d0c5;
+}
+
+.sculpt-op:hover .sculpt-glyph {
+  color: #ffffff;
+}
+
+.sculpt-op[aria-pressed="true"] .sculpt-glyph,
+.sculpt-op[aria-pressed="true"]:hover .sculpt-glyph {
+  color: #2a1a0f;
+}
+
 .sculpt-op:focus-visible,
 #sculpt-undo:focus-visible,
 #sculpt-redo:focus-visible,
