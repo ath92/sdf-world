@@ -231,6 +231,41 @@
       <button id="start" type="button" hidden>Start</button>
     </div>
 
+    <script>
+      // Surface errors on the page itself: phones have no readable console, and
+      // an exception in the timer-driven frame loop kills it silently, leaving
+      // the overlay frozen. Mirror console.error (Rust panics log there) plus
+      // uncaught errors and unhandled rejections into an on-screen log.
+      (() => {
+        let log = null;
+        const show = (line) => {
+          if (!log) {
+            log = document.createElement('pre');
+            log.id = 'js-error-log';
+            const style = document.createElement('style');
+            style.textContent = '#js-error-log{position:fixed;left:0;right:0;bottom:0;max-height:40%;overflow:auto;margin:0;padding:8px 12px;background:rgba(40,0,0,.92);color:#ffb4b4;font:12px/1.4 ui-monospace,SFMono-Regular,monospace;white-space:pre-wrap;z-index:2147483647}';
+            document.head.appendChild(style);
+            document.body.appendChild(log);
+          }
+          log.textContent += (log.textContent ? '\n' : '') + line;
+          const lines = log.textContent.split('\n');
+          if (lines.length > 20) log.textContent = lines.slice(-20).join('\n');
+        };
+        const describe = (value) =>
+          value && (value.stack || value.message) ? value.stack || value.message : String(value);
+        const original = console.error.bind(console);
+        console.error = (...args) => {
+          original(...args);
+          show(args.map(describe).join(' '));
+        };
+        window.addEventListener('error', (event) => {
+          show(`Error: ${event.message || 'resource failed to load'}${event.filename ? ` (${event.filename}:${event.lineno})` : ''}`);
+        }, true);
+        window.addEventListener('unhandledrejection', (event) => {
+          show(`Unhandled rejection: ${describe(event.reason)}`);
+        });
+      })();
+    </script>
     <script type="module">
       const overlay = document.getElementById('overlay');
       const overlayText = document.getElementById('overlay-text');
