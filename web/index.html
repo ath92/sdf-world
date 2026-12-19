@@ -222,9 +222,17 @@
           <span id="sculpt-m-swatch" class="sculpt-swatch" aria-hidden="true"></span>
           <span id="sculpt-m-subtitle" class="m-fold-label">Inherit surface</span>
         </button>
-        <button id="sculpt-m-fold-brush" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-brush">
+        <button id="sculpt-m-fold-size" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-size">
           <span class="m-fold-icon" aria-hidden="true">🖌</span>
           <span id="sculpt-m-size-label" class="m-fold-label">25 cm</span>
+        </button>
+        <button id="sculpt-m-fold-smooth" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-smooth">
+          <span class="m-fold-icon" aria-hidden="true">≈</span>
+          <span id="sculpt-m-smooth-label" class="m-fold-label">50%</span>
+        </button>
+        <button id="sculpt-m-fold-strength" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-strength">
+          <span class="m-fold-icon" aria-hidden="true">💪</span>
+          <span id="sculpt-m-strength-label" class="m-fold-label">100%</span>
         </button>
         <button id="sculpt-m-fold-more" class="m-fold-button m-fold-icon-only" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-more" aria-label="More settings">
           <span class="m-fold-icon" aria-hidden="true">⋯</span>
@@ -258,17 +266,23 @@
           </label>
         </div>
 
-        <div id="sculpt-m-panel-brush" class="m-panel">
+        <div id="sculpt-m-panel-size" class="m-panel">
           <label class="sculpt-range">
             <span class="sculpt-label">Size</span>
             <input id="sculpt-m-size" type="range" min="5" max="80" step="1" value="25" />
             <output id="sculpt-m-size-value" class="sculpt-value">25 cm</output>
           </label>
+        </div>
+
+        <div id="sculpt-m-panel-smooth" class="m-panel">
           <label class="sculpt-range" data-csg-only>
             <span class="sculpt-label">Smooth</span>
             <input id="sculpt-m-smoothness" type="range" min="0" max="100" step="1" value="50" />
             <output id="sculpt-m-smoothness-value" class="sculpt-value">50%</output>
           </label>
+        </div>
+
+        <div id="sculpt-m-panel-strength" class="m-panel">
           <label class="sculpt-range" data-deformation-only>
             <span class="sculpt-label">Strength</span>
             <input id="sculpt-m-strength" type="range" min="10" max="100" step="1" value="100" />

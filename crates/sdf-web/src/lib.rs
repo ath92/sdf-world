@@ -3864,6 +3864,9 @@ impl App {
             }
             value.set_inner_text(&format!("{strength}%"));
         }
+        self.hud
+            .sculpt_m_strength_label
+            .set_inner_text(&format!("{strength}%"));
         let smooth = format!("{smoothness:.0}");
         for (range, value) in [
             (&self.hud.sculpt_smoothness, &self.hud.sculpt_smoothness_value),
@@ -3874,6 +3877,9 @@ impl App {
             }
             value.set_inner_text(&format!("{smoothness:.0}%"));
         }
+        self.hud
+            .sculpt_m_smooth_label
+            .set_inner_text(&format!("{smoothness:.0}%"));
         let undo_available = if self.is_sculpt() {
             self.has_active_deformation() || !self.sculpt_strokes.is_empty()
         } else {
@@ -4235,33 +4241,61 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         closure.forget();
     }
     // Mobile foldout buttons: one panel open at a time, tracked by the
-    // data-foldout attribute on #sculpt-ui (see sculpt.css). A tap on the
-    // canvas closes whichever panel is open.
+    // data-foldout attribute on #sculpt-ui (see sculpt.css). Material and
+    // More toggle on click; Size/Smooth/Strength are drag controls — drag
+    // vertically to change the value like the panel slider's thumb, tap
+    // without dragging to toggle the panel. A tap on the canvas closes
+    // whichever panel is open.
     let fold_buttons = [
         (hud.sculpt_m_fold_material.clone(), "material"),
-        (hud.sculpt_m_fold_brush.clone(), "brush"),
+        (hud.sculpt_m_fold_size.clone(), "size"),
+        (hud.sculpt_m_fold_smooth.clone(), "smooth"),
+        (hud.sculpt_m_fold_strength.clone(), "strength"),
         (hud.sculpt_m_fold_more.clone(), "more"),
     ];
     for (button, name) in &fold_buttons {
+        if *name != "material" && *name != "more" {
+            continue;
+        }
         let ui = hud.sculpt_ui.clone();
         let all = fold_buttons.clone();
         let name = *name;
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            let current = ui.get_attribute("data-foldout").unwrap_or_default();
-            let next = if current == name { "" } else { name };
-            if next.is_empty() {
-                let _ = ui.remove_attribute("data-foldout");
-            } else {
-                let _ = ui.set_attribute("data-foldout", next);
-            }
-            for (other, other_name) in &all {
-                let expanded = if *other_name == next { "true" } else { "false" };
-                let _ = other.set_attribute("aria-expanded", expanded);
-            }
+            toggle_foldout(&ui, &all, name);
         });
         let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
         closure.forget();
     }
+    wire_drag_button(
+        &hud.sculpt_ui,
+        &hud.sculpt_m_fold_size,
+        &hud.sculpt_m_size,
+        "size",
+        &fold_buttons,
+        DRAG_CM_PER_PX,
+        input,
+        |input, cm| input.brush_request = Some(cm / 100.0),
+    );
+    wire_drag_button(
+        &hud.sculpt_ui,
+        &hud.sculpt_m_fold_smooth,
+        &hud.sculpt_m_smoothness,
+        "smooth",
+        &fold_buttons,
+        DRAG_PERCENT_PER_PX,
+        input,
+        |input, percent| input.smoothness_request = Some(percent / 100.0),
+    );
+    wire_drag_button(
+        &hud.sculpt_ui,
+        &hud.sculpt_m_fold_strength,
+        &hud.sculpt_m_strength,
+        "strength",
+        &fold_buttons,
+        DRAG_PERCENT_PER_PX,
+        input,
+        |input, percent| input.deformation_strength_request = Some(percent / 100.0),
+    );
     {
         let ui = hud.sculpt_ui.clone();
         let all = fold_buttons.clone();
@@ -4274,6 +4308,152 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = hud
             .canvas
             .add_event_listener_with_callback("pointerdown", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+}
+
+/// Vertical drag distance in pixels before a press on a mobile foldout button
+/// becomes a value drag rather than a tap.
+const DRAG_THRESHOLD_PX: f64 = 6.0;
+/// Brush centimetres per pixel of vertical drag on the Size button.
+const DRAG_CM_PER_PX: f64 = 0.25;
+/// Smoothness/strength percent per pixel of vertical drag.
+const DRAG_PERCENT_PER_PX: f64 = 0.5;
+
+/// Toggle which mobile foldout panel is open (none when `fold` is already
+/// open) and sync the buttons' aria-expanded state.
+fn toggle_foldout(ui: &HtmlElement, buttons: &[(HtmlButtonElement, &'static str)], fold: &str) {
+    let current = ui.get_attribute("data-foldout").unwrap_or_default();
+    let next = if current == fold { "" } else { fold };
+    if next.is_empty() {
+        let _ = ui.remove_attribute("data-foldout");
+    } else {
+        let _ = ui.set_attribute("data-foldout", next);
+    }
+    for (button, name) in buttons {
+        let expanded = if *name == next { "true" } else { "false" };
+        let _ = button.set_attribute("aria-expanded", expanded);
+    }
+}
+
+struct DragState {
+    pointer: i32,
+    start_y: f64,
+    start_value: f64,
+    min: f64,
+    max: f64,
+    step: f64,
+    dragging: bool,
+}
+
+/// Wire a mobile foldout button as a vertical drag control: press and drag up
+/// to increase the value (like dragging the panel slider's thumb), tap without
+/// dragging to toggle the foldout panel. The current value, range and step are
+/// read from the paired slider, which the per-frame sync keeps current, and
+/// changes go out through the same request flags the slider uses.
+fn wire_drag_button(
+    ui: &HtmlElement,
+    button: &HtmlButtonElement,
+    slider: &HtmlInputElement,
+    fold: &'static str,
+    fold_buttons: &[(HtmlButtonElement, &'static str)],
+    units_per_px: f64,
+    input: &Rc<RefCell<Input>>,
+    apply: impl Fn(&mut Input, f64) + 'static,
+) {
+    let apply = Rc::new(apply);
+    let state = Rc::new(RefCell::new(None::<DragState>));
+
+    {
+        let state = Rc::clone(&state);
+        let slider = slider.clone();
+        let captured = button.clone();
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let Ok(pointer) = event.dyn_into::<web_sys::PointerEvent>() else {
+                return;
+            };
+            if pointer.button() != 0 {
+                return;
+            }
+            let number = |text: String, fallback: f64| text.parse::<f64>().unwrap_or(fallback);
+            *state.borrow_mut() = Some(DragState {
+                pointer: pointer.pointer_id(),
+                start_y: f64::from(pointer.client_y()),
+                start_value: number(slider.value(), 0.0),
+                min: number(slider.min(), 0.0),
+                max: number(slider.max(), 100.0),
+                step: number(slider.step(), 1.0).max(1e-6),
+                dragging: false,
+            });
+            let _ = captured.set_pointer_capture(pointer.pointer_id());
+            pointer.prevent_default();
+        });
+        let _ = button
+            .add_event_listener_with_callback("pointerdown", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+    {
+        let state = Rc::clone(&state);
+        let input = Rc::clone(input);
+        let apply = Rc::clone(&apply);
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let Ok(pointer) = event.dyn_into::<web_sys::PointerEvent>() else {
+                return;
+            };
+            let mut guard = state.borrow_mut();
+            let Some(drag) = guard.as_mut() else {
+                return;
+            };
+            if pointer.pointer_id() != drag.pointer {
+                return;
+            }
+            let dy = drag.start_y - f64::from(pointer.client_y());
+            if !drag.dragging {
+                if dy.abs() < DRAG_THRESHOLD_PX {
+                    return;
+                }
+                drag.dragging = true;
+            }
+            let raw = drag.start_value + dy * units_per_px;
+            let value = ((raw / drag.step).round() * drag.step).clamp(drag.min, drag.max);
+            apply(&mut input.borrow_mut(), value);
+            pointer.prevent_default();
+        });
+        let _ = button
+            .add_event_listener_with_callback("pointermove", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+    {
+        let state = Rc::clone(&state);
+        let ui = ui.clone();
+        let all = fold_buttons.to_vec();
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let Ok(pointer) = event.dyn_into::<web_sys::PointerEvent>() else {
+                return;
+            };
+            let dragging = {
+                let guard = state.borrow();
+                match guard.as_ref() {
+                    Some(drag) if drag.pointer == pointer.pointer_id() => drag.dragging,
+                    _ => return,
+                }
+            };
+            let _ = state.borrow_mut().take();
+            if !dragging {
+                toggle_foldout(&ui, &all, fold);
+            }
+        });
+        let _ = button
+            .add_event_listener_with_callback("pointerup", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+    {
+        let state = Rc::clone(&state);
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            let _ = state.borrow_mut().take();
+        });
+        let _ = button
+            .add_event_listener_with_callback("pointercancel", closure.as_ref().unchecked_ref());
         closure.forget();
     }
 }
@@ -4359,11 +4539,15 @@ struct Hud {
     sculpt_m_redo: HtmlButtonElement,
     sculpt_m_scene: HtmlSelectElement,
     sculpt_m_fold_material: HtmlButtonElement,
-    sculpt_m_fold_brush: HtmlButtonElement,
+    sculpt_m_fold_size: HtmlButtonElement,
+    sculpt_m_fold_smooth: HtmlButtonElement,
+    sculpt_m_fold_strength: HtmlButtonElement,
     sculpt_m_fold_more: HtmlButtonElement,
     sculpt_m_swatch: HtmlElement,
     sculpt_m_subtitle: HtmlElement,
     sculpt_m_size_label: HtmlElement,
+    sculpt_m_smooth_label: HtmlElement,
+    sculpt_m_strength_label: HtmlElement,
     sculpt_m_size: HtmlInputElement,
     sculpt_m_size_value: HtmlElement,
     sculpt_m_smoothness: HtmlInputElement,
@@ -4445,11 +4629,15 @@ impl Hud {
             sculpt_m_redo: element(document, "sculpt-m-redo")?,
             sculpt_m_scene: element(document, "sculpt-m-scene")?,
             sculpt_m_fold_material: element(document, "sculpt-m-fold-material")?,
-            sculpt_m_fold_brush: element(document, "sculpt-m-fold-brush")?,
+            sculpt_m_fold_size: element(document, "sculpt-m-fold-size")?,
+            sculpt_m_fold_smooth: element(document, "sculpt-m-fold-smooth")?,
+            sculpt_m_fold_strength: element(document, "sculpt-m-fold-strength")?,
             sculpt_m_fold_more: element(document, "sculpt-m-fold-more")?,
             sculpt_m_swatch: element(document, "sculpt-m-swatch")?,
             sculpt_m_subtitle: element(document, "sculpt-m-subtitle")?,
             sculpt_m_size_label: element(document, "sculpt-m-size-label")?,
+            sculpt_m_smooth_label: element(document, "sculpt-m-smooth-label")?,
+            sculpt_m_strength_label: element(document, "sculpt-m-strength-label")?,
             sculpt_m_size: element(document, "sculpt-m-size")?,
             sculpt_m_size_value: element(document, "sculpt-m-size-value")?,
             sculpt_m_smoothness: element(document, "sculpt-m-smoothness")?,

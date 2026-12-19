@@ -543,6 +543,7 @@
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
+    touch-action: none;
     pointer-events: auto;
   }
 
@@ -593,15 +594,22 @@
   }
 
   #sculpt-ui[data-foldout="material"] #sculpt-m-panel-material,
-  #sculpt-ui[data-foldout="brush"] #sculpt-m-panel-brush,
+  #sculpt-ui[data-foldout="size"] #sculpt-m-panel-size,
+  #sculpt-ui[data-foldout="smooth"] #sculpt-m-panel-smooth,
+  #sculpt-ui[data-foldout="strength"] #sculpt-m-panel-strength,
   #sculpt-ui[data-foldout="more"] #sculpt-m-panel-more {
     display: block;
   }
 
-  /* Grab/deformation mode has no material: hide its button and panel. These
-     must follow the show rules above to win at equal specificity. */
+  /* Mode-dependent buttons: grab/deformation mode has no material or
+     smoothness, and CSG mode has no strength. These must follow the show
+     rules above to win at equal specificity. */
   #sculpt-ui[data-deformation] #sculpt-m-fold-material,
-  #sculpt-ui[data-deformation] #sculpt-m-panel-material {
+  #sculpt-ui[data-deformation] #sculpt-m-panel-material,
+  #sculpt-ui[data-deformation] #sculpt-m-fold-smooth,
+  #sculpt-ui[data-deformation] #sculpt-m-panel-smooth,
+  #sculpt-ui:not([data-deformation]) #sculpt-m-fold-strength,
+  #sculpt-ui:not([data-deformation]) #sculpt-m-panel-strength {
     display: none;
   }
 
