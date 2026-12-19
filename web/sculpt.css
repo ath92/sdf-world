@@ -142,14 +142,20 @@
   box-shadow: 0 3px 14px rgba(200, 130, 80, 0.24);
 }
 
-/* Add/Subtract use text glyphs instead of emoji so the icon colour follows
-   the button state: bright grey at rest, bright white on hover, dark on the
-   pressed (orange) button. */
-.sculpt-op .sculpt-icon.sculpt-glyph {
-  font-size: 24px;
-  font-weight: 600;
-  line-height: 1;
+/* Add/Subtract use inline SVG glyphs so the icon colour follows the button
+   state via currentColor: bright grey at rest, bright white on hover, dark
+   on the pressed (orange) button. The symmetric viewBox paths centre the
+   strokes exactly, unlike text glyphs whose baseline sits low in the line
+   box. */
+.sculpt-op .sculpt-glyph {
+  width: 24px;
+  height: 24px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.5;
+  stroke-linecap: round;
   color: #d8d0c5;
+  pointer-events: none;
 }
 
 .sculpt-op:hover .sculpt-glyph {
