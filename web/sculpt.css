@@ -268,7 +268,7 @@
 
 .sculpt-range {
   display: grid;
-  grid-template-columns: 44px minmax(0, 1fr);
+  grid-template-columns: minmax(72px, max-content) minmax(0, 1fr);
   align-items: center;
   gap: 8px;
   margin-bottom: 10px;
@@ -682,10 +682,6 @@
   color: var(--sculpt-muted);
   font-size: 11px;
   line-height: 1.4;
-}
-
-#sculpt-ui[data-deformation] .sculpt-range {
-  grid-template-columns: 72px minmax(0, 1fr) 42px;
 }
 
 #sculpt-ui:not([data-deformation]) [data-deformation-only],
