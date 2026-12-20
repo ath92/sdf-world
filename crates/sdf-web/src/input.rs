@@ -100,6 +100,11 @@ pub struct Input {
     last_position: (f64, f64),
     cursor: Option<(f64, f64)>,
     drag: Option<(DragMode, f64, f64)>,
+    /// Press position of an orbit drag that started since the last frame. The
+    /// shell traces this ray once to pick the drag's orbit pivot.
+    orbit_begin: Option<(f64, f64)>,
+    /// An orbit drag ended since the last frame, dropping its picked pivot.
+    orbit_end: bool,
     scroll: f64,
     pinch_pixels: f64,
     viewport_height: f64,
@@ -290,6 +295,9 @@ impl Input {
             0 | 1 => PointerGesture::Drag(DragMode::Pan),
             _ => return false,
         };
+        if matches!(gesture, PointerGesture::Drag(DragMode::Orbit)) {
+            self.orbit_begin = Some(position);
+        }
         self.gesture = Some(gesture);
         self.pointer_id = Some(id);
         self.last_position = position;
@@ -446,6 +454,9 @@ impl Input {
     }
 
     fn end_pointer(&mut self) {
+        if matches!(self.gesture, Some(PointerGesture::Drag(DragMode::Orbit))) {
+            self.orbit_end = true;
+        }
         self.gesture = None;
         self.pointer_id = None;
     }
@@ -602,6 +613,8 @@ impl Input {
             walking: self.walking(),
             jump: std::mem::take(&mut self.jump),
             drag: self.drag.take(),
+            orbit_begin: self.orbit_begin.take(),
+            orbit_end: std::mem::take(&mut self.orbit_end),
             scroll: self.take_scroll(),
             pinch_pixels: std::mem::take(&mut self.pinch_pixels),
             two_finger_orbit: if self.two_finger_dx != 0.0 || self.two_finger_dy != 0.0 {
@@ -684,6 +697,10 @@ pub struct FrameInput {
     pub walking: bool,
     pub jump: bool,
     pub drag: Option<(DragMode, f64, f64)>,
+    /// Press position of an orbit drag that started since the last frame.
+    pub orbit_begin: Option<(f64, f64)>,
+    /// An orbit drag ended since the last frame.
+    pub orbit_end: bool,
     pub scroll: f64,
     pub pinch_pixels: f64,
     /// Two-finger midpoint travel, used as an orbit drag in the sculpt workspace.

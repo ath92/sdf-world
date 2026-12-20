@@ -639,6 +639,8 @@ struct App {
     sculpt_last_stamp: Option<(f64, f64)>,
     sculpt_dabs: Option<SculptDabStroke>,
     sculpt_picker: SculptPicker,
+    /// Surface point an orbit drag swings around, picked from its press ray.
+    orbit_pivot: Option<Vec3>,
     sculpt_deformation: Option<ActiveDeformation>,
     sculpt_volume_enabled: bool,
     adaptive_sculpt_edits: bool,
@@ -814,6 +816,7 @@ impl App {
             sculpt_last_stamp: None,
             sculpt_dabs: None,
             sculpt_picker: SculptPicker::default(),
+            orbit_pivot: None,
             sculpt_deformation: None,
             adaptive_sculpt_edits: false,
             sculpt_volume_enabled: input::query_param("sculpt_preview").as_deref()
@@ -1133,12 +1136,20 @@ impl App {
             self.paint_brush(&frame, now);
             false
         };
+        // An orbit drag picks its pivot once, at the press: the surface point
+        // under the cursor then stays under it for the whole drag. A miss (or
+        // no scene to trace) keeps the turntable pivot around the target.
+        if let Some((x, y)) = frame.orbit_begin {
+            self.orbit_pivot = self.orbit_pivot_at(x, y);
+        }
         if let Some((mode, dx, dy)) = frame.drag {
             if dx != 0.0 || dy != 0.0 {
                 match (mode, frame.walking) {
                     (input::DragMode::Orbit, _) if stroke_owns_pointer => {}
                     (input::DragMode::Orbit, true) => self.camera.look(dx, dy),
-                    (input::DragMode::Orbit, false) => self.camera.orbit(dx, dy),
+                    (input::DragMode::Orbit, false) => {
+                        self.camera.orbit(dx, dy, self.orbit_pivot)
+                    }
                     (input::DragMode::Pan, false) => {
                         self.camera.pan(dx, dy, frame.viewport_height.max(1.0));
                     }
@@ -1148,6 +1159,9 @@ impl App {
                     moved |= mode == input::DragMode::Orbit || !frame.walking;
                 }
             }
+        }
+        if frame.orbit_end {
+            self.orbit_pivot = None;
         }
         if let Some(before) = before_turn {
             let threshold = FAST_TURN_DEGREES_PER_SECOND.to_radians() * dt.max(0.001);
@@ -1161,7 +1175,9 @@ impl App {
         }
         if let Some((dx, dy)) = frame.two_finger_orbit {
             if self.is_sculpt() {
-                self.camera.orbit(dx, dy);
+                // Two fingers have no cursor ray, so this orbit keeps the
+                // turntable pivot around the target.
+                self.camera.orbit(dx, dy, None);
                 moved = true;
             }
         }
@@ -3004,6 +3020,33 @@ impl App {
             canvas: (canvas_width, canvas_height),
         };
         self.pick_ray_for(&view, x, y)
+    }
+
+    /// Surface point under a CSS-pixel press, traced once when an orbit drag
+    /// starts so the drag swings around it. `None` when the ray misses (or
+    /// there is no scene to trace), which keeps the turntable orbit around the
+    /// camera target.
+    fn orbit_pivot_at(&mut self, x: f64, y: f64) -> Option<Vec3> {
+        let ray = self.pick_ray(x, y)?;
+        // Same source order as the sculpt cursor ring: the newest known
+        // revision, else the plain scene field when nothing is streaming.
+        let latest = self
+            .renderer
+            .as_ref()
+            .and_then(ClipmapRenderer::stream)
+            .and_then(|stream| {
+                stream
+                    .last_queued_revision()
+                    .or_else(|| stream.pending_revision())
+                    .or_else(|| stream.published_revision())
+            });
+        match latest {
+            Some(revision) => self.sculpt_picker.trace(revision, ray).map(|(_, point)| point),
+            None => self
+                .scene_field
+                .as_ref()
+                .and_then(|node| node.trace_deformed(&ray).map(|(_, point)| point)),
+        }
     }
 
     /// The camera/view snapshot a new sculpt stroke is interpreted with.

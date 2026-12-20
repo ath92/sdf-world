@@ -64,10 +64,31 @@ impl OrbitCamera {
     }
 
     /// Drag orbit: `dx`/`dy` are pixel deltas.
-    pub fn orbit(&mut self, dx: f64, dy: f64) {
+    ///
+    /// With a `pivot`, the whole rig swings rigidly around that world point, so
+    /// a surface point picked at the press keeps its pixel and depth for the
+    /// whole drag: the scene feels grabbed at the cursor. Without one, the
+    /// turntable orbits `target` as before.
+    pub fn orbit(&mut self, dx: f64, dy: f64, pivot: Option<Vec3>) {
         let sensitivity = 0.006;
-        self.yaw = (self.yaw - dx * sensitivity).rem_euclid(std::f64::consts::TAU);
-        self.pitch = (self.pitch + dy * sensitivity).clamp(-1.5533, 1.5533);
+        let Some(pivot) = pivot else {
+            self.yaw = (self.yaw - dx * sensitivity).rem_euclid(std::f64::consts::TAU);
+            self.pitch = (self.pitch + dy * sensitivity).clamp(-1.5533, 1.5533);
+            return;
+        };
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        // Same axes, signs, and order as the turntable: pitch about the camera
+        // right first, then yaw about the up hint. Rotating `target` and
+        // `orientation` along with the eye keeps eye() exact, which makes the
+        // pivot's camera-space position invariant under the swing.
+        let up = self.up();
+        let right = self.forward().cross(up).normalize();
+        let rotation = Quat::from_axis_angle(up, -dx * sensitivity)
+            * Quat::from_axis_angle(right, -dy * sensitivity);
+        self.orientation = rotation * self.orientation;
+        self.target = pivot + rotation * (self.target - pivot);
     }
 
     /// First-person look: `dx`/`dy` are movement deltas in CSS pixels.
