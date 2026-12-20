@@ -4892,6 +4892,11 @@ impl Hud {
         let _ = self
             .sculpt_ui
             .toggle_attribute_with_force("data-deformation", tool.is_deformation());
+        // Material only applies to additive dabs; subtract mode hides its UI.
+        let _ = self.sculpt_ui.toggle_attribute_with_force(
+            "data-subtract",
+            tool.adds_material() == Some(false),
+        );
         let hint = match tool {
             EditTool::Grab => "Drag up to one brush radius. Longer pulls widen the brush.",
             _ => "Alt swaps Add and Subtract.",

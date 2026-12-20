@@ -600,6 +600,8 @@
      rules above to win at equal specificity. */
   #sculpt-ui[data-deformation] #sculpt-m-fold-material,
   #sculpt-ui[data-deformation] #sculpt-m-panel-material,
+  #sculpt-ui[data-subtract] #sculpt-m-fold-material,
+  #sculpt-ui[data-subtract] #sculpt-m-panel-material,
   #sculpt-ui[data-deformation] #sculpt-m-fold-smooth,
   #sculpt-ui[data-deformation] #sculpt-m-panel-smooth,
   #sculpt-ui[data-deformation] #sculpt-m-fold-csg-strength,
@@ -688,6 +690,11 @@
 
 #sculpt-ui:not([data-deformation]) [data-deformation-only],
 #sculpt-ui[data-deformation] [data-csg-only] {
+  display: none;
+}
+
+/* Material only applies to additive dabs; subtract mode hides it. */
+#sculpt-ui[data-subtract] [data-add-only] {
   display: none;
 }
 
