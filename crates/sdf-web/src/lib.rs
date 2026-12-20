@@ -622,6 +622,7 @@ struct App {
     brush: f64,
     smoothness: f64,
     /// Add/cut dab strength in the sculpt workspace; 1.0 is a full hemisphere.
+    /// Defaults to half strength so dabs start shallow.
     brush_strength: f64,
     deformation_strength: f64,
     /// 0 = inherit; 1.. = index into `EDITOR_MATERIAL_PRESETS`; the custom
@@ -806,7 +807,7 @@ impl App {
             tool_before_cut_pipe: EditTool::Off,
             brush: 0.5,
             smoothness: 0.8,
-            brush_strength: 1.0,
+            brush_strength: 0.5,
             deformation_strength: 1.0,
             material_preset,
             custom_material: DEFAULT_CUSTOM_MATERIAL,
