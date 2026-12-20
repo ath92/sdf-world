@@ -3959,20 +3959,11 @@ impl App {
         if self.hud.brush.value() != brush {
             self.hud.brush.set_value(&brush);
         }
-        let brush_value = if pipe_mode {
-            "Fixed".to_string()
-        } else {
-            format!("{brush} m")
-        };
-        self.hud.brush_value.set_inner_text(&brush_value);
         let smoothness = (self.smoothness * 100.0).round();
         let smooth = format!("{smoothness:.0}");
         if self.hud.smoothness.value() != smooth {
             self.hud.smoothness.set_value(&smooth);
         }
-        self.hud
-            .smooth_value
-            .set_inner_text(&format!("{smoothness:.0}%"));
         self.hud
             .smoothness
             .set_disabled(!self.edit_tool.is_smooth());
@@ -3982,25 +3973,17 @@ impl App {
         let size_cm = (self.brush * 100.0).round().clamp(5.0, 80.0);
         let size = format!("{size_cm:.0}");
         let size_text = format!("{:.0} cm", self.brush_radius() * 100.0);
-        for (range, value) in [
-            (&self.hud.sculpt_size, &self.hud.sculpt_size_value),
-            (&self.hud.sculpt_m_size, &self.hud.sculpt_m_size_value),
-        ] {
+        for range in [&self.hud.sculpt_size, &self.hud.sculpt_m_size] {
             if range.value() != size {
                 range.set_value(&size);
             }
-            value.set_inner_text(&size_text);
         }
         self.hud.sculpt_m_size_label.set_inner_text(&size_text);
         let strength = format!("{:.0}", self.deformation_strength * 100.0);
-        for (range, value) in [
-            (&self.hud.sculpt_strength, &self.hud.sculpt_strength_value),
-            (&self.hud.sculpt_m_strength, &self.hud.sculpt_m_strength_value),
-        ] {
+        for range in [&self.hud.sculpt_strength, &self.hud.sculpt_m_strength] {
             if range.value() != strength {
                 range.set_value(&strength);
             }
-            value.set_inner_text(&format!("{strength}%"));
         }
         self.hud
             .sculpt_m_strength_label
@@ -4015,14 +3998,10 @@ impl App {
             .sculpt_m_csg_strength_label
             .set_inner_text(&format!("{csg_strength}%"));
         let smooth = format!("{smoothness:.0}");
-        for (range, value) in [
-            (&self.hud.sculpt_smoothness, &self.hud.sculpt_smoothness_value),
-            (&self.hud.sculpt_m_smoothness, &self.hud.sculpt_m_smoothness_value),
-        ] {
+        for range in [&self.hud.sculpt_smoothness, &self.hud.sculpt_m_smoothness] {
             if range.value() != smooth {
                 range.set_value(&smooth);
             }
-            value.set_inner_text(&format!("{smoothness:.0}%"));
         }
         self.hud
             .sculpt_m_smooth_label
@@ -4630,9 +4609,7 @@ fn wire_drag_button(
 struct MaterialEditorControls {
     color: HtmlInputElement,
     metalness: HtmlInputElement,
-    metalness_value: HtmlElement,
     roughness: HtmlInputElement,
-    roughness_value: HtmlElement,
 }
 
 impl MaterialEditorControls {
@@ -4640,9 +4617,7 @@ impl MaterialEditorControls {
         Ok(Self {
             color: element(document, &format!("{prefix}-color"))?,
             metalness: element(document, &format!("{prefix}-metalness"))?,
-            metalness_value: element(document, &format!("{prefix}-metalness-value"))?,
             roughness: element(document, &format!("{prefix}-roughness"))?,
-            roughness_value: element(document, &format!("{prefix}-roughness-value"))?,
         })
     }
 
@@ -4655,14 +4630,10 @@ impl MaterialEditorControls {
         if self.metalness.value() != metalness {
             self.metalness.set_value(&metalness);
         }
-        self.metalness_value
-            .set_inner_text(&format!("{metalness}%"));
         let roughness = format!("{:.0}", (f64::from(material.roughness) * 100.0).round());
         if self.roughness.value() != roughness {
             self.roughness.set_value(&roughness);
         }
-        self.roughness_value
-            .set_inner_text(&format!("{roughness}%"));
     }
 }
 
@@ -4689,12 +4660,9 @@ struct Hud {
     sculpt_grab: HtmlButtonElement,
     sculpt_tool_hint: HtmlElement,
     sculpt_size: HtmlInputElement,
-    sculpt_size_value: HtmlElement,
     sculpt_strength: HtmlInputElement,
-    sculpt_strength_value: HtmlElement,
     sculpt_csg_strength: HtmlInputElement,
     sculpt_smoothness: HtmlInputElement,
-    sculpt_smoothness_value: HtmlElement,
     sculpt_material: HtmlSelectElement,
     sculpt_subtitle: HtmlElement,
     sculpt_swatch: HtmlElement,
@@ -4721,11 +4689,8 @@ struct Hud {
     sculpt_m_strength_label: HtmlElement,
     sculpt_m_csg_strength_label: HtmlElement,
     sculpt_m_size: HtmlInputElement,
-    sculpt_m_size_value: HtmlElement,
     sculpt_m_smoothness: HtmlInputElement,
-    sculpt_m_smoothness_value: HtmlElement,
     sculpt_m_strength: HtmlInputElement,
-    sculpt_m_strength_value: HtmlElement,
     sculpt_m_csg_strength: HtmlInputElement,
     sculpt_m_material: HtmlSelectElement,
     sculpt_m_material_editor: MaterialEditorControls,
@@ -4743,9 +4708,7 @@ struct Hud {
     shadows: HtmlInputElement,
     edit_mode: HtmlSelectElement,
     brush: HtmlInputElement,
-    brush_value: HtmlElement,
     smoothness: HtmlInputElement,
-    smooth_value: HtmlElement,
     material_select: HtmlSelectElement,
     material_editor: MaterialEditorControls,
     sculpt_material_editor: MaterialEditorControls,
@@ -4785,12 +4748,9 @@ impl Hud {
             sculpt_grab: element(document, "sculpt-grab")?,
             sculpt_tool_hint: element(document, "sculpt-tool-hint")?,
             sculpt_size: element(document, "sculpt-size")?,
-            sculpt_size_value: element(document, "sculpt-size-value")?,
             sculpt_strength: element(document, "sculpt-strength")?,
-            sculpt_strength_value: element(document, "sculpt-strength-value")?,
             sculpt_csg_strength: element(document, "sculpt-csg-strength")?,
             sculpt_smoothness: element(document, "sculpt-smoothness")?,
-            sculpt_smoothness_value: element(document, "sculpt-smoothness-value")?,
             sculpt_material: element(document, "sculpt-material")?,
             sculpt_subtitle: element(document, "sculpt-subtitle")?,
             sculpt_swatch: element(document, "sculpt-swatch")?,
@@ -4815,11 +4775,8 @@ impl Hud {
             sculpt_m_strength_label: element(document, "sculpt-m-strength-label")?,
             sculpt_m_csg_strength_label: element(document, "sculpt-m-csg-strength-label")?,
             sculpt_m_size: element(document, "sculpt-m-size")?,
-            sculpt_m_size_value: element(document, "sculpt-m-size-value")?,
             sculpt_m_smoothness: element(document, "sculpt-m-smoothness")?,
-            sculpt_m_smoothness_value: element(document, "sculpt-m-smoothness-value")?,
             sculpt_m_strength: element(document, "sculpt-m-strength")?,
-            sculpt_m_strength_value: element(document, "sculpt-m-strength-value")?,
             sculpt_m_csg_strength: element(document, "sculpt-m-csg-strength")?,
             sculpt_m_material: element(document, "sculpt-m-material")?,
             sculpt_m_material_editor: MaterialEditorControls::new(document, "sculpt-m-material")?,
@@ -4839,9 +4796,7 @@ impl Hud {
             shadows: element(document, "shadows")?,
             edit_mode: element(document, "edit-mode")?,
             brush: element(document, "brush")?,
-            brush_value: element(document, "brush-value")?,
             smoothness: element(document, "smoothness")?,
-            smooth_value: element(document, "smooth-value")?,
             material_select: element(document, "material-mode")?,
             material_editor: MaterialEditorControls::new(document, "material")?,
             sculpt_material_editor: MaterialEditorControls::new(document, "sculpt-material")?,

@@ -223,13 +223,6 @@ input[type="color"]::-moz-color-swatch {
   border-radius: 4px;
 }
 
-.control.range .value {
-  width: 46px;
-  text-align: right;
-  color: var(--text);
-  font-variant-numeric: tabular-nums;
-}
-
 select:focus-visible,
 button:focus-visible,
 input:focus-visible {

@@ -59,22 +59,18 @@
         <label class="control range">
           <span>Metal</span>
           <input id="material-metalness" type="range" min="0" max="100" step="1" value="0" />
-          <output id="material-metalness-value" class="value">0%</output>
         </label>
         <label class="control range">
           <span>Rough</span>
           <input id="material-roughness" type="range" min="0" max="100" step="1" value="65" />
-          <output id="material-roughness-value" class="value">65%</output>
         </label>
         <label class="control range">
           <span>Brush</span>
           <input id="brush" type="range" min="0.1" max="4" step="0.05" value="0.5" />
-          <output id="brush-value" class="value">0.50 m</output>
         </label>
         <label class="control range">
           <span>Smooth</span>
           <input id="smoothness" type="range" min="0" max="100" step="1" value="80" />
-          <output id="smooth-value" class="value">80%</output>
         </label>
         <label class="control check">
           <input id="shadows" type="checkbox" checked />
@@ -139,7 +135,6 @@
         <label class="sculpt-range">
           <span class="sculpt-label">Size</span>
           <input id="sculpt-size" type="range" min="5" max="80" step="1" value="25" />
-          <output id="sculpt-size-value" class="sculpt-value">25 cm</output>
         </label>
         <label class="sculpt-range" data-csg-only>
           <span class="sculpt-label">Strength</span>
@@ -148,12 +143,10 @@
         <label class="sculpt-range" data-csg-only>
           <span class="sculpt-label">Smooth</span>
           <input id="sculpt-smoothness" type="range" min="0" max="100" step="1" value="50" />
-          <output id="sculpt-smoothness-value" class="sculpt-value">50%</output>
         </label>
         <label class="sculpt-range" data-deformation-only>
           <span class="sculpt-label">Strength</span>
           <input id="sculpt-strength" type="range" min="10" max="100" step="1" value="100" />
-          <output id="sculpt-strength-value" class="sculpt-value">100%</output>
         </label>
         <label class="sculpt-field sculpt-material-field" data-csg-only>
           <span class="sculpt-label">Material <span class="sculpt-note">for + Add dabs</span></span>
@@ -173,12 +166,10 @@
         <label class="sculpt-range" data-csg-only>
           <span class="sculpt-label">Metal</span>
           <input id="sculpt-material-metalness" type="range" min="0" max="100" step="1" value="0" />
-          <output id="sculpt-material-metalness-value" class="sculpt-value">0%</output>
         </label>
         <label class="sculpt-range" data-csg-only>
           <span class="sculpt-label">Rough</span>
           <input id="sculpt-material-roughness" type="range" min="0" max="100" step="1" value="65" />
-          <output id="sculpt-material-roughness-value" class="sculpt-value">65%</output>
         </label>
         <div class="sculpt-actions">
           <button id="sculpt-undo" type="button" title="Undo last edit (Z)" disabled>Undo <kbd>Z</kbd></button>
@@ -266,12 +257,10 @@
           <label class="sculpt-range">
             <span class="sculpt-label">Metal</span>
             <input id="sculpt-m-material-metalness" type="range" min="0" max="100" step="1" value="0" />
-            <output id="sculpt-m-material-metalness-value" class="sculpt-value">0%</output>
           </label>
           <label class="sculpt-range">
             <span class="sculpt-label">Rough</span>
             <input id="sculpt-m-material-roughness" type="range" min="0" max="100" step="1" value="65" />
-            <output id="sculpt-m-material-roughness-value" class="sculpt-value">65%</output>
           </label>
         </div>
 
@@ -279,7 +268,6 @@
           <label class="sculpt-range">
             <span class="sculpt-label">Size</span>
             <input id="sculpt-m-size" type="range" min="5" max="80" step="1" value="25" />
-            <output id="sculpt-m-size-value" class="sculpt-value">25 cm</output>
           </label>
         </div>
 
@@ -287,7 +275,6 @@
           <label class="sculpt-range" data-csg-only>
             <span class="sculpt-label">Smooth</span>
             <input id="sculpt-m-smoothness" type="range" min="0" max="100" step="1" value="50" />
-            <output id="sculpt-m-smoothness-value" class="sculpt-value">50%</output>
           </label>
         </div>
 
@@ -302,7 +289,6 @@
           <label class="sculpt-range" data-deformation-only>
             <span class="sculpt-label">Strength</span>
             <input id="sculpt-m-strength" type="range" min="10" max="100" step="1" value="100" />
-            <output id="sculpt-m-strength-value" class="sculpt-value">100%</output>
           </label>
         </div>
 
