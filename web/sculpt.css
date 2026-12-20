@@ -596,6 +596,7 @@
   #sculpt-ui[data-foldout="material"] #sculpt-m-panel-material,
   #sculpt-ui[data-foldout="size"] #sculpt-m-panel-size,
   #sculpt-ui[data-foldout="smooth"] #sculpt-m-panel-smooth,
+  #sculpt-ui[data-foldout="csg-strength"] #sculpt-m-panel-csg-strength,
   #sculpt-ui[data-foldout="strength"] #sculpt-m-panel-strength,
   #sculpt-ui[data-foldout="more"] #sculpt-m-panel-more {
     display: block;
@@ -608,6 +609,8 @@
   #sculpt-ui[data-deformation] #sculpt-m-panel-material,
   #sculpt-ui[data-deformation] #sculpt-m-fold-smooth,
   #sculpt-ui[data-deformation] #sculpt-m-panel-smooth,
+  #sculpt-ui[data-deformation] #sculpt-m-fold-csg-strength,
+  #sculpt-ui[data-deformation] #sculpt-m-panel-csg-strength,
   #sculpt-ui:not([data-deformation]) #sculpt-m-fold-strength,
   #sculpt-ui:not([data-deformation]) #sculpt-m-panel-strength {
     display: none;

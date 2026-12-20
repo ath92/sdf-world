@@ -142,6 +142,10 @@
           <output id="sculpt-size-value" class="sculpt-value">25 cm</output>
         </label>
         <label class="sculpt-range" data-csg-only>
+          <span class="sculpt-label">Strength</span>
+          <input id="sculpt-csg-strength" type="range" min="10" max="100" step="1" value="100" />
+        </label>
+        <label class="sculpt-range" data-csg-only>
           <span class="sculpt-label">Smooth</span>
           <input id="sculpt-smoothness" type="range" min="0" max="100" step="1" value="50" />
           <output id="sculpt-smoothness-value" class="sculpt-value">50%</output>
@@ -231,6 +235,10 @@
           <span class="m-fold-icon" aria-hidden="true">≈</span>
           <span id="sculpt-m-smooth-label" class="m-fold-label">50%</span>
         </button>
+        <button id="sculpt-m-fold-csg-strength" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-csg-strength">
+          <span class="m-fold-icon" aria-hidden="true">🪶</span>
+          <span id="sculpt-m-csg-strength-label" class="m-fold-label">100%</span>
+        </button>
         <button id="sculpt-m-fold-strength" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-strength">
           <span class="m-fold-icon" aria-hidden="true">💪</span>
           <span id="sculpt-m-strength-label" class="m-fold-label">100%</span>
@@ -280,6 +288,13 @@
             <span class="sculpt-label">Smooth</span>
             <input id="sculpt-m-smoothness" type="range" min="0" max="100" step="1" value="50" />
             <output id="sculpt-m-smoothness-value" class="sculpt-value">50%</output>
+          </label>
+        </div>
+
+        <div id="sculpt-m-panel-csg-strength" class="m-panel">
+          <label class="sculpt-range" data-csg-only>
+            <span class="sculpt-label">Strength</span>
+            <input id="sculpt-m-csg-strength" type="range" min="10" max="100" step="1" value="100" />
           </label>
         </div>
 

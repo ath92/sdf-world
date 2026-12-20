@@ -16,6 +16,7 @@
 
 mod actors;
 mod camera;
+mod dab;
 mod edit_worker;
 mod gpu;
 mod input;
@@ -620,6 +621,8 @@ struct App {
     tool_before_cut_pipe: EditTool,
     brush: f64,
     smoothness: f64,
+    /// Add/cut dab strength in the sculpt workspace; 1.0 is a full hemisphere.
+    brush_strength: f64,
     deformation_strength: f64,
     /// 0 = inherit; 1.. = index into `EDITOR_MATERIAL_PRESETS`; the custom
     /// material is the value after the presets.
@@ -803,6 +806,7 @@ impl App {
             tool_before_cut_pipe: EditTool::Off,
             brush: 0.5,
             smoothness: 0.8,
+            brush_strength: 1.0,
             deformation_strength: 1.0,
             material_preset,
             custom_material: DEFAULT_CUSTOM_MATERIAL,
@@ -1029,6 +1033,9 @@ impl App {
         }
         if let Some(strength) = frame.deformation_strength_request {
             self.deformation_strength = strength.clamp(0.1, 1.0);
+        }
+        if let Some(strength) = frame.brush_strength_request {
+            self.brush_strength = strength.clamp(0.1, 1.0);
         }
         if let Some(preset) = frame.material_request {
             self.material_preset = preset.min(MATERIAL_CUSTOM);
@@ -2258,17 +2265,7 @@ impl App {
         let Some((_, centre)) = self.sculpt_picker.trace(revision, ray) else {
             return false;
         };
-        let field = &revision.scene;
-        let e = 0.001;
-        let normal = Vec3::new(
-            field.eval(centre + Vec3::new(e, 0.0, 0.0))
-                - field.eval(centre - Vec3::new(e, 0.0, 0.0)),
-            field.eval(centre + Vec3::new(0.0, e, 0.0))
-                - field.eval(centre - Vec3::new(0.0, e, 0.0)),
-            field.eval(centre + Vec3::new(0.0, 0.0, e))
-                - field.eval(centre - Vec3::new(0.0, 0.0, e)),
-        )
-        .normalize_or_zero();
+        let normal = dab::surface_normal(&revision.scene, centre);
         let forward = (view.camera.target - view.camera.eye).normalize_or_zero();
         let right = forward.cross(view.camera.up).normalize_or_zero();
         let up = right.cross(forward);
@@ -3111,12 +3108,22 @@ impl App {
             return false;
         }
         let started = Instant::now();
+        // Below 100% strength a sculpt dab needs the surface normal at the
+        // pick to sink (add) or raise (cut) its sphere. Full strength skips
+        // the extra field evaluations, and non-sculpt dabs never compute it.
+        let mut normal = Vec3::ZERO;
         let hit = if sculpt {
             let base = self
                 .sculpt_dabs
                 .as_ref()
                 .map_or(revision, |dabs| &dabs.base);
-            self.sculpt_picker.trace(base, ray)
+            let hit = self.sculpt_picker.trace(base, ray);
+            if self.brush_strength < 1.0 {
+                if let Some((_, point)) = hit {
+                    normal = dab::surface_normal(&base.scene, point);
+                }
+            }
+            hit
         } else {
             trace_scene(&ray, revision.lipschitz.max(1.0), |point| {
                 self.pending_stamps
@@ -3179,6 +3186,17 @@ impl App {
             });
             self.sculpt_radius_px = self.brush_radius_px(centre);
         }
+        // Below 100% strength the dab displaces the surface by
+        // strength * radius instead of a full hemisphere: a lower hill for
+        // add, a shallower indentation for cut. `normal` stays zero outside
+        // the sculpt workspace, which leaves those dabs at full strength.
+        let centre = dab::strength_dab_centre(
+            centre,
+            normal,
+            self.brush,
+            self.brush_strength,
+            op.is_subtract(),
+        );
         self.apply_sphere(
             op,
             centre,
@@ -3987,6 +4005,15 @@ impl App {
         self.hud
             .sculpt_m_strength_label
             .set_inner_text(&format!("{strength}%"));
+        let csg_strength = format!("{:.0}", self.brush_strength * 100.0);
+        for range in [&self.hud.sculpt_csg_strength, &self.hud.sculpt_m_csg_strength] {
+            if range.value() != csg_strength {
+                range.set_value(&csg_strength);
+            }
+        }
+        self.hud
+            .sculpt_m_csg_strength_label
+            .set_inner_text(&format!("{csg_strength}%"));
         let smooth = format!("{smoothness:.0}");
         for (range, value) in [
             (&self.hud.sculpt_smoothness, &self.hud.sculpt_smoothness_value),
@@ -4333,6 +4360,17 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = range.add_event_listener_with_callback("input", closure.as_ref().unchecked_ref());
         closure.forget();
     }
+    for range in [&hud.sculpt_csg_strength, &hud.sculpt_m_csg_strength] {
+        let source = range.clone();
+        let input = Rc::clone(input);
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            if let Ok(percent) = source.value().parse::<f64>() {
+                input.borrow_mut().brush_strength_request = Some(percent / 100.0);
+            }
+        });
+        let _ = range.add_event_listener_with_callback("input", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
     for range in [&hud.sculpt_smoothness, &hud.sculpt_m_smoothness] {
         let source = range.clone();
         let input = Rc::clone(input);
@@ -4370,6 +4408,7 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         (hud.sculpt_m_fold_material.clone(), "material"),
         (hud.sculpt_m_fold_size.clone(), "size"),
         (hud.sculpt_m_fold_smooth.clone(), "smooth"),
+        (hud.sculpt_m_fold_csg_strength.clone(), "csg-strength"),
         (hud.sculpt_m_fold_strength.clone(), "strength"),
         (hud.sculpt_m_fold_more.clone(), "more"),
     ];
@@ -4405,6 +4444,16 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         DRAG_PERCENT_PER_PX,
         input,
         |input, percent| input.smoothness_request = Some(percent / 100.0),
+    );
+    wire_drag_button(
+        &hud.sculpt_ui,
+        &hud.sculpt_m_fold_csg_strength,
+        &hud.sculpt_m_csg_strength,
+        "csg-strength",
+        &fold_buttons,
+        DRAG_PERCENT_PER_PX,
+        input,
+        |input, percent| input.brush_strength_request = Some(percent / 100.0),
     );
     wire_drag_button(
         &hud.sculpt_ui,
@@ -4643,6 +4692,7 @@ struct Hud {
     sculpt_size_value: HtmlElement,
     sculpt_strength: HtmlInputElement,
     sculpt_strength_value: HtmlElement,
+    sculpt_csg_strength: HtmlInputElement,
     sculpt_smoothness: HtmlInputElement,
     sculpt_smoothness_value: HtmlElement,
     sculpt_material: HtmlSelectElement,
@@ -4662,18 +4712,21 @@ struct Hud {
     sculpt_m_fold_size: HtmlButtonElement,
     sculpt_m_fold_smooth: HtmlButtonElement,
     sculpt_m_fold_strength: HtmlButtonElement,
+    sculpt_m_fold_csg_strength: HtmlButtonElement,
     sculpt_m_fold_more: HtmlButtonElement,
     sculpt_m_swatch: HtmlElement,
     sculpt_m_subtitle: HtmlElement,
     sculpt_m_size_label: HtmlElement,
     sculpt_m_smooth_label: HtmlElement,
     sculpt_m_strength_label: HtmlElement,
+    sculpt_m_csg_strength_label: HtmlElement,
     sculpt_m_size: HtmlInputElement,
     sculpt_m_size_value: HtmlElement,
     sculpt_m_smoothness: HtmlInputElement,
     sculpt_m_smoothness_value: HtmlElement,
     sculpt_m_strength: HtmlInputElement,
     sculpt_m_strength_value: HtmlElement,
+    sculpt_m_csg_strength: HtmlInputElement,
     sculpt_m_material: HtmlSelectElement,
     sculpt_m_material_editor: MaterialEditorControls,
     sculpt_m_quality: HtmlSelectElement,
@@ -4735,6 +4788,7 @@ impl Hud {
             sculpt_size_value: element(document, "sculpt-size-value")?,
             sculpt_strength: element(document, "sculpt-strength")?,
             sculpt_strength_value: element(document, "sculpt-strength-value")?,
+            sculpt_csg_strength: element(document, "sculpt-csg-strength")?,
             sculpt_smoothness: element(document, "sculpt-smoothness")?,
             sculpt_smoothness_value: element(document, "sculpt-smoothness-value")?,
             sculpt_material: element(document, "sculpt-material")?,
@@ -4752,18 +4806,21 @@ impl Hud {
             sculpt_m_fold_size: element(document, "sculpt-m-fold-size")?,
             sculpt_m_fold_smooth: element(document, "sculpt-m-fold-smooth")?,
             sculpt_m_fold_strength: element(document, "sculpt-m-fold-strength")?,
+            sculpt_m_fold_csg_strength: element(document, "sculpt-m-fold-csg-strength")?,
             sculpt_m_fold_more: element(document, "sculpt-m-fold-more")?,
             sculpt_m_swatch: element(document, "sculpt-m-swatch")?,
             sculpt_m_subtitle: element(document, "sculpt-m-subtitle")?,
             sculpt_m_size_label: element(document, "sculpt-m-size-label")?,
             sculpt_m_smooth_label: element(document, "sculpt-m-smooth-label")?,
             sculpt_m_strength_label: element(document, "sculpt-m-strength-label")?,
+            sculpt_m_csg_strength_label: element(document, "sculpt-m-csg-strength-label")?,
             sculpt_m_size: element(document, "sculpt-m-size")?,
             sculpt_m_size_value: element(document, "sculpt-m-size-value")?,
             sculpt_m_smoothness: element(document, "sculpt-m-smoothness")?,
             sculpt_m_smoothness_value: element(document, "sculpt-m-smoothness-value")?,
             sculpt_m_strength: element(document, "sculpt-m-strength")?,
             sculpt_m_strength_value: element(document, "sculpt-m-strength-value")?,
+            sculpt_m_csg_strength: element(document, "sculpt-m-csg-strength")?,
             sculpt_m_material: element(document, "sculpt-m-material")?,
             sculpt_m_material_editor: MaterialEditorControls::new(document, "sculpt-m-material")?,
             sculpt_m_quality: element(document, "sculpt-m-quality")?,
@@ -4889,6 +4946,8 @@ impl Hud {
         }
         self.sculpt_smoothness.set_disabled(tool.is_deformation());
         self.sculpt_m_smoothness.set_disabled(tool.is_deformation());
+        self.sculpt_csg_strength.set_disabled(tool.is_deformation());
+        self.sculpt_m_csg_strength.set_disabled(tool.is_deformation());
     }
 
     fn sync_brush_operation(&self, tool: EditTool) {
