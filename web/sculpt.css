@@ -393,29 +393,6 @@
   font-weight: 600;
 }
 
-.sculpt-exit {
-  position: absolute;
-  top: 20px;
-  right: 20px;
-  padding: 8px 12px;
-  border: 1px solid var(--sculpt-line);
-  border-radius: 999px;
-  background: rgba(15, 14, 13, 0.55);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  color: #b9a999;
-  font-size: 10.5px;
-  letter-spacing: 0.03em;
-  text-decoration: none;
-  pointer-events: auto;
-  transition: border-color 120ms ease, color 120ms ease;
-}
-
-.sculpt-exit:hover {
-  border-color: rgba(255, 225, 195, 0.28);
-  color: #fff7ee;
-}
-
 /* The brush ring replaces the system cursor over the viewport. It sits under
    the shelf so controls stay legible. */
 #brush-cursor {
@@ -455,8 +432,7 @@
   /* The scene fills the screen; the desktop shelf panel is replaced by the
      floating chrome below. */
   #view[data-sculpt-mode] ~ #sculpt-ui .sculpt-panel,
-  #view[data-sculpt-mode] ~ #sculpt-ui .sculpt-hint,
-  #view[data-sculpt-mode] ~ #sculpt-ui .sculpt-exit:not(.m-exit) {
+  #view[data-sculpt-mode] ~ #sculpt-ui .sculpt-hint {
     display: none;
   }
 
@@ -677,11 +653,6 @@
   .m-gestures b {
     color: var(--sculpt-ink);
     font-weight: 600;
-  }
-
-  .sculpt-exit.m-exit {
-    position: static;
-    display: inline-block;
   }
 }
 
