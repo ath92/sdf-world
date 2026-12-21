@@ -29,6 +29,8 @@
   top: 20px;
   left: 20px;
   width: 238px;
+  max-height: calc(100dvh - 60px);
+  overflow: auto;
   padding: 16px 16px 13px;
   border: 1px solid var(--sculpt-line);
   border-radius: 16px;
@@ -575,6 +577,7 @@
   #sculpt-ui[data-foldout="smooth"] #sculpt-m-panel-smooth,
   #sculpt-ui[data-foldout="csg-strength"] #sculpt-m-panel-csg-strength,
   #sculpt-ui[data-foldout="strength"] #sculpt-m-panel-strength,
+  #sculpt-ui[data-foldout="symmetry"] #sculpt-m-panel-symmetry,
   #sculpt-ui[data-foldout="more"] #sculpt-m-panel-more {
     display: block;
   }
@@ -704,4 +707,79 @@
   border-radius: 50%;
   transform: translate(-50%, -50%);
   background: rgba(255, 255, 255, 0.65);
+}
+
+/* Reflection controls follow the existing sculpt shelf palette. */
+.symmetry-settings {
+  margin-bottom: 12px;
+}
+.symmetry-row, .symmetry-axes {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.symmetry-row {
+  justify-content: space-between;
+}
+.symmetry-settings button {
+  min-height: 29px;
+  padding: 4px 8px;
+  border: 1px solid var(--sculpt-line);
+  border-radius: 7px;
+  color: var(--sculpt-ink);
+  background: rgba(255, 240, 220, 0.045);
+  font: 600 11px var(--sans);
+  cursor: pointer;
+}
+.symmetry-settings button[aria-pressed="true"] {
+  border-color: var(--sculpt-accent);
+  color: var(--sculpt-accent);
+  background: rgba(228, 163, 116, 0.12);
+}
+.symmetry-axes button {
+  min-width: 29px;
+}
+.symmetry-options {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--sculpt-muted);
+}
+.symmetry-options summary {
+  cursor: pointer;
+}
+.symmetry-offsets {
+  display: flex;
+  gap: 5px;
+  margin: 8px 0;
+}
+.symmetry-offsets label {
+  flex: 1;
+  min-width: 0;
+}
+.symmetry-offsets input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  color: var(--sculpt-ink);
+  background: rgba(255, 240, 220, 0.05);
+  border: 1px solid var(--sculpt-line);
+  border-radius: 5px;
+  padding: 4px 2px;
+}
+.symmetry-guide {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+#symmetry-overlay {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+  pointer-events: none;
+}
+@media (max-width: 720px), (any-pointer: coarse) {
+  .symmetry-settings { margin-bottom: 0; }
+  .symmetry-settings button { min-height: 40px; }
 }

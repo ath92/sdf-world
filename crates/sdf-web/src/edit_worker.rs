@@ -39,6 +39,7 @@ const FIELD_WIRE_MAGIC: u32 = 0x5344_4646;
 const SHAPE_SPHERE: u32 = 0;
 const SHAPE_TUBE: u32 = 1;
 const SHAPE_SPHERE_CHAIN: u32 = 2;
+const SHAPE_MIRRORED_SPHERE: u32 = 3;
 
 type WorkerReply = (f64, Float64Array, f64, Vec<f64>);
 
@@ -677,7 +678,21 @@ fn encode_request(
             edit.op.blend(),
             f64::from(fields.suffix_ids[index]),
         ]);
-        if let Some((center, radius)) = sphere(node) {
+        if let Node::Mirror { symmetry, child } = node {
+            let (center, radius) = sphere(child).ok_or("edit worker requires a mirrored sphere")?;
+            let origin = symmetry.origin();
+            data.push(f64::from(SHAPE_MIRRORED_SPHERE));
+            data.extend([
+                center.x,
+                center.y,
+                center.z,
+                radius,
+                f64::from(symmetry.axes()),
+                origin.x,
+                origin.y,
+                origin.z,
+            ]);
+        } else if let Some((center, radius)) = sphere(node) {
             data.push(f64::from(SHAPE_SPHERE));
             data.extend([center.x, center.y, center.z, radius]);
         } else if let Some((radius, segments)) = tube(node) {
@@ -975,6 +990,14 @@ fn decode_request(
                             .map(|(a, b)| Node::capsule(a, b, radius)),
                     )
                 }
+            }
+            shape if shape == SHAPE_MIRRORED_SPHERE as usize => {
+                let center = values.vec3()?;
+                let radius = values.number()?;
+                let axes = u8::try_from(values.count()?).map_err(|_| "invalid symmetry axes")?;
+                let origin = values.vec3()?;
+                let symmetry = sdf_core::Symmetry::new(axes, origin).ok_or("invalid symmetry")?;
+                Node::mirror(symmetry, Node::translate(center, Node::sphere(radius)))
             }
             shape if shape == SHAPE_SPHERE_CHAIN as usize => {
                 let radius = values.number()?;

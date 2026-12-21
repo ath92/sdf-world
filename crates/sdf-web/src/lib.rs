@@ -25,6 +25,7 @@ mod perf;
 mod preview_pacing;
 mod scenes;
 mod shooter;
+mod symmetry;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -52,7 +53,7 @@ use sdf_core::player::{CutPipe, PlayerPhysics};
 use sdf_core::revision::{DeformationState, EditSession};
 use sdf_core::{
     Aabb, Camera, Coverage, EditHandle, EditList, EditOp, Material, MaterialId, Node, Ray,
-    RenderSettings, RevisionRef, SceneRevision, Vec3, Warp,
+    RenderSettings, RevisionRef, SceneRevision, Symmetry, Vec3, Warp,
 };
 use sdf_gpu::{
     ClipmapMaterialSampling, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, DebugView,
@@ -459,6 +460,7 @@ struct SculptView {
 /// climb the new clay being added during this drag.
 struct SculptDabStroke {
     base: RevisionRef,
+    symmetry: Symmetry,
     pacing: PreviewPacing,
 }
 
@@ -488,6 +490,7 @@ impl SculptPicker {
 /// absolute displacement in that plane, so intermediate samples can be dropped.
 struct ActiveDeformation {
     tool: EditTool,
+    symmetry: Symmetry,
     centre: Vec3,
     normal: Vec3,
     radius: f64,
@@ -553,6 +556,7 @@ impl ActiveDeformation {
                 let metres_per_pixel = self.radius / self.radius_px;
                 let delta = (self.right * dx - self.up * dy) * metres_per_pixel;
                 Warp::grab(self.centre + delta, radius * metres_per_pixel, delta)
+                    .and_then(|warp| warp.with_symmetry(self.symmetry))
             }
             EditTool::Pinch | EditTool::Expand => {
                 let sign = if self.tool == EditTool::Pinch {
@@ -563,6 +567,7 @@ impl ActiveDeformation {
                 let travel = (2.0 * distance / self.radius_px).min(1.0);
                 let strength = sign * MAX_PINCH_STRENGTH * self.strength * travel;
                 Warp::pinch(self.centre, self.radius, self.normal, strength)
+                    .and_then(|warp| warp.with_symmetry(self.symmetry))
             }
             _ => None,
         }
@@ -625,6 +630,7 @@ struct App {
     /// Defaults to half strength so dabs start shallow.
     brush_strength: f64,
     deformation_strength: f64,
+    symmetry: symmetry::Settings,
     /// 0 = inherit; 1.. = index into `EDITOR_MATERIAL_PRESETS`; the custom
     /// material is the value after the presets.
     material_preset: usize,
@@ -809,6 +815,7 @@ impl App {
             smoothness: 0.8,
             brush_strength: 0.5,
             deformation_strength: 1.0,
+            symmetry: symmetry::Settings::default(),
             material_preset,
             custom_material: DEFAULT_CUSTOM_MATERIAL,
             next_spray: None,
@@ -1037,6 +1044,13 @@ impl App {
         }
         if let Some(strength) = frame.brush_strength_request {
             self.brush_strength = strength.clamp(0.1, 1.0);
+        }
+        if self.is_sculpt() && !frame.symmetry_actions.is_empty() {
+            for action in &frame.symmetry_actions {
+                self.symmetry.apply(*action);
+            }
+            self.sync_symmetry_ui();
+            self.prepare_symmetry_preview();
         }
         if let Some(preset) = frame.material_request {
             self.material_preset = preset.min(MATERIAL_CUSTOM);
@@ -1403,15 +1417,62 @@ impl App {
         self.brush_radius() * focal / depth
     }
 
+    fn active_symmetry(&self) -> Symmetry {
+        self.sculpt_deformation
+            .as_ref()
+            .map(|active| active.symmetry)
+            .or_else(|| self.sculpt_dabs.as_ref().map(|dabs| dabs.symmetry))
+            .unwrap_or_else(|| self.symmetry.active())
+    }
+
+    fn prepare_symmetry_preview(&mut self) {
+        let symmetry = self.symmetry.active();
+        if self.is_sculpt()
+            && self.edit_tool.is_deformation()
+            && self.sculpt_volume_enabled
+            && symmetry.enabled()
+        {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.prepare_symmetric_sculpt_volume(symmetry);
+            }
+        }
+    }
+
+    fn sync_symmetry_ui(&self) {
+        self.hud.symmetry.sync(self.symmetry);
+        self.hud.symmetry_mobile.sync(self.symmetry);
+        self.hud
+            .sculpt_m_symmetry_label
+            .set_inner_text(&self.symmetry.label());
+    }
+
+    fn draw_symmetry(&self, brush: Option<(Vec3, f64)>, subtract: bool) {
+        if self.is_sculpt() && self.started && !self.pointer_locked && !self.hud.sculpt_ui.hidden()
+        {
+            self.hud.symmetry_overlay.draw(
+                self.sculpt_view(),
+                self.active_symmetry(),
+                self.symmetry.guides,
+                self.bounds,
+                brush,
+                subtract,
+            );
+        } else {
+            self.hud.symmetry_overlay.hide();
+        }
+    }
+
     /// Draw the brush ring at the pointer, sized by the world brush radius
     /// projected at the surface under it.
     fn update_sculpt_cursor(&mut self) {
         if !self.is_sculpt() || !self.started || self.pointer_locked {
             self.hud.brush_cursor.set_hidden(true);
+            self.draw_symmetry(None, false);
             return;
         }
         let Some(mut position) = self.input.borrow().cursor() else {
             self.hud.brush_cursor.set_hidden(true);
+            self.draw_symmetry(None, false);
             return;
         };
         let active = self.sculpt_deformation.as_ref();
@@ -1447,6 +1508,7 @@ impl App {
             }
         } else {
             self.hud.brush_cursor.set_hidden(true);
+            self.draw_symmetry(None, false);
             return;
         };
         if let (Some(perf), Some(start)) = (&self.perf, trace_started) {
@@ -1521,6 +1583,18 @@ impl App {
             },
         );
         self.hud.brush_cursor.set_hidden(false);
+        let mirror_brush = if let Some(active) = active {
+            Some(
+                active
+                    .warp()
+                    .map_or((active.centre, active.radius), |warp| {
+                        (warp.center(), warp.radius())
+                    }),
+            )
+        } else {
+            hit.map(|point| (point, self.brush_radius()))
+        };
+        self.draw_symmetry(mirror_brush, effective.adds_material() == Some(false));
     }
 
     fn advance_stream(&mut self, between_frames: Option<Duration>) {
@@ -1990,6 +2064,7 @@ impl App {
             }
         }
         self.edit_tool = tool;
+        self.prepare_symmetry_preview();
         self.input
             .borrow_mut()
             .set_brush_enabled(!matches!(tool, EditTool::Off | EditTool::CutPipe));
@@ -2240,6 +2315,24 @@ impl App {
         }
     }
 
+    fn sculpt_capture_ready(&self) -> bool {
+        self.sculpt_volume.is_none()
+            && self.session.as_ref().is_some_and(|session| {
+                self.renderer
+                    .as_ref()
+                    .and_then(ClipmapRenderer::stream)
+                    .is_some_and(|stream| {
+                        stream.queued_revisions() == 0
+                            && stream
+                                .published_revision()
+                                .is_some_and(|published| published.number == session.number())
+                            && stream
+                                .pending_revision()
+                                .is_none_or(|pending| pending.number == session.number())
+                    })
+            })
+    }
+
     /// Capture the picked surface and screen-facing plane at pointer press.
     fn start_deformation(&mut self, tool: EditTool, press: input::BrushPress) -> bool {
         let Some(session) = self.session.as_ref() else {
@@ -2274,23 +2367,10 @@ impl App {
             .deformation()
             .with_lattice_scale(self.lattice_scale());
         let number = revision.number;
-        let stable = self.sculpt_volume.is_none()
-            && session.number() == number
-            && self
-                .renderer
-                .as_ref()
-                .and_then(ClipmapRenderer::stream)
-                .is_some_and(|stream| {
-                    stream.queued_revisions() == 0
-                        && stream
-                            .published_revision()
-                            .is_some_and(|published| published.number == number)
-                        && stream
-                            .pending_revision()
-                            .is_none_or(|pending| pending.number == number)
-                });
+        let stable = session.number() == number && self.sculpt_capture_ready();
         let radius = self.brush_radius();
         let radius_px = self.brush_radius_px(centre).max(0.5);
+        let symmetry = self.symmetry.active();
         let volume_preview = if self.sculpt_volume_enabled {
             let started = self.perf.as_ref().map(Perf::now);
             // grab_drag caps translation in the press plane and widens the
@@ -2305,7 +2385,8 @@ impl App {
                 && self.actors.is_none()
                 && self.shooter.is_empty()
                 && self.renderer.as_mut().is_some_and(|renderer| {
-                    renderer.begin_sculpt_volume_on_plane(centre, forward, travel, support)
+                    renderer
+                        .begin_symmetric_sculpt_volume(centre, forward, travel, support, symmetry)
                 });
             if accepted {
                 self.sculpt_volume = Some(SculptVolumePreview::default());
@@ -2319,6 +2400,13 @@ impl App {
                         ("revision", number as f64),
                         ("accepted", f64::from(accepted)),
                         ("stable", f64::from(stable)),
+                        ("captureRegions", symmetry.reflections().count() as f64),
+                        (
+                            "persistentBytes",
+                            self.renderer
+                                .as_ref()
+                                .map_or(0.0, |renderer| renderer.stats().persistent_bytes as f64),
+                        ),
                         ("inputStart", press.timestamp),
                     ],
                 );
@@ -2329,6 +2417,7 @@ impl App {
         };
         self.sculpt_deformation = Some(ActiveDeformation {
             tool,
+            symmetry,
             centre,
             normal: if normal.length() > 0.0 {
                 normal
@@ -2353,7 +2442,15 @@ impl App {
                 before,
             },
         });
-        self.status = format!("{} · r {:.2} m", tool.label(), self.brush_radius());
+        self.status = if symmetry.enabled() && self.sculpt_volume_enabled && !volume_preview {
+            format!(
+                "{} · GPU capture unavailable · r {:.2} m",
+                tool.label(),
+                self.brush_radius()
+            )
+        } else {
+            format!("{} · r {:.2} m", tool.label(), self.brush_radius())
+        };
         self.set_fine_region_hold(!volume_preview && self.hold_l0_until_release);
         true
     }
@@ -2553,6 +2650,10 @@ impl App {
                     // including when backpressure delayed it across frames.
                     if !self.sculpt_history_actions.is_empty()
                         || (!tool.is_deformation() && !self.can_queue_sculpt_edit())
+                        || (tool.is_deformation()
+                            && self.sculpt_volume_enabled
+                            && self.symmetry.active().enabled()
+                            && !self.sculpt_capture_ready())
                     {
                         owns_pointer = true;
                         break;
@@ -3039,7 +3140,10 @@ impl App {
                     .or_else(|| stream.published_revision())
             });
         match latest {
-            Some(revision) => self.sculpt_picker.trace(revision, ray).map(|(_, point)| point),
+            Some(revision) => self
+                .sculpt_picker
+                .trace(revision, ray)
+                .map(|(_, point)| point),
             None => self
                 .scene_field
                 .as_ref()
@@ -3181,8 +3285,10 @@ impl App {
             return false;
         };
         if sculpt {
+            let symmetry = self.symmetry.active();
             self.sculpt_dabs.get_or_insert_with(|| SculptDabStroke {
                 base: Arc::clone(revision),
+                symmetry,
                 pacing: PreviewPacing::default(),
             });
             self.sculpt_radius_px = self.brush_radius_px(centre);
@@ -3225,7 +3331,11 @@ impl App {
         };
         let stamp = BrushStamp {
             op,
-            node: Node::translate(centre, Node::sphere(radius)),
+            node: if self.is_sculpt() {
+                Node::mirrored_sphere(self.active_symmetry(), centre, radius)
+            } else {
+                Node::translate(centre, Node::sphere(radius))
+            },
             perf_start,
             pointer_timestamp,
             material,
@@ -3678,6 +3788,8 @@ impl App {
             }
         }
         if sculpt && scene_changed {
+            self.symmetry = symmetry::Settings::default();
+            self.sync_symmetry_ui();
             // The sculpt shelf starts in add mode with a soft, mid-sized brush.
             // Smooth tool variants still fall back to hard ops at 0% smoothness.
             self.edit_tool = EditTool::SmoothAdd;
@@ -3820,6 +3932,8 @@ impl App {
             // follows below so Reset camera keeps the framed view.
             if sculpt && self.pose_name.is_none() && self.input.borrow().compact_controls() {
                 self.camera.frame(bounds);
+                // Keep the default X reflection plane centered in the front view.
+                self.camera.target.x = 0.0;
             }
             self.pose_name = None;
         }
@@ -3990,7 +4104,10 @@ impl App {
             .sculpt_m_strength_label
             .set_inner_text(&format!("{strength}%"));
         let csg_strength = format!("{:.0}", self.brush_strength * 100.0);
-        for range in [&self.hud.sculpt_csg_strength, &self.hud.sculpt_m_csg_strength] {
+        for range in [
+            &self.hud.sculpt_csg_strength,
+            &self.hud.sculpt_m_csg_strength,
+        ] {
             if range.value() != csg_strength {
                 range.set_value(&csg_strength);
             }
@@ -4137,6 +4254,8 @@ fn populate_quality_select(document: &Document, select: &HtmlSelectElement) -> R
 }
 
 fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
+    hud.symmetry.wire(input);
+    hud.symmetry_mobile.wire(input);
     wire_material_editor(&hud.material_editor, input);
     wire_material_editor(&hud.sculpt_material_editor, input);
     wire_material_editor(&hud.sculpt_m_material_editor, input);
@@ -4206,7 +4325,8 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
             input.borrow_mut().shadows_request = Some(source.checked());
         });
-        let _ = checkbox.add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
+        let _ =
+            checkbox.add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
         closure.forget();
     }
     {
@@ -4306,7 +4426,8 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
             let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
                 input.borrow_mut().brush_add_request = Some(add);
             });
-            let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
+            let _ =
+                button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
             closure.forget();
         }
     }
@@ -4390,10 +4511,11 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         (hud.sculpt_m_fold_smooth.clone(), "smooth"),
         (hud.sculpt_m_fold_csg_strength.clone(), "csg-strength"),
         (hud.sculpt_m_fold_strength.clone(), "strength"),
+        (hud.sculpt_m_fold_symmetry.clone(), "symmetry"),
         (hud.sculpt_m_fold_more.clone(), "more"),
     ];
     for (button, name) in &fold_buttons {
-        if *name != "material" && *name != "more" {
+        if *name != "material" && *name != "more" && *name != "symmetry" {
             continue;
         }
         let ui = hud.sculpt_ui.clone();
@@ -4592,8 +4714,8 @@ fn wire_drag_button(
                 toggle_foldout(&ui, &all, fold);
             }
         });
-        let _ = button
-            .add_event_listener_with_callback("pointerup", closure.as_ref().unchecked_ref());
+        let _ =
+            button.add_event_listener_with_callback("pointerup", closure.as_ref().unchecked_ref());
         closure.forget();
     }
     {
@@ -4639,6 +4761,11 @@ impl MaterialEditorControls {
 }
 
 struct Hud {
+    symmetry: symmetry::Controls,
+    symmetry_mobile: symmetry::Controls,
+    symmetry_overlay: symmetry::Overlay,
+    sculpt_m_fold_symmetry: HtmlButtonElement,
+    sculpt_m_symmetry_label: HtmlElement,
     title: HtmlElement,
     fps: HtmlElement,
     stats: HtmlElement,
@@ -4727,6 +4854,11 @@ struct Hud {
 impl Hud {
     fn new(document: &Document) -> Result<Self, JsValue> {
         Ok(Self {
+            symmetry: symmetry::Controls::new(document, "sculpt")?,
+            symmetry_mobile: symmetry::Controls::new(document, "sculpt-m")?,
+            symmetry_overlay: symmetry::Overlay::new(document)?,
+            sculpt_m_fold_symmetry: element(document, "sculpt-m-fold-symmetry")?,
+            sculpt_m_symmetry_label: element(document, "sculpt-m-symmetry-label")?,
             title: element(document, "hud-title")?,
             fps: element(document, "hud-fps")?,
             stats: element(document, "hud-stats")?,
@@ -4894,10 +5026,9 @@ impl Hud {
             .sculpt_ui
             .toggle_attribute_with_force("data-deformation", tool.is_deformation());
         // Material only applies to additive dabs; subtract mode hides its UI.
-        let _ = self.sculpt_ui.toggle_attribute_with_force(
-            "data-subtract",
-            tool.adds_material() == Some(false),
-        );
+        let _ = self
+            .sculpt_ui
+            .toggle_attribute_with_force("data-subtract", tool.adds_material() == Some(false));
         let hint = match tool {
             EditTool::Grab => "Drag up to one brush radius. Longer pulls widen the brush.",
             _ => "Alt swaps Add and Subtract.",
@@ -4908,7 +5039,8 @@ impl Hud {
         self.sculpt_smoothness.set_disabled(tool.is_deformation());
         self.sculpt_m_smoothness.set_disabled(tool.is_deformation());
         self.sculpt_csg_strength.set_disabled(tool.is_deformation());
-        self.sculpt_m_csg_strength.set_disabled(tool.is_deformation());
+        self.sculpt_m_csg_strength
+            .set_disabled(tool.is_deformation());
     }
 
     fn sync_brush_operation(&self, tool: EditTool) {

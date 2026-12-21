@@ -132,6 +132,7 @@ pub struct Input {
     pub smoothness_request: Option<f64>,
     pub deformation_strength_request: Option<f64>,
     pub brush_strength_request: Option<f64>,
+    pub symmetry_actions: Vec<crate::symmetry::Action>,
     pub material_request: Option<usize>,
     pub material_color_request: Option<[u8; 3]>,
     pub material_metalness_request: Option<f64>,
@@ -665,6 +666,7 @@ impl Input {
             smoothness_request: self.smoothness_request.take(),
             deformation_strength_request: self.deformation_strength_request.take(),
             brush_strength_request: self.brush_strength_request.take(),
+            symmetry_actions: std::mem::take(&mut self.symmetry_actions),
             material_request: self.material_request.take(),
             material_color_request: self.material_color_request.take(),
             material_metalness_request: self.material_metalness_request.take(),
@@ -730,6 +732,7 @@ pub struct FrameInput {
     pub smoothness_request: Option<f64>,
     pub deformation_strength_request: Option<f64>,
     pub brush_strength_request: Option<f64>,
+    pub symmetry_actions: Vec<crate::symmetry::Action>,
     pub material_request: Option<usize>,
     pub material_color_request: Option<[u8; 3]>,
     pub material_metalness_request: Option<f64>,
@@ -948,6 +951,13 @@ pub fn install(
                 }
                 if key.type_() == "keydown" {
                     let sculpt = state.sculpt_mode;
+                    if key
+                        .target()
+                        .and_then(|target| target.dyn_into::<Element>().ok())
+                        .is_some_and(|element| element.id().contains("-symmetry-offset-"))
+                    {
+                        return;
+                    }
                     if code == "Space"
                         && key
                             .target()
@@ -1011,6 +1021,23 @@ pub fn install(
                             "Space" if state.walking() => state.jump = true,
                             "KeyT" if !sculpt => state.edit_toggle = true,
                             "KeyX" => state.edit_swap = true,
+                            "KeyM"
+                                if sculpt
+                                    && !key.ctrl_key()
+                                    && !key.meta_key()
+                                    && !key.alt_key()
+                                    && !key
+                                        .target()
+                                        .and_then(|target| target.dyn_into::<Element>().ok())
+                                        .is_some_and(|element| {
+                                            matches!(
+                                                element.local_name().as_str(),
+                                                "input" | "select" | "textarea"
+                                            )
+                                        }) =>
+                            {
+                                state.symmetry_actions.push(crate::symmetry::Action::Toggle);
+                            }
                             "KeyK"
                                 if !sculpt
                                     && !key.ctrl_key()
