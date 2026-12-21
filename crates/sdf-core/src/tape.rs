@@ -645,6 +645,41 @@ impl Compiler {
                 }
                 result
             }
+            Node::Mirror { symmetry, child } => {
+                let p_owned = ctx != Mat4::IDENTITY;
+                let p = if p_owned {
+                    self.transform_point(&ctx, point)?
+                } else {
+                    point
+                };
+                let mut q = [0; 3];
+                for axis in 0..3 {
+                    q[axis] = if symmetry.axes() & (1 << axis) != 0 {
+                        let origin = symmetry.origin()[axis];
+                        if origin == 0.0 {
+                            self.builder.emit(Op::Abs, p[axis], 0, 0)?
+                        } else {
+                            let offset = self.builder.const_reg(origin)?;
+                            let shifted = self.builder.emit(Op::Sub, p[axis], offset, 0)?;
+                            self.builder.free(offset);
+                            let folded = self.builder.unary(Op::Abs, shifted)?;
+                            self.add_const(folded, origin)?
+                        }
+                    } else {
+                        self.builder.copy(p[axis])?
+                    };
+                }
+                let result = self.node(child, Mat4::IDENTITY, q);
+                for reg in q {
+                    self.builder.free(reg);
+                }
+                if p_owned {
+                    for reg in p {
+                        self.builder.free(reg);
+                    }
+                }
+                result
+            }
             Node::RepeatMod { cell, child } => {
                 // Same addressing as `Repeat`, but every coordinate wraps
                 // instead of clamping, so the tiling is unbounded.

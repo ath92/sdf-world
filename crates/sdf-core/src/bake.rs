@@ -419,7 +419,7 @@ pub fn field_bounds(
     // per brick. A looser reuse proof can only cause an extra rebake.
     if active
         .iter()
-        .all(|&id| list.edits()[id as usize].node.translated_sphere().is_some())
+        .all(|&id| list.edits()[id as usize].node.is_sphere_dab())
     {
         return folded;
     }
@@ -479,6 +479,7 @@ fn requires_interval_only(node: &Node) -> bool {
         Node::Primitive(crate::Primitive::SampledField(field)) => field.has_multiple_levels(),
         Node::Primitive(_) => false,
         Node::Deform { .. } | Node::Repeat { .. } | Node::RepeatMod { .. } => true,
+        Node::Mirror { child, .. } => requires_interval_only(child),
         Node::Transform { child, .. }
         | Node::ScaleExact { child, .. }
         | Node::Offset { child, .. }

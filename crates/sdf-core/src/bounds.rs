@@ -177,7 +177,17 @@ impl Node {
         }
     }
 
+    pub(crate) fn is_sphere_dab(&self) -> bool {
+        match self {
+            Self::Mirror { child, .. } => child.is_sphere_dab(),
+            _ => self.translated_sphere().is_some(),
+        }
+    }
+
     pub(crate) fn sphere_interval(&self, domain: &Aabb) -> Option<Interval> {
+        if let Self::Mirror { symmetry, child } = self {
+            return child.sphere_interval(&symmetry.fold_bounds(*domain));
+        }
         let (centre, radius) = self.translated_sphere()?;
         Some(primitive_interval(
             &Primitive::Sphere { radius },
@@ -200,7 +210,9 @@ impl Node {
             Self::Primitive(_) => true,
             // The mapped AABB includes a displacement margin on every side.
             // Every point mapped inside the original box lies inside that margin.
-            Self::Deform { child, .. } => child.has_aabb_distance_bound(),
+            Self::Deform { child, .. } | Self::Mirror { child, .. } => {
+                child.has_aabb_distance_bound()
+            }
             Self::Transform { transform, child } => {
                 transform.scale.abs().max_element() <= 1.0 && child.has_aabb_distance_bound()
             }
@@ -222,6 +234,7 @@ impl Node {
         }
         match self {
             Self::Primitive(primitive) => primitive_interval(primitive, domain, Vec3::ZERO),
+            Self::Mirror { symmetry, child } => child.interval(&symmetry.fold_bounds(*domain)),
             Self::Deform { field, child } => child.interval(&field.source_bounds(domain)),
             Self::Transform { transform, child } => {
                 if let Some(interval) = self.sphere_interval(domain) {

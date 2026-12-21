@@ -44,6 +44,7 @@ pub mod render;
 pub mod revision;
 pub mod sampled_field;
 pub mod scene;
+pub mod symmetry;
 pub mod tape;
 mod world_pages;
 
@@ -110,4 +111,5 @@ pub use revision::{
     RevisionScope, SceneRevision, influence, scope_for,
 };
 pub use scene::Node;
+pub use symmetry::Symmetry;
 pub use tape::{Instr, Op, Tape, compile};

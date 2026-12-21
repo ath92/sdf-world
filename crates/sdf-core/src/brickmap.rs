@@ -1775,7 +1775,9 @@ impl Planner {
                 index
             }
             // A repeated body is a single tape; the pruner cannot split it.
-            Node::Repeat { .. } | Node::RepeatMod { .. } => self.leaf(&wrap(stack, node)),
+            Node::Mirror { .. } | Node::Repeat { .. } | Node::RepeatMod { .. } => {
+                self.leaf(&wrap(stack, node))
+            }
             // Keeping the scale in the arena would let the pruner see inside,
             // but the monotone rewrite is not worth a key of its own yet.
             Node::ScaleExact { .. } => self.leaf(&wrap(stack, node)),

@@ -66,6 +66,13 @@ pub enum Node {
         scale: f64,
         child: Box<Node>,
     },
+    /// Fold coordinates into the positive sides of the enabled reflection
+    /// planes. A sphere whose centre is in that domain evaluates the exact
+    /// minimum distance to all its reflected copies.
+    Mirror {
+        symmetry: crate::Symmetry,
+        child: Box<Node>,
+    },
     /// A finite grid of copies, centered on the origin.
     ///
     /// The child must fit inside `±cell/2` on every axis when any count is
@@ -292,6 +299,12 @@ impl Node {
                     f(hash, *scale);
                     walk(hash, child);
                 }
+                Node::Mirror { symmetry, child } => {
+                    tag(hash, 22);
+                    tag(hash, u64::from(symmetry.axes()));
+                    v3(hash, symmetry.origin());
+                    walk(hash, child);
+                }
                 Node::Repeat { cell, count, child } => {
                     tag(hash, 17);
                     v3(hash, *cell);
@@ -459,6 +472,24 @@ impl Node {
         }
     }
 
+    pub fn mirror(symmetry: crate::Symmetry, child: Node) -> Self {
+        if symmetry.enabled() {
+            Self::Mirror {
+                symmetry,
+                child: Box::new(child),
+            }
+        } else {
+            child
+        }
+    }
+
+    pub fn mirrored_sphere(symmetry: crate::Symmetry, centre: Vec3, radius: f64) -> Self {
+        Self::mirror(
+            symmetry,
+            Self::translate(symmetry.fold_point(centre), Self::sphere(radius)),
+        )
+    }
+
     pub fn eval(&self, p: Vec3) -> f64 {
         match self {
             Self::Primitive(primitive) => primitive.eval(p),
@@ -479,6 +510,7 @@ impl Node {
             Self::SmoothDifference { a, b, k } => smooth_max(a.eval(p), -b.eval(p), *k),
             Self::Offset { child, distance } => child.eval(p) - distance,
             Self::Shell { child, thickness } => child.eval(p).abs() - thickness,
+            Self::Mirror { symmetry, child } => child.eval(symmetry.fold_point(p)),
             Self::Repeat { cell, count, child } => child.eval(Vec3::new(
                 repeat_coordinate(p.x, cell.x, count[0]),
                 repeat_coordinate(p.y, cell.y, count[1]),
@@ -523,6 +555,7 @@ impl Node {
             | Self::Offset { child, .. }
             | Self::Shell { child, .. }
             | Self::Repeat { child, .. }
+            | Self::Mirror { child, .. }
             | Self::RepeatMod { child, .. } => child.max_blend_radius(),
             Self::Union(children) | Self::Intersection(children) => children
                 .iter()
@@ -579,6 +612,7 @@ impl Node {
                 }
             }
             Self::Shell { child, thickness } => child.aabb_no_smooth().expand(*thickness),
+            Self::Mirror { symmetry, child } => symmetry.mirrored_bounds(child.aabb_no_smooth()),
             // A periodic tiling has no finite extent; clip it with an
             // intersection to get usable bounds.
             Self::RepeatMod { .. } => Aabb::infinite(),
@@ -620,7 +654,9 @@ impl Node {
             | Self::SmoothDifference { a, b, .. } => a.lipschitz().max(b.lipschitz()),
             Self::ScaleExact { child, .. } => child.lipschitz(),
             Self::Offset { child, .. } | Self::Shell { child, .. } => child.lipschitz(),
-            Self::Repeat { child, .. } | Self::RepeatMod { child, .. } => child.lipschitz(),
+            Self::Mirror { child, .. }
+            | Self::Repeat { child, .. }
+            | Self::RepeatMod { child, .. } => child.lipschitz(),
         }
     }
 
@@ -694,6 +730,7 @@ impl Node {
                 }
                 child.validate_depth(depth + 1)
             }
+            Self::Mirror { child, .. } => child.validate_depth(depth + 1),
             Self::Repeat { cell, count, child } => {
                 if !cell.is_finite() || cell.min_element() <= 0.0 {
                     return Err(SceneError::RepeatCell(*cell));
@@ -734,6 +771,7 @@ impl Node {
             | Self::Offset { child, .. }
             | Self::Shell { child, .. }
             | Self::Repeat { child, .. }
+            | Self::Mirror { child, .. }
             | Self::RepeatMod { child, .. } => child.has_deformation(),
             Self::Union(children) | Self::Intersection(children) => {
                 children.iter().any(Node::has_deformation)
@@ -760,6 +798,7 @@ impl Node {
             | Self::Offset { child, .. }
             | Self::Shell { child, .. }
             | Self::Repeat { child, .. }
+            | Self::Mirror { child, .. }
             | Self::RepeatMod { child, .. } => 1 + child.node_count(),
         }
     }
@@ -779,7 +818,7 @@ impl Node {
             | Self::Offset { child, .. }
             | Self::Shell { child, .. } => child.primitive_count(),
             // There is no count to multiply by: this is the tape body.
-            Self::RepeatMod { child, .. } => child.primitive_count(),
+            Self::Mirror { child, .. } | Self::RepeatMod { child, .. } => child.primitive_count(),
             Self::Repeat { count, child, .. } => {
                 let copies = count
                     .iter()

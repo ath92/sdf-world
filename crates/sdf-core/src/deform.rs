@@ -5,6 +5,7 @@
 //! Consolidating those maps replaces the affected bricks while previous field
 //! snapshots retain their original samples through shared ownership.
 
+use crate::Symmetry;
 use crate::math::{Aabb, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -37,12 +38,17 @@ pub struct Warp {
     /// Precomputed 1/radius to replace per-call division in displacement().
     inv_radius: f64,
     kind: WarpKind,
+    symmetry: Symmetry,
+    overlap_scale: f64,
 }
 
 impl PartialEq for Warp {
     fn eq(&self, other: &Self) -> bool {
         // inv_radius is derived from radius; exclude it from equality.
-        self.center == other.center && self.radius == other.radius && self.kind == other.kind
+        self.center == other.center
+            && self.radius == other.radius
+            && self.kind == other.kind
+            && self.symmetry == other.symmetry
     }
 }
 
@@ -65,6 +71,8 @@ impl Warp {
             radius,
             inv_radius: 1.0 / radius,
             kind: WarpKind::Grab { delta },
+            symmetry: Symmetry::default(),
+            overlap_scale: 1.0,
         })
     }
 
@@ -79,7 +87,77 @@ impl Warp {
             radius,
             inv_radius: 1.0 / radius,
             kind: WarpKind::Pinch { normal, strength },
+            symmetry: Symmetry::default(),
+            overlap_scale: 1.0,
         })
+    }
+
+    /// One simultaneous, reflection-equivariant inverse map. The overlap
+    /// factor bounds the sum of the displacement gradients by the original
+    /// brush gradient, even when supports coincide at a plane.
+    pub fn with_symmetry(mut self, symmetry: Symmetry) -> Option<Self> {
+        if !symmetry.enabled() {
+            self.symmetry = Symmetry::default();
+            self.overlap_scale = 1.0;
+            return Some(self);
+        }
+        if symmetry
+            .reflections()
+            .any(|mask| !valid_support(symmetry.reflect_point(self.center, mask), self.radius))
+        {
+            return None;
+        }
+        let offset = (self.center - symmetry.origin()).abs() / self.radius;
+        let mut bound = 0.0;
+        for mask in symmetry.reflections() {
+            // At any point choose its nearest reflected centre. Every other
+            // centre is at least this far away along each differing axis.
+            let mut distance2 = 0.0;
+            for axis in 0..3 {
+                if mask & (1 << axis) != 0 {
+                    distance2 += offset[axis] * offset[axis];
+                }
+            }
+            // Both the normalized compact falloff gradient and weight are
+            // bounded by min(1, 4 * (1 - t²)). This bound tends continuously
+            // to zero as supports cease overlapping.
+            bound += (4.0 * (1.0 - distance2)).clamp(0.0, 1.0);
+        }
+        self.symmetry = symmetry;
+        self.overlap_scale = 1.0 / bound;
+        Some(self)
+    }
+
+    pub fn symmetry(&self) -> Symmetry {
+        self.symmetry
+    }
+
+    /// The individual supports and scaled motions of the simultaneous map.
+    pub fn lobes(&self) -> impl Iterator<Item = Self> + '_ {
+        self.symmetry.reflections().map(|mask| {
+            let kind = match self.kind {
+                WarpKind::Grab { delta } => WarpKind::Grab {
+                    delta: self.symmetry.reflect_vector(delta, mask) * self.overlap_scale,
+                },
+                WarpKind::Pinch { normal, strength } => WarpKind::Pinch {
+                    normal: self.symmetry.reflect_vector(normal, mask),
+                    strength: strength * self.overlap_scale,
+                },
+            };
+            Self {
+                center: self.symmetry.reflect_point(self.center, mask),
+                radius: self.radius,
+                inv_radius: self.inv_radius,
+                kind,
+                symmetry: Symmetry::default(),
+                overlap_scale: 1.0,
+            }
+        })
+    }
+
+    pub fn support_regions(&self) -> impl Iterator<Item = Aabb> + '_ {
+        self.lobes()
+            .map(|lobe| Aabb::from_center_half(lobe.center, Vec3::splat(lobe.radius)))
     }
 
     pub fn center(&self) -> Vec3 {
@@ -93,10 +171,21 @@ impl Warp {
     }
 
     pub fn support(&self) -> Aabb {
-        Aabb::from_center_half(self.center, Vec3::splat(self.radius))
+        self.symmetry.mirrored_bounds(Aabb::from_center_half(
+            self.center,
+            Vec3::splat(self.radius),
+        ))
     }
 
     fn displacement(&self, p: Vec3) -> Vec3 {
+        if self.symmetry.enabled() {
+            self.lobes().map(|lobe| lobe.local_displacement(p)).sum()
+        } else {
+            self.local_displacement(p)
+        }
+    }
+
+    fn local_displacement(&self, p: Vec3) -> Vec3 {
         let v = p - self.center;
         let t2 = (v * self.inv_radius).length_squared();
         if t2 >= 1.0 {
@@ -137,15 +226,22 @@ impl Warp {
     }
 
     fn source_bounds(&self, domain: Aabb) -> Aabb {
-        if !self.support().intersects(&domain) {
+        if !self
+            .support_regions()
+            .any(|region| region.intersects(&domain))
+        {
             return domain;
         }
-        let mut displacement_bounds = match self.kind {
-            WarpKind::Grab { delta } => {
-                Aabb::new((-delta).min(Vec3::ZERO), (-delta).max(Vec3::ZERO))
-            }
-            WarpKind::Pinch { .. } => {
-                Aabb::from_center_half(Vec3::ZERO, Vec3::splat(self.max_displacement()))
+        let mut displacement_bounds = if self.symmetry.enabled() {
+            Aabb::from_center_half(Vec3::ZERO, Vec3::splat(self.max_displacement()))
+        } else {
+            match self.kind {
+                WarpKind::Grab { delta } => {
+                    Aabb::new((-delta).min(Vec3::ZERO), (-delta).max(Vec3::ZERO))
+                }
+                WarpKind::Pinch { .. } => {
+                    Aabb::from_center_half(Vec3::ZERO, Vec3::splat(self.max_displacement()))
+                }
             }
         };
         let reach = domain.size().length() * 0.5;
@@ -163,6 +259,12 @@ impl Warp {
     fn hash_into(&self, hash: &mut u64) {
         for value in self.center.to_array().into_iter().chain([self.radius]) {
             hash_f64(hash, value);
+        }
+        if self.symmetry.enabled() {
+            hash_f64(hash, f64::from(self.symmetry.axes()));
+            for value in self.symmetry.origin().to_array() {
+                hash_f64(hash, value);
+            }
         }
         match self.kind {
             WarpKind::Grab { delta } => {
@@ -409,22 +511,19 @@ impl Lattice {
             for z in 0..2 {
                 for y in 0..2 {
                     for x in 0..2 {
-                        let corner_cell = [
-                            cell[0] + x as i32,
-                            cell[1] + y as i32,
-                            cell[2] + z as i32,
-                        ];
+                        let corner_cell =
+                            [cell[0] + x as i32, cell[1] + y as i32, cell[2] + z as i32];
                         let (corner_key, corner_local) = split_cell(corner_cell);
-                        corners[x + 2 * y + 4 * z] = cache.get(self, corner_key).map_or(
-                            Vec3::ZERO,
-                            |brick| {
-                                sample_vec(brick.samples[sample_index(
-                                    corner_local[0],
-                                    corner_local[1],
-                                    corner_local[2],
-                                )])
-                            },
-                        );
+                        corners[x + 2 * y + 4 * z] =
+                            cache.get(self, corner_key).map_or(Vec3::ZERO, |brick| {
+                                sample_vec(
+                                    brick.samples[sample_index(
+                                        corner_local[0],
+                                        corner_local[1],
+                                        corner_local[2],
+                                    )],
+                                )
+                            });
                     }
                 }
             }
@@ -478,8 +577,7 @@ impl Lattice {
         // the union of each brush's integer bounds within a brick, rather
         // than resampling whole halo bricks for a small brush.
         let mut affected = BTreeMap::<Key, Aabb>::new();
-        for warp in recent {
-            let bounds = warp.support();
+        for bounds in recent.iter().flat_map(Warp::support_regions) {
             let first = split_cell((bounds.min / self.spacing).floor().as_ivec3().to_array()).0;
             let last = split_cell((bounds.max / self.spacing).ceil().as_ivec3().to_array()).0;
             for z in first[2]..=last[2] {
@@ -519,8 +617,9 @@ impl Lattice {
                         if p == q {
                             continue;
                         }
-                        let sample =
-                            (q - p + self.displacement_cached(q, &mut cache)).as_vec3().to_array();
+                        let sample = (q - p + self.displacement_cached(q, &mut cache))
+                            .as_vec3()
+                            .to_array();
                         let entry = &mut samples[sample_index(x, y, z)];
                         differs |= *entry != sample;
                         *entry = sample;
@@ -832,7 +931,7 @@ impl DeformField {
             self.recent[common..]
                 .iter()
                 .chain(&other.recent[common..])
-                .map(Warp::support),
+                .flat_map(Warp::support_regions),
         );
         if !same_lattice {
             // Nonzero sample bounds already include the trilinear halo.
@@ -1002,12 +1101,13 @@ impl DeformField {
         if count > RECENT_LIMIT {
             return Err("deformation field has too many recent maps".into());
         }
-        if cursor.remaining() != count * WARP_WORDS {
+        let has_symmetry = cursor.remaining() == count * WARP_WORDS;
+        if !has_symmetry && cursor.remaining() != count * LEGACY_WARP_WORDS {
             return Err("deformation recent-map payload has the wrong length".into());
         }
         let mut recent = Vec::with_capacity(count);
         for _ in 0..count {
-            recent.push(decode_warp_words(&mut cursor)?);
+            recent.push(decode_warp_words(&mut cursor, has_symmetry)?);
         }
         if cursor.remaining() != 0 {
             return Err("deformation recent-map payload has trailing words".into());
@@ -1051,7 +1151,8 @@ impl DeformField {
 }
 
 const LATTICE_WIRE_MAGIC: u32 = 0x5344_464C;
-const WARP_WORDS: usize = 17;
+const LEGACY_WARP_WORDS: usize = 17;
+const WARP_WORDS: usize = 24;
 
 struct WireWords<'a> {
     words: &'a [u32],
@@ -1102,6 +1203,10 @@ fn encode_warp_words(out: &mut Vec<u32>, warp: &Warp) {
         push_f64_words(out, component);
     }
     push_f64_words(out, warp.radius);
+    out.push(u32::from(warp.symmetry.axes()));
+    for component in warp.symmetry.origin().to_array() {
+        push_f64_words(out, component);
+    }
     match warp.kind {
         WarpKind::Grab { delta } => {
             out.push(0);
@@ -1120,9 +1225,16 @@ fn encode_warp_words(out: &mut Vec<u32>, warp: &Warp) {
     }
 }
 
-fn decode_warp_words(cursor: &mut WireWords<'_>) -> Result<Warp, String> {
+fn decode_warp_words(cursor: &mut WireWords<'_>, has_symmetry: bool) -> Result<Warp, String> {
     let center = Vec3::new(cursor.f64()?, cursor.f64()?, cursor.f64()?);
     let radius = cursor.f64()?;
+    let symmetry = if has_symmetry {
+        let axes = u8::try_from(cursor.take()?).map_err(|_| "invalid symmetry axes")?;
+        let origin = Vec3::new(cursor.f64()?, cursor.f64()?, cursor.f64()?);
+        Symmetry::new(axes, origin).ok_or("invalid symmetry")?
+    } else {
+        Symmetry::default()
+    };
     let kind = cursor.take()?;
     let vector = Vec3::new(cursor.f64()?, cursor.f64()?, cursor.f64()?);
     let strength = cursor.f64()?;
@@ -1134,7 +1246,7 @@ fn decode_warp_words(cursor: &mut WireWords<'_>) -> Result<Warp, String> {
     {
         return Err("invalid deformation warp payload".into());
     }
-    Ok(Warp {
+    Warp {
         center,
         radius,
         inv_radius: 1.0 / radius,
@@ -1146,7 +1258,11 @@ fn decode_warp_words(cursor: &mut WireWords<'_>) -> Result<Warp, String> {
             },
             _ => return Err("unknown deformation warp kind".into()),
         },
-    })
+        symmetry: Symmetry::default(),
+        overlap_scale: 1.0,
+    }
+    .with_symmetry(symmetry)
+    .ok_or_else(|| "invalid reflected warp support".into())
 }
 
 #[cfg(test)]
