@@ -15,7 +15,7 @@ import { parseArgs } from 'node:util';
 
 const flags = [
   'read', 'out', 'url', 'scene', 'port', 'width', 'height', 'size', 'strength',
-  'pull-percent', 'moves', 'move-ms', 'prior', 'press-ms',
+  'pull-percent', 'moves', 'move-ms', 'prior', 'press-ms', 'symmetry',
 ];
 const { values: args } = parseArgs({
   options: {
@@ -38,6 +38,7 @@ if (args.help) {
   --press-ms N       Pause between press and movement (100 ms)
   --gpu-done         Also measure GPU queue completion callbacks (adds overhead)
   --prior N          Alternating 10 px Grabs before measurement (0)
+  --symmetry AXES    Enabled reflection axes, e.g. X or XYZ (off)
   --out PATH         Save raw perf trace
   --read PATH        Summarize a saved trace without launching a test`);
   process.exit(0);
@@ -82,6 +83,10 @@ function summarize(trace) {
     const captures = samples.filter(s => s.kind === 'sculpt-volume-begin');
     assert(captures.length === 1 && captures[0].accepted,
       'Expected one captured volume for the measured Grab; adaptive fallback is not a volume measurement');
+    if (captures[0].captureRegions !== undefined) {
+      assert.equal(captures[0].captureRegions, 2 ** (trace.workload?.symmetry?.length ?? 0),
+        'Expected a capture for each reflected brush');
+    }
     assert.equal(liveEnqueues.length, 0, 'Volume preview must not enqueue live edits');
     assert.equal(commits.length, 1, 'Volume preview must enqueue exactly one accepted commit');
     assert(!samples.some(s => s.kind === 'sculpt-volume-preview' && s.accepted === 0),
@@ -97,6 +102,9 @@ function summarize(trace) {
   const motion = samples.filter(s => s.start >= start && s.end < end);
   const of = kind => motion.filter(s => s.kind === kind);
   const presents = of('present-submit');
+  const presentedFrames = new Set(presents.map(s => s.frame));
+  const settled = samples.find(s => s.kind === 'stream' && s.start >= commit.end &&
+    s.revision === commit.revision && !s.pending && !s.queuedRevisions && !s.cameraPending && !s.detailRemaining);
   // Match each actual frame to its preview update or adaptive revision, even
   // when backpressure skipped an intermediate update or publication.
   const accepted = new Set(of('edit-enqueue').filter(s => s.accepted).map(s => s.revision));
@@ -126,7 +134,7 @@ function summarize(trace) {
     .filter(({ update }) => update.inputStart >= 0 && update.inputStart <= update.start)
     .map(({ update, present }) => present.end - update.inputStart);
   return {
-    scene, radius, radiusPx: r, url, previewMode: volume ? 'volume' : 'adaptive',
+    scene, radius, radiusPx: r, url, symmetry: trace.workload?.symmetry || "off", previewMode: volume ? 'volume' : 'adaptive',
     motionMs: round(end - start), strokes: status.strokes,
     moves: moves.length, inputDeliveryP95Ms: p95(delivered), inputDeliveryMedianMs: median(delivered),
     changes: changes.length, updatesHz: hz(changes.length), submittedFramesHz: hz(presents.length),
@@ -138,6 +146,10 @@ function summarize(trace) {
     medianPreviewToSubmitMs: median(updateLatencies), previewToSubmitP95Ms: p95(updateLatencies),
     medianMoveToSubmitMs: median(inputLatencies), moveToSubmitP95Ms: p95(inputLatencies),
     liveEnqueues: liveEnqueues.length, commits: commits.length,
+    captureRegions: samples.find(s => s.kind === 'sculpt-volume-begin')?.captureRegions ?? null,
+    persistentMiB: round(samples.find(s => s.kind === 'sculpt-volume-begin')?.persistentBytes / 1048576),
+    gpuTraceP95Ms: p95(samples.filter(s => s.kind === 'gpu-trace' && presentedFrames.has(s.frame)).map(s => s.gpuMs)),
+    settledAfterReleaseMs: round(settled?.end - release[1]),
     commitToSubmitMs: round(samples.find(s => s.kind === 'present-submit' && s.revision === commit.revision).end - release[1]),
     medianEnqueueMs: median(of('edit-enqueue').map(s => s.ms)),
     medianAdmissionToPublishMs: median(submitted.map(s => s.admissionToPublishMs).filter(v => v >= 0)),
@@ -173,6 +185,8 @@ const moveCount = number('moves', 120, 2);
 const moveMs = number('move-ms', 17, 1);
 const prior = number('prior', 0, 0);
 const pressMs = number('press-ms', 100, 0);
+const symmetry = (args.symmetry ?? '').toUpperCase();
+assert(/^[XYZ]*$/.test(symmetry) && new Set(symmetry).size === symmetry.length, 'Invalid symmetry axes');
 const url = new URL(args.url ?? 'http://127.0.0.1:8080/');
 url.searchParams.set('perf', '1');
 if (args.scene || !url.searchParams.has('scene')) {
@@ -289,6 +303,20 @@ try {
     30000, 'sculpt workspace');
   await sleep(900);
   await evaluate('document.getElementById("sculpt-grab").click()');
+  if (symmetry) {
+    await evaluate(`(() => {
+      const axes = ${JSON.stringify(symmetry)};
+      for (const axis of 'XYZ') {
+        const button = document.getElementById('sculpt-symmetry-' + axis.toLowerCase());
+        if ((button.getAttribute('aria-pressed') === 'true') !== axes.includes(axis)) button.click();
+      }
+    })()`);
+    await sleep(250);
+    if (!await evaluate('document.getElementById("sculpt-symmetry").getAttribute("aria-pressed") === "true"')) {
+      await evaluate('document.getElementById("sculpt-symmetry").click()');
+    }
+    await waitFor('document.getElementById("sculpt-symmetry").getAttribute("aria-pressed") === "true"', 2000, 'symmetry enabled');
+  }
   for (const [id, value] of [['size', size], ['strength', strength]]) {
     await evaluate(`(() => {
       const e = document.getElementById('sculpt-${id}');
@@ -357,19 +385,26 @@ try {
   await mouse('mouseReleased', px, py);
   await sleep(950);
   await waitFor(strokeSubmitted(prior + 1), 8000, 'committed Grab');
+  await waitFor(`(() => {
+    const samples = window.__sdfPerf.snapshot();
+    const commit = samples.find(s => s.kind === 'edit-enqueue' && s.accepted && s.start >= window.grabRelease);
+    const stream = samples.filter(s => s.kind === 'stream').at(-1);
+    return commit && stream?.revision === commit.revision && !stream.pending &&
+      !stream.queuedRevisions && !stream.cameraPending && !stream.detailRemaining;
+  })()`, 20000, 'committed fine-region refill');
   const data = await evaluate(`({
     times, longTasks, gpuDone: window.gpuDone, samples: window.__sdfPerf.snapshot(),
     status: {
       strokes: window.__sdfStrokes, edits: window.__sdfEdits, error: window.__sdfError ?? null,
       status: document.getElementById('hud-status')?.innerText,
     },
-    radius: document.getElementById('sculpt-size-value').textContent, scene: window.__sdfScene,
+    radius: document.getElementById('sculpt-m-size-label').textContent, scene: window.__sdfScene,
   })`);
   if (args['gpu-done']) assert(Array.isArray(data.gpuDone), 'GPU completion probe did not start');
   const trace = {
     ...data, url: url.href, exceptions, consoleLines, r, prior,
     previewMode: url.searchParams.get('sculpt_preview') === 'adaptive' ? 'adaptive' : 'volume',
-    workload: { width, height, size, strength, pullPercent, moveCount, moveMs, pressMs },
+    workload: { width, height, size, strength, pullPercent, moveCount, moveMs, pressMs, symmetry },
   };
   if (args.out) writeFileSync(args.out, JSON.stringify(trace));
   console.log(JSON.stringify(summarize(trace)));

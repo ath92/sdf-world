@@ -213,6 +213,9 @@ shading work as the number of colored edits grows. Append
 | Size slider / `[` `]` | Brush radius, 5–80 cm (for Grab the readout shows the effective radius; the authored examples scale it) |
 | Strength slider | Scale Grab, 10–100% |
 | Smooth slider | Blend width as a percentage of the radius |
+| Symmetry / `M` | Enable or disable mirrored sculpting |
+| X / Y / Z (Symmetry) | Select one or more reflection planes |
+| Plane offsets | Move planes in world metres, reset to the scene origin, show or hide guides |
 | `X` | Swap Add ↔ Subtract |
 | Undo / `Z` | Undo the last edit (one dab, or one deformation gesture) |
 | Redo / `Shift+Z` | Reapply the last undone edit |
@@ -246,6 +249,25 @@ pointer, dims off the sculpture, and turns warm when the brush is subtracting.
 On touch devices, one finger follows the same sculpt-or-orbit rule, while two
 fingers orbit and pinch-zoom around the sculpture. The shelf's Undo and Redo
 buttons mirror `Z` and `Shift+Z`.
+
+The sculpt workspace opens facing along the negative Z axis, centered on the
+X reflection plane. **Symmetry** starts disabled with X selected. X reflects across the YZ plane
+through the configured X coordinate, and Y and Z work the same way. Select
+any combination for up to eight brush locations. The colored guides show the
+world-space planes, and dashed rings show reflected brush locations even on
+the far side of the sculpture. The mobile Symmetry foldout offers the same
+settings. Plane offsets are in metres, with zero at the authored scene origin.
+Changing the scene resets the symmetry settings; changing output resolution
+preserves them.
+
+The symmetry selection is captured at the start of each gesture. Add and
+Subtract fold the brush domain with absolute coordinates, so all reflected
+spheres form one SDF operand and one undoable dab. Smooth blending is applied
+once over the combined brush field, with no additional build-up on a plane.
+Grab reflects both the support and the displacement direction in one
+simultaneous map, with bounded overlap strength. Existing geometry and
+materials are sampled at each reflected location, including asymmetric
+sculptures. A mirrored Grab remains one undoable gesture.
 
 **Grab** moves the surface that already exists. A drag snapshots the picked
 point, normal, and a screen-facing plane at press, then derives every sample
@@ -303,7 +325,16 @@ The tracer shows the new edit through L1 at once, and the ordinary region
 scheduler refills L0 while you keep sculpting. Time to first visible feedback
 drops; full-resolution convergence can take longer than an atomic rebake,
 especially when a long drag leaves fine regions across the swept path.
-Grab uses a [GPU volume preview](#measuring-grab-previews) by default.
+Grab uses a [GPU volume preview](#measuring-grab-previews) by default,
+including all symmetry combinations. Each reflected drag disk captures its
+actual local field in a reusable 96³ tile of the shared GPU texture atlas.
+Overlapping tiles are blended during tracing. The atlas grows from 6.75 MiB
+for one capture to 54 MiB for eight; its largest allocation is reused until
+the renderer is rebuilt. The preview stays visible until the committed
+revision publishes. No preview revisions are enqueued during the drag. The
+symmetry masks and offsets also travel with worker edit requests and the
+authored deformation field.
+
 The following planning and refill controls apply to adaptive clipmap previews.
 
 During an adaptive Grab, the viewer holds the finest level (L0) until release whenever
@@ -344,9 +375,10 @@ The volume path captures the published sculpture around the pick on pointer
 down. It reuses a 96³ RGBA16Float texture (6.75 MiB) and skips field
 evaluation outside the brush's reach. Each move updates the inverse warp
 without queueing a scene revision. Release queues one edit and the renderer
-keeps the last warp visible until that revision is published. A gesture that
-starts while an earlier edit is still queued can use the adaptive preview
-instead. Leave `sculpt_material=baked` off when testing it. See the
+keeps the last warp visible until that revision is published. A non-symmetric
+gesture may use the adaptive preview while an earlier edit is queued. A
+mirrored GPU gesture waits for its source revision to publish before capturing
+its regions. Leave `sculpt_material=baked` off when testing it. See the
 [browser comparison](sculpt-deformation-plan.md#gpu-volume-preview) for
 the cost of capture and the change in preview cadence.
 
@@ -358,6 +390,10 @@ node scripts/sculpt_preview_bench.mjs --port 9222 \
   --url 'http://127.0.0.1:8080/?scene=example:sculpt_portrait&perf_gpu=1' \
   --size 40 --pull-percent 75 --prior 6 --out /tmp/portrait.json
 node scripts/sculpt_preview_bench.mjs --read /tmp/portrait.json
+# Mirror across all three planes, still using the GPU volume preview.
+node scripts/sculpt_preview_bench.mjs --port 9222 \
+  --url 'http://127.0.0.1:8080/?scene=example:sculpt_portrait&perf_gpu=1' \
+  --size 25 --symmetry XYZ --out /tmp/portrait-mirror.json
 node scripts/sculpt_preview_bench.mjs --port 9222 \
   --url 'http://127.0.0.1:8080/?scene=example:sculpt_portrait&perf_gpu=1&sculpt_preview=adaptive' \
   --size 40 --pull-percent 75 --prior 6 --out /tmp/portrait-adaptive.json
@@ -372,7 +408,10 @@ unchanged geometry. `inputDeliveryP95Ms` covers the event timestamp through
 delivery to a capture listener. These measurements stop short of display
 latency. The benchmark rejects a volume run that falls back to adaptive
 previews, loses the last warp while waiting for the commit, or keeps the
-volume active on the first frame of the new revision.
+volume active on the first frame of the new revision. For mirrored Grabs it
+also checks the expected capture count. `persistentMiB` is the renderer's
+tracked allocation size at capture, and `settledAfterReleaseMs` includes the
+fine-region refill after the committed revision appears.
 
 To check the first movement, add `--press-ms 0 --gpu-done --moves 40`.
 This drops the usual 100 ms pause before the arc and requests a WebGPU
@@ -381,6 +420,37 @@ starts at the first pointer move and ends at the callback for the first
 changed frame. `submitToGpuDoneP95Ms` measures submission to callback for
 changed frames. Both include queueing and callback scheduling. Run the
 ordinary cadence test separately to avoid extra callback overhead.
+
+#### Symmetry measurements
+
+On 2026-12-20, headless Chrome with WebGPU on an Apple M4 Pro at
+1280 × 720 ran one 70-move
+Grab arc per mode from the then-default oblique camera view, with the size slider at 25 and the usual 100 ms press
+pause. The Clay Sphere history benchmark used 40 alternating-group
+Add/Subtract dabs at size 25 with edit workers enabled.
+
+| Workload | Off | X | XYZ |
+|---|---:|---:|---:|
+| Clay Sphere Grab (submitted previews/s) | 54.7 | 57.1 | 56.2 |
+| Terracotta Portrait Grab (submitted previews/s) | 54.5 | 56.1 | 55.5 |
+| Clay Sphere CSG (median input-to-submit, ms) | 35.9 | 36.3 | 37.9 |
+
+Every axis combination submitted live GPU previews and one commit per Grab.
+The Portrait XYZ arc submitted the authored revision 455 ms after release
+and completed fine-region refill at 1.17 s. A separate immediate-move run
+with GPU completion callbacks measured 25.5 ms to the first changed frame's
+completion with symmetry off and 84.1 ms with XYZ enabled. Steady motion
+cadence in that run was approximately 50 submitted previews/s with XYZ.
+Tracked GPU allocation at Portrait capture was 124.68 MiB off and 171.93 MiB
+with XYZ, an increase of 47.25 MiB for seven extra tiles.
+
+Reproduce the CSG workload with
+
+```sh
+node scripts/sculpt_addition_bench.mjs --port 9222 \
+  --url http://127.0.0.1:8080/ --modes history --history-edits 40 --size 25 \
+  --symmetry XYZ --out /tmp/scene-mirror-csg.json
+```
 
 ## Three Uprights
 

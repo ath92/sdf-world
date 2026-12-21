@@ -362,6 +362,17 @@ async function pressKey(code, key) {
   await send('Input.dispatchKeyEvent', { type: 'keyUp', code, key });
 }
 
+if (args.has('sculpt-symmetry')) {
+  const { symmetrySmoke } = await import('./sculpt_symmetry_smoke.mjs');
+  try {
+    await symmetrySmoke({ send, waitFor, state, width, height, out, args, exceptions, consoleLines });
+  } finally {
+    await send('Page.close');
+    socket.close();
+  }
+  process.exit(0);
+}
+
 if (args.has('sculpt-deform')) {
   const { sculptSmoke } = await import('./sculpt_smoke.mjs');
   try {

@@ -7,6 +7,7 @@
 //     --out /tmp/sculpt_addition_bench.json
 //
 // For sustained CSG latency, pass --modes history --history-edits 320 --size 40.
+// Add --symmetry X or --symmetry XYZ to reflect the entire workload.
 // Repeat 20 additions and 20 subtractions on the same grid, waiting for first
 // submission between clicks and full refinement only after the final click.
 //
@@ -48,6 +49,8 @@ const historyEdits = Number(args.get('history-edits') ?? 320);
 const historySize = Number(args.get('size') ?? 40);
 const editMs = args.get('edit-ms');
 const settleMs = Number(args.get('settle-ms') ?? 0);
+const symmetry = (args.get('symmetry') ?? '').toUpperCase();
+if (!/^[XYZ]*$/.test(symmetry) || new Set(symmetry).size !== symmetry.length) throw new Error('Invalid symmetry axes');
 const outPath = args.get('out');
 const imagePrefix = args.get('out-image');
 const modeNames = (args.get('modes') ?? 'baseline,baseline-serial,deformed')
@@ -245,6 +248,22 @@ async function runMode(name, mode) {
     if (!(await waitFor('!document.getElementById("sculpt-ui").hidden && window.__sdfFrames > 2'))) {
       throw new Error('Sculpt workspace did not open');
     }
+    if (symmetry) {
+      await evaluate(`(() => {
+        const axes = ${JSON.stringify(symmetry)};
+        for (const axis of 'XYZ') {
+          const button = document.getElementById('sculpt-symmetry-' + axis.toLowerCase());
+          if ((button.getAttribute('aria-pressed') === 'true') !== axes.includes(axis)) button.click();
+        }
+      })()`);
+      await sleep(250);
+      if (!await evaluate('document.getElementById("sculpt-symmetry").getAttribute("aria-pressed") === "true"')) {
+        await button('symmetry');
+      }
+      if (!await waitFor('document.getElementById("sculpt-symmetry").getAttribute("aria-pressed") === "true"')) {
+        throw new Error('Symmetry did not activate');
+      }
+    }
     // Build the shared base: 20 smooth additions on the front of the sphere.
     await button('add');
     await set('size', 15);
@@ -407,7 +426,7 @@ async function runMode(name, mode) {
     if (relevantErrors.length) throw new Error(`browser errors: ${relevantErrors.join(' | ')}`);
     if (imagePrefix) {
       await evaluate(`(() => {
-        for (const id of ['hud', 'sculpt-ui', 'shortcuts', 'overlay', 'brush-cursor', 'landings']) {
+        for (const id of ['hud', 'sculpt-ui', 'shortcuts', 'overlay', 'brush-cursor', 'symmetry-overlay', 'landings']) {
           const element = document.getElementById(id);
           if (element) element.style.visibility = 'hidden';
         }
@@ -533,6 +552,7 @@ const report = {
     height,
     editMs: editMs ?? null,
   },
+  symmetry: symmetry || "off",
   modes: [],
 };
 for (const name of modeNames) {
