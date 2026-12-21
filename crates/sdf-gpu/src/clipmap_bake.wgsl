@@ -20,12 +20,12 @@ struct BrickMeta {
     scale: f32,
     aabb_max: vec3<f32>,
     flags: u32,
-    // Exact unquantised sample extrema. The CPU reuse proof compares a new
-    // edit against these instead of the much looser continuous field range.
+    // Exact unquantised interior sample extrema, used for bake parity.
     sample_min: f32,
     sample_max: f32,
-    pad0: f32,
-    pad1: f32,
+    // Includes the six normal-stencil faces when atlas normals are enabled.
+    normal_min: f32,
+    normal_max: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: BakeParams;
@@ -182,63 +182,55 @@ fn eval_brick_material(p: vec3<f32>, slot: u32, first: u32, count: u32) -> Mater
     return MaterialSample(eval_brick_tape(p, slot), empty_material());
 }
 
-var<workgroup> samples: array<f32, 512>;
+// The 512 distance samples are followed by six 8×8 face halos. A central
+// difference needs just one extra sample along its axis, even at an edge or
+// corner. The active-list pruning domain already covers this one-voxel halo.
+var<workgroup> samples: array<f32, 896>;
 var<workgroup> brick_scale: f32;
 
 fn cell_coords(cell: u32, grid: u32) -> vec3<u32> {
     return vec3<u32>(cell % grid, (cell / grid) % grid, cell / (grid * grid));
 }
 
-fn lattice(a: i32, b: i32, c: i32) -> f32 {
-    let x = u32(clamp(a, 0, 7));
-    let y = u32(clamp(b, 0, 7));
-    let z = u32(clamp(c, 0, 7));
-    return samples[x + 8u * (y + 8u * z)];
+fn sample_coord(lid: vec3<u32>, round: u32) -> vec3<i32> {
+    if (round < 4u) {
+        return vec3<i32>(vec3<u32>(lid.x * 4u + round, lid.y, lid.z));
+    }
+    let index = (round - 4u) * 128u + lid.x + 2u * (lid.y + 8u * lid.z);
+    let face = index / 64u;
+    let u = i32(index % 8u);
+    let v = i32((index / 8u) % 8u);
+    let edge = select(-1, 8, face % 2u == 1u);
+    if (face < 2u) { return vec3<i32>(edge, u, v); }
+    if (face < 4u) { return vec3<i32>(u, edge, v); }
+    return vec3<i32>(u, v, edge);
 }
 
-/// One axis of the field gradient at a lattice point, in units of 1/h.
-///
-/// Central differences wherever the brick holds both neighbours; a
-/// second-order one-sided difference on the six brick faces, which is the only
-/// place a neighbour lives in another brick. Using only this brick's 512
-/// samples keeps the bake at one field evaluation per sample — the whole point
-/// of a corner normal instead of a wider hit-time stencil.
-fn axis_gradient(a: i32, b: i32, c: i32, axis: u32) -> f32 {
-    if (axis == 0u) {
-        if (a > 0 && a < 7) {
-            return (lattice(a + 1, b, c) - lattice(a - 1, b, c)) * 0.5;
-        }
-        if (a == 0) {
-            return (-3.0 * lattice(0, b, c) + 4.0 * lattice(1, b, c) - lattice(2, b, c)) * 0.5;
-        }
-        return (3.0 * lattice(7, b, c) - 4.0 * lattice(6, b, c) + lattice(5, b, c)) * 0.5;
+fn sample_index(p: vec3<i32>) -> u32 {
+    if (p.x < 0 || p.x > 7) {
+        return 512u + select(0u, 64u, p.x > 7) + u32(p.y + 8 * p.z);
     }
-    if (axis == 1u) {
-        if (b > 0 && b < 7) {
-            return (lattice(a, b + 1, c) - lattice(a, b - 1, c)) * 0.5;
-        }
-        if (b == 0) {
-            return (-3.0 * lattice(a, 0, c) + 4.0 * lattice(a, 1, c) - lattice(a, 2, c)) * 0.5;
-        }
-        return (3.0 * lattice(a, 7, c) - 4.0 * lattice(a, 6, c) + lattice(a, 5, c)) * 0.5;
+    if (p.y < 0 || p.y > 7) {
+        return 640u + select(0u, 64u, p.y > 7) + u32(p.x + 8 * p.z);
     }
-    if (c > 0 && c < 7) {
-        return (lattice(a, b, c + 1) - lattice(a, b, c - 1)) * 0.5;
+    if (p.z < 0 || p.z > 7) {
+        return 768u + select(0u, 64u, p.z > 7) + u32(p.x + 8 * p.y);
     }
-    if (c == 0) {
-        return (-3.0 * lattice(a, b, 0) + 4.0 * lattice(a, b, 1) - lattice(a, b, 2)) * 0.5;
-    }
-    return (3.0 * lattice(a, b, 7) - 4.0 * lattice(a, b, 6) + lattice(a, b, 5)) * 0.5;
+    return u32(p.x + 8 * (p.y + 8 * p.z));
 }
 
 fn brick_normal(a: i32, b: i32, c: i32) -> vec3<f32> {
+    let p = vec3<i32>(a, b, c);
+    let dx = vec3<i32>(1, 0, 0);
+    let dy = vec3<i32>(0, 1, 0);
+    let dz = vec3<i32>(0, 0, 1);
     let n = vec3<f32>(
-        axis_gradient(a, b, c, 0u),
-        axis_gradient(a, b, c, 1u),
-        axis_gradient(a, b, c, 2u),
+        samples[sample_index(p + dx)] - samples[sample_index(p - dx)],
+        samples[sample_index(p + dy)] - samples[sample_index(p - dy)],
+        samples[sample_index(p + dz)] - samples[sample_index(p - dz)],
     );
     let len = length(n);
-    return select(n / len, vec3<f32>(0.0, 1.0, 0.0), len <= 1e-12);
+    return select(n / len, vec3<f32>(0.0, 1.0, 0.0), len <= 2e-12);
 }
 
 @compute @workgroup_size(2, 8, 8)
@@ -277,14 +269,15 @@ fn main(
     let frame = brick_frame(cell);
     asset_sample_spacing = frame.h;
     let material_samples = params.normal_info.z;
-    for (var j: u32 = 0u; j < 4u; j = j + 1u) {
-        let corner = vec3<u32>(lid.x * 4u + j, lid.y, lid.z);
+    let rounds = select(4u, 7u, params.normal_info.x == 1u);
+    for (var j: u32 = 0u; j < rounds; j = j + 1u) {
+        let corner = sample_coord(lid, j);
         let point = frame.min + vec3<f32>(corner) * frame.h;
-        let index = corner.x + 8u * (corner.y + 8u * corner.z);
-        if (material_samples == 8u) {
+        let index = sample_index(corner);
+        if (material_samples == 8u && j < 4u) {
             let sample = eval_brick_material(point, slot, ref_first, ref_count);
             samples[index] = sample.distance;
-            write_material_sample(slot, corner, sample.material);
+            write_material_sample(slot, vec3<u32>(corner), sample.material);
         } else if (params.bake_info.x == 3u) {
             samples[index] = eval_job_fold(point, ref_first, ref_count, params.bake_info.w);
         } else {
@@ -340,6 +333,14 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
             dmin = min(dmin, samples[i]);
             dmax = max(dmax, samples[i]);
         }
+        var normal_min = dmin;
+        var normal_max = dmax;
+        if (params.normal_info.x == 1u) {
+            for (var i: u32 = 512u; i < 896u; i = i + 1u) {
+                normal_min = min(normal_min, samples[i]);
+                normal_max = max(normal_max, samples[i]);
+            }
+        }
         let scale = max(2.0 * max(abs(dmin), abs(dmax)), 1e-4);
         let flags = select(2u, 1u, dmin <= 0.0 && dmax >= 0.0);
         let bmin = brick_min;
@@ -351,8 +352,8 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
             flags,
             dmin,
             dmax,
-            0.0,
-            0.0,
+            normal_min,
+            normal_max,
         );
         brick_scale = scale;
     }
@@ -378,8 +379,8 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
     let word = (atlas_x / 4u) + words_per_row * (atlas_y + atlas_width * atlas_z);
     atlas[word] = packed;
 
-    // Per-corner normals come from the unquantised samples this workgroup
-    // already holds, so enabling them costs no extra field evaluation.
+    // All corners, including shared faces, use the same centered stencil
+    // over the unquantised field.
     if (params.normal_info.x == 1u) {
         for (var j: u32 = 0u; j < 4u; j = j + 1u) {
             let lx = i32(x0 + j);
@@ -436,14 +437,15 @@ fn gpu_main(
     let frame = brick_frame(cell);
     asset_sample_spacing = frame.h;
     let material_samples = params.normal_info.z;
-    for (var j: u32 = 0u; j < 4u; j = j + 1u) {
-        let corner = vec3<u32>(lid.x * 4u + j, lid.y, lid.z);
+    let rounds = select(4u, 7u, params.normal_info.x == 1u);
+    for (var j: u32 = 0u; j < rounds; j = j + 1u) {
+        let corner = sample_coord(lid, j);
         let point = frame.min + vec3<f32>(corner) * frame.h;
-        let index = corner.x + 8u * (corner.y + 8u * corner.z);
-        if (material_samples == 8u) {
+        let index = sample_index(corner);
+        if (material_samples == 8u && j < 4u) {
             let sample = eval_job_fold_gpu_material(point, ref_first, ref_count);
             samples[index] = sample.distance;
-            write_material_sample(slot, corner, sample.material);
+            write_material_sample(slot, vec3<u32>(corner), sample.material);
         } else {
             samples[index] = eval_job_fold_gpu(point, ref_first, ref_count);
         }

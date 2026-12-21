@@ -218,12 +218,15 @@ the analytic gradient of the R8 trilinear interpolant: the hit cell's four
 tangential corner pairs are differenced forward and blended, so the normal
 carries a forward-difference bias of roughly `h/(2R)` and an R8 quantisation
 floor near 1°. `Atlas` (selected with `SDF_CLIPMAP_NORMALS=atlas`) bakes a
-per-corner normal at every field sample — central differences of the
-*unquantised* bake samples, second-order one-sided on the six brick faces — and
-the trace blends 8 of them at the hit, exactly like the field value.
+per-corner normal at every field sample using central differences of the
+*unquantised* bake samples. Six 8×8 face planes supply the one-voxel halo
+needed at brick boundaries (384 additional samples per brick). The trace
+blends 8 normals at the hit, exactly like the field value. Edit reuse bounds
+include the halo, while R8 quantisation uses the 512 interior samples.
 
-Measured on the 2 km world against the tape-exact teacher, restricted to smooth
-non-grazing patches where a normal is well posed
+The following historical measurements used one-sided face stencils on the
+2 km world against the tape-exact teacher, restricted to smooth non-grazing
+patches where a normal is well posed
 ([`clipmap_normals_measure`](../crates/sdf-gpu/examples/clipmap_normals_measure.rs),
 1280×720 for cost, 480×270 for quality; JSON in [`harness/perf`](../harness/perf)):
 
@@ -269,26 +272,26 @@ What the numbers say:
 - **Cost.** Render time is unchanged inside the ±2 ms run-to-run spread (mean
   14.0 → 13.6 ms at 720p over the six poses, seven samples each): the atlas path
   swaps the gradient's mix chain for eight cached texel loads. The bake costs
-  5–16% more (mean 10%) because the normals reuse the workgroup's samples, so
-  there are no extra field evaluations — but the brick's 512 samples are read
-  six ways and encoded. Memory is the tradeoff: a 3D *storage* texture needs a
-  4-byte format, so the atlas is `4 · 512³` = 512 MiB and the footprint goes from
+  5–16% more (mean 10%) with the historical one-sided face stencil. The
+  centered stencil additionally evaluates the six face halos. A 3D *storage*
+  texture needs a 4-byte format, so the atlas is `4 · 512³` = 512 MiB and the footprint goes from
   ~298 MB to ~810 MB. That 810 MB is inside the 1.5 GB acceleration budget on the
   24 GB reference. The browser falls back to the field gradient if the device's
   buffer size limit is too low to initialize the normal atlas.
 
-The lower-memory shape is still worth taking for constrained targets. Two
-options, both leaving the shader interface alone:
+With centered face stencils, the six-Grab normal atlas regression compared
+7,358 shared-face samples with zero encoded channel difference. In a browser
+WebGPU A/B on Clay Sphere at 1280×720 (eight repeated overlapping Grabs), the
+visible straight brick-face bands diminished. The RMS of horizontal and vertical
+RGB second differences in the 175×175 affected-region crop fell by 29%.
+Median total GPU bake time per gesture rose from 0.23 to 0.34 ms.
+Median enqueue-to-fine-convergence time was approximately 81 ms in both runs. The displacement lattice remains
+trilinear, so deformation-lattice normal variation can still be visible.
 
-1. Write field and normal into a single `Rgba8Unorm` atlas (field in `R`, normal
-   in `GB` in the `[0,1]` encoding above) and drop the 128 MiB R8 atlas and the
-   128 MiB staging buffer: net +256 MiB instead of +512 MiB, and the
-   bake→staging→copy step disappears.
-2. Keep a separate normal atlas but bake a 1-voxel apron (10³ samples per brick,
-   about +95% field evaluations) so every corner normal is a central difference.
-   That removes the brick-face seams the one-sided stencil leaves — the faint
-   diagonal hatch in the atlas error map, and the reason coarse levels improve
-   less than the offline study predicted.
+A lower-memory option for constrained targets would write field and normal
+into a single `Rgba8Unorm` atlas (field in `R`, normal in `GB` in the
+`[0,1]` encoding above), dropping the 128 MiB R8 atlas and 128 MiB staging
+buffer for a net +256 MiB instead of +512 MiB.
 
 A 2-byte (`Rg8Unorm`) atlas does not help: the copy path needs 256-byte-aligned
 rows, so its staging buffer lands it at the same footprint.

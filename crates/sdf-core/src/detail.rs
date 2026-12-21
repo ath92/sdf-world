@@ -12,7 +12,7 @@
 //! during field edits, so the renderer only uploads the touched map spans.
 
 use crate::atlas::SlotAllocator;
-use crate::bake::{ActivePolicy, active_edits_with, field_bounds};
+use crate::bake::{ActivePolicy, active_edits_with, brick_bake_bounds};
 use crate::brickmap::{BrickmapDomain, CellPlanner, EMPTY_SLOT};
 use crate::dirty_region::project_dirty_regions;
 use crate::edit::{EditList, EditOp};
@@ -215,8 +215,8 @@ pub struct DetailBakeJob {
     pub active: Vec<u32>,
     /// Scene revision the active ids index.
     pub revision: u64,
-    /// Conservative field interval over the baked brick, used by the
-    /// outside-seed reuse proof on later revisions.
+    /// Conservative field interval over the baked brick and normal halo,
+    /// used by the outside-seed reuse proof on later revisions.
     pub bounds: (f64, f64),
 }
 
@@ -465,7 +465,7 @@ impl DetailRuntime {
         for &(tile, cell, slot) in &self.initial {
             let domain = self.tile_domain(tile)?;
             let active = active_edits_with(list, index, &domain, cell, ActivePolicy::Interval);
-            let bounds = field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz);
+            let bounds = brick_bake_bounds(list, &active, &domain, cell, lipschitz);
             jobs.push(DetailBakeJob {
                 tile,
                 cell,
@@ -618,9 +618,9 @@ impl DetailRuntime {
                 let domain = self.tile_domain(tile)?;
                 let origin = domain.origin();
                 let world_tile = Aabb::new(origin, origin + Vec3::splat(self.tile_side));
-                let clean = edit_proofs
-                    .iter()
-                    .all(|proof| proof.leaves_unchanged(&world_tile, detail.bounds));
+                let clean = edit_proofs.iter().all(|proof| {
+                    proof.leaves_unchanged(&world_tile.expand(domain.h()), detail.bounds)
+                });
                 if clean {
                     continue;
                 }
@@ -639,7 +639,7 @@ impl DetailRuntime {
                     };
                     let clean = edit_proofs
                         .iter()
-                        .all(|proof| proof.leaves_unchanged(&brick, published));
+                        .all(|proof| proof.leaves_unchanged(&brick.expand(domain.h()), published));
                     if !clean {
                         Self::mark_world(world, &mut cells);
                     }
@@ -746,7 +746,7 @@ impl DetailRuntime {
             for (cell, slot) in occupied.into_iter().zip(&mut slots) {
                 slot_for.insert(cell, slot);
                 let active = active_edits_with(list, index, &domain, cell, ActivePolicy::Interval);
-                let bounds = field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz);
+                let bounds = brick_bake_bounds(list, &active, &domain, cell, lipschitz);
                 pending.bounds.push((slot, bounds));
                 pending.jobs.push(DetailBakeJob {
                     tile,

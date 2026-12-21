@@ -271,8 +271,8 @@ struct GpuBrickMeta {
     flags: u32,
     sample_min: f32,
     sample_max: f32,
-    pad0: f32,
-    pad1: f32,
+    normal_min: f32,
+    normal_max: f32,
 }
 
 /// Stackless BVH: internal nodes have dims.x == 0; escape skips a subtree.
@@ -1283,8 +1283,8 @@ impl ClipmapRenderer {
                 flags: 0,
                 sample_min: 0.0,
                 sample_max: 0.0,
-                pad0: 0.0,
-                pad1: 0.0,
+                normal_min: 0.0,
+                normal_max: 0.0,
             };
             meta_count
         ];
@@ -4222,9 +4222,9 @@ impl ClipmapRenderer {
 
     /// Start one non-blocking readback of the queued slots' metadata.
     ///
-    /// The bake workgroup already computed exact sample min/max for R8
-    /// quantisation. Copying the meta entries here avoids re-evaluating any
-    /// field on the CPU. At most 8192 slots are read per request so a burst of
+    /// The bake workgroup already computed the extrema of all samples,
+    /// including the normal stencil halo when enabled. Copying those entries
+    /// avoids re-evaluating the field on the CPU. At most 8192 slots are read per request so a burst of
     /// edits cannot create an unbounded staging buffer; the rest stay queued.
     fn start_sample_bounds_readback(&mut self) {
         if self.sample_bounds_pending.is_some() {
@@ -4319,7 +4319,7 @@ impl ClipmapRenderer {
                         let meta = bytemuck::pod_read_unaligned::<GpuBrickMeta>(
                             &data[start..start + meta_size],
                         );
-                        bounds.push((slot, generation, meta.sample_min, meta.sample_max));
+                        bounds.push((slot, generation, meta.normal_min, meta.normal_max));
                     }
                 }
                 pending.buffer.unmap();
@@ -5870,8 +5870,9 @@ impl ClipmapRenderer {
 
     /// Exact sample extrema written beside one baked brick.
     ///
-    /// This is the same f32 range the CPU store uses for dominance proofs; it
-    /// is exposed for bake-parity tests and diagnostics.
+    /// These are the interior samples used for R8 quantisation, exposed for
+    /// bake-parity tests and diagnostics. Reuse proofs also cover normal halo
+    /// samples when the normal atlas is enabled.
     pub fn read_sample_bounds(&self, slot: u32) -> Result<(f32, f32), String> {
         let size = size_of::<GpuBrickMeta>() as u64;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -7067,6 +7068,8 @@ mod deform_shader_tests {
         assert_eq!(offset_of!(super::GpuBrickMeta, flags), 28);
         assert_eq!(offset_of!(super::GpuBrickMeta, sample_min), 32);
         assert_eq!(offset_of!(super::GpuBrickMeta, sample_max), 36);
+        assert_eq!(offset_of!(super::GpuBrickMeta, normal_min), 40);
+        assert_eq!(offset_of!(super::GpuBrickMeta, normal_max), 44);
     }
 
     #[test]

@@ -1153,6 +1153,126 @@ fn gpu_normal_atlas_beats_the_field_gradient() {
     assert!(atlas < 0.6, "atlas median {atlas:.3} deg is too high");
 }
 
+/// Repeated consolidation creates steep, sampled gradients. Independently
+/// baked neighbouring bricks must agree on their shared surface normals.
+#[test]
+fn gpu_deformed_normal_atlas_agrees_across_brick_faces() {
+    use sdf_core::{DeformField, Warp};
+    use std::{collections::HashMap, sync::Arc};
+
+    let ctx = context();
+    let mut field = DeformField::default();
+    for i in 0..6 {
+        let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let delta = Vec3::new(sign * 0.15, 0.03, 0.0);
+        let centre = Vec3::new(sign * 0.10, 0.20, 2.38) + delta;
+        let warp = Warp::grab(centre, 0.35, delta).unwrap();
+        field = field.appended(warp).consolidated();
+    }
+    let scene = Node::Deform {
+        field: Arc::new(field),
+        child: Box::new(Node::sphere(2.4)),
+    };
+    let list = EditList::new(scene.clone());
+    let index = EditIndex::build(&list);
+    let focus = Vec3::new(0.0, 0.2, 2.4);
+    let clipmap = Clipmap::around(clipmap_config(1, Coverage::Ring, 4.0), focus).unwrap();
+    let level = *clipmap.level(0).unwrap();
+    let (cx, cy, cz) = level.brick_coords(focus).unwrap();
+    let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(256)).unwrap();
+    let mut renderer = ClipmapRenderer::new(
+        ctx.device(),
+        ctx.queue(),
+        &list,
+        &index,
+        plan,
+        ClipmapRenderConfig {
+            width: 64,
+            height: 64,
+            atlas_side: 256,
+            step_scale: 1.0 / scene.lipschitz() as f32,
+            normals: sdf_gpu::ClipmapNormalSource::Atlas,
+        },
+    )
+    .unwrap();
+    renderer.build().unwrap();
+
+    let mut cached = HashMap::new();
+    let mut compared = 0;
+    let mut worst = 0_u8;
+    let mut worst_reference = 0_u8;
+    for z in cz - 2..=cz + 1 {
+        for y in cy - 4..=cy + 4 {
+            for x in cx - 4..=cx + 4 {
+                let Some(slot) = renderer.slot_of(0, (x, y, z)) else {
+                    continue;
+                };
+                for axis in 0..3 {
+                    let mut other = [x, y, z];
+                    other[axis] += 1;
+                    let Some(neighbour) = renderer.slot_of(0, (other[0], other[1], other[2]))
+                    else {
+                        continue;
+                    };
+                    for key in [slot, neighbour] {
+                        cached
+                            .entry(key)
+                            .or_insert_with(|| renderer.read_brick_normals(key).unwrap());
+                    }
+                    let a = &cached[&slot];
+                    let b = &cached[&neighbour];
+                    for v in 0..8 {
+                        for u in 0..8 {
+                            let mut corner = [0; 3];
+                            corner[axis] = 7;
+                            corner[(axis + 1) % 3] = u;
+                            corner[(axis + 2) % 3] = v;
+                            let p = renderer
+                                .sample_position(0, (x, y, z), (corner[0], corner[1], corner[2]))
+                                .unwrap();
+                            if scene.eval(p).abs() > 2.0 * level.cell_size() {
+                                continue;
+                            }
+                            let offset = |c: [u32; 3]| 4 * (c[0] + 8 * (c[1] + 8 * c[2])) as usize;
+                            let first = offset(corner);
+                            corner[axis] = 0;
+                            let second = offset(corner);
+                            let h = level.cell_size();
+                            let gradient = Vec3::new(
+                                scene.eval(p + Vec3::X * h) - scene.eval(p - Vec3::X * h),
+                                scene.eval(p + Vec3::Y * h) - scene.eval(p - Vec3::Y * h),
+                                scene.eval(p + Vec3::Z * h) - scene.eval(p - Vec3::Z * h),
+                            )
+                            .normalize();
+                            for component in 0..3 {
+                                worst =
+                                    worst.max(a[first + component].abs_diff(b[second + component]));
+                                let expected =
+                                    ((gradient[component] * 0.5 + 0.5) * 255.0).round() as u8;
+                                worst_reference =
+                                    worst_reference.max(a[first + component].abs_diff(expected));
+                            }
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "compared {compared} surface face normals, maximum encoded channel delta {worst}, CPU reference {worst_reference}"
+    );
+    assert!(compared > 1000, "insufficient shared face samples");
+    assert!(
+        worst <= 1,
+        "shared face normals differ by {worst} RGBA8 steps"
+    );
+    assert!(
+        worst_reference <= 1,
+        "centered gradient differs by {worst_reference} RGBA8 steps"
+    );
+}
+
 #[test]
 fn gpu_live_pipe_follows_camera_inside_unbaked_solid_bricks() {
     use sdf_core::player::CutPipe;

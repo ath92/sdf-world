@@ -38,8 +38,8 @@ pub mod edit_planning;
 use self::edit_planning::KnownOccupancy;
 use crate::atlas::{RunSet, SlotAllocator};
 use crate::bake::{
-    ActivePolicy, active_edits_with, dominance_active_edits_prefix, extend_dominance, field_bounds,
-    prune_domain,
+    ActivePolicy, active_edits_with, brick_bake_bounds, dominance_active_edits_prefix,
+    extend_dominance, prune_domain,
 };
 use crate::brickmap::{
     BRICK_GRID, BoxCursor, BoxOccupancyProfile, CellPlanner, EMPTY_SLOT, PRUNE_MARGIN_H,
@@ -840,6 +840,7 @@ pub struct PreparedBrick {
     pub level: usize,
     pub cell: u32,
     pub active: Vec<u32>,
+    /// Conservative enclosure of the distance and normal-stencil samples.
     pub bounds: (f64, f64),
     /// World brick this one duplicates, when another level covers the same AABB
     /// at the same brick size.
@@ -1659,7 +1660,7 @@ impl ClipmapStream {
         self.slot_bounds.get(slot as usize).copied().flatten()
     }
 
-    /// Exact sample extrema read back for one slot, if available.
+    /// Sample extrema read back for one slot, including any normal halo, if available.
     pub fn slot_sample_bounds(&self, slot: u32) -> Option<(f64, f64)> {
         self.sample_bounds.get(slot as usize).copied().flatten()
     }
@@ -1981,10 +1982,11 @@ impl ClipmapStream {
                     cell as u32,
                     ActivePolicy::Interval,
                 );
-                let (lo, hi) = field_bounds(
+                let (lo, hi) = brick_bake_bounds(
                     &revision.list,
                     &active,
-                    &domain.brick_aabb(cell as u32),
+                    &domain,
+                    cell as u32,
                     revision.lipschitz,
                 );
                 self.slot_bounds[slot as usize] = Some((lo, hi));
@@ -3879,7 +3881,7 @@ impl ClipmapStream {
                     let (lo, hi) = measure_plan_work(
                         clock,
                         timings.as_deref_mut().map(|time| &mut time.field_bounds),
-                        || field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz),
+                        || brick_bake_bounds(list, &active, &domain, cell, lipschitz),
                     );
                     let slot =
                         allocator
@@ -4069,7 +4071,7 @@ impl ClipmapStream {
                     let (lo, hi) = measure_plan_work(
                         clock,
                         timings.as_deref_mut().map(|time| &mut time.field_bounds),
-                        || field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz),
+                        || brick_bake_bounds(list, &active, &domain, cell, lipschitz),
                     );
                     slot_bounds[slot as usize] = Some((lo, hi));
                     reset_slot_samples(slot_generation, sample_bounds, slot);
@@ -5439,12 +5441,7 @@ fn plan_occupied_brick(
     let active = base_active_for(base_active, &revision.list, domain, cell, base_len, stats);
     timings.active_ms += elapsed_ms(clock, active_started);
     let bounds_started = clock.map(Clock::now);
-    let bounds = field_bounds(
-        &revision.list,
-        &active,
-        &domain.brick_aabb(cell),
-        revision.lipschitz,
-    );
+    let bounds = brick_bake_bounds(&revision.list, &active, domain, cell, revision.lipschitz);
     timings.bounds_ms += elapsed_ms(clock, bounds_started);
     bricks.push((
         position,

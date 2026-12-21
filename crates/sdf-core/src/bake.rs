@@ -462,6 +462,25 @@ pub fn field_bounds(
     }
 }
 
+/// Conservative reuse bounds for all distances consumed by a clipmap bake.
+/// The normal atlas uses a centered stencil extending one voxel beyond each
+/// brick face. Keeping that halo in the bounds also covers field-only bakes
+/// and proofs made before the GPU's sample extrema have been read back.
+pub(crate) fn brick_bake_bounds(
+    list: &EditList,
+    active: &[EditId],
+    domain: &BrickmapDomain,
+    cell: u32,
+    lipschitz: f64,
+) -> (f64, f64) {
+    field_bounds(
+        list,
+        active,
+        &domain.brick_aabb(cell).expand(domain.h()),
+        lipschitz,
+    )
+}
+
 /// True when `node` is the fBMSDF terrain primitive, possibly wrapped.
 fn is_fbm_terrain(node: &Node) -> bool {
     match node {
