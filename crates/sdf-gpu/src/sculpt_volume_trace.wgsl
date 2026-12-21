@@ -14,18 +14,24 @@ fn sculpt_requires_material(hit: Hit) -> bool {
     return sculpt_hit(hit) && sculpt_params.flags.x != 0u;
 }
 
-// The analytic compact inverse map must match sdf_core::Warp::map.
+// Sum displacements from the same input point, matching sdf_core::Warp.
 fn sculpt_map(p: vec3<f32>) -> vec3<f32> {
-    let v = p - sculpt_params.warp.xyz;
-    let unit = v / abs(sculpt_params.warp.w);
-    let t2 = dot(unit, unit);
-    if (t2 >= 1.0) { return p; }
-    let w = (1.0 - t2) * (1.0 - t2);
-    if (sculpt_params.warp.w > 0.0) {
-        return p - sculpt_params.motion.xyz * w;
+    var displacement = vec3<f32>(0.0);
+    for (var i = 0u; i < sculpt_params.flags.z; i++) {
+        let region = sculpt_params.regions[i];
+        let v = p - region.warp.xyz;
+        let unit = v / abs(region.warp.w);
+        let t2 = dot(unit, unit);
+        if (t2 >= 1.0) { continue; }
+        let w = (1.0 - t2) * (1.0 - t2);
+        if (region.warp.w > 0.0) {
+            displacement -= region.motion.xyz * w;
+        } else {
+            let n = region.motion.xyz;
+            displacement += (v - n * dot(v, n)) * (region.motion.w * w);
+        }
     }
-    let n = sculpt_params.motion.xyz;
-    return p + (v - n * dot(v, n)) * (sculpt_params.motion.w * w);
+    return p + displacement;
 }
 
 fn sculpt_material_point(hit: Hit) -> vec3<f32> {
@@ -33,32 +39,60 @@ fn sculpt_material_point(hit: Hit) -> vec3<f32> {
     return hit.p + params.focus.xyz;
 }
 
-fn sculpt_distance(p: vec3<f32>) -> f32 {
-    let source = sculpt_map(p);
-    let uv = (source - sculpt_params.grid.xyz) / (2.0 * sculpt_params.grid.w) + 0.5;
-    return textureSampleLevel(sculpt_source, sculpt_sampler, uv, 0.0).r * sculpt_params.scale.x;
+fn sculpt_sample(region: SculptRegion, index: u32, source: vec3<f32>) -> f32 {
+    let extent = textureDimensions(sculpt_source);
+    let tile = sculpt_tile(index, extent / SCULPT_VOLUME_SIDE);
+    let uv = (source - region.grid.xyz) / (2.0 * region.grid.w) + 0.5;
+    let texel = clamp(uv * f32(SCULPT_VOLUME_SIDE), vec3<f32>(0.5),
+        vec3<f32>(f32(SCULPT_VOLUME_SIDE) - 0.5));
+    let atlas_uv = (vec3<f32>(tile * SCULPT_VOLUME_SIDE) + texel) / vec3<f32>(extent);
+    return textureSampleLevel(sculpt_source, sculpt_sampler, atlas_uv, 0.0).r * region.scale.x;
 }
 
-fn sculpt_interval(ro: vec3<f32>, rd: vec3<f32>, limit: f32) -> vec2<f32> {
-    let offset = ro - sculpt_params.warp.xyz;
+fn sculpt_distance(p: vec3<f32>) -> f32 {
+    let source = sculpt_map(p);
+    if (sculpt_params.flags.z == 1u) {
+        return sculpt_sample(sculpt_params.regions[0], 0u, source);
+    }
+    // A mapped point stays inside the union of supports. Blend the captures
+    // over their filter halos to avoid a visible seam where their grids meet.
+    var sum = 0.0;
+    var total = 0.0;
+    for (var i = 0u; i < sculpt_params.flags.z; i++) {
+        let region = sculpt_params.regions[i];
+        let distance = sculpt_disk_distance(region, source);
+        let weight = clamp((region.scale.z + 2.0 * region.scale.x - distance) / region.scale.x, 0.0, 1.0);
+        if (weight > 0.0) {
+            sum += weight * sculpt_sample(region, i, source);
+            total += weight;
+        }
+    }
+    return sum / max(total, 1e-6);
+}
+
+fn sculpt_interval(region: SculptRegion, ro: vec3<f32>, rd: vec3<f32>, limit: f32) -> vec2<f32> {
+    let offset = ro - region.warp.xyz;
     let along = -dot(offset, rd);
     let radial = offset + rd * along;
-    let radius = abs(sculpt_params.warp.w);
+    let radius = abs(region.warp.w);
     let disc = radius * radius - dot(radial, radial);
-    if (disc <= 0.0) { return vec2<f32>(0.0); }
+    if (disc <= 0.0) { return vec2<f32>(limit); }
     let chord = sqrt(disc);
-    return vec2<f32>(max(along - chord, 0.0), min(along + chord, limit));
+    let lo = max(along - chord, 0.0);
+    let hi = min(along + chord, limit);
+    if (hi <= lo) { return vec2<f32>(limit); }
+    return vec2<f32>(lo, hi);
 }
 
 fn trace_sculpt_sphere(ro: vec3<f32>, rd: vec3<f32>, lo: f32, hi: f32) -> Hit {
-    let h = sculpt_params.scale.x;
+    let h = sculpt_params.regions[0].scale.x;
     let epsilon = min(params.misc.z, 0.25 * h);
     var t = lo;
     var prev_t = t;
     var prev_d = sculpt_distance(ro + rd * t);
     // A conservative field step handles the warped trilinear interpolant;
     // the voxel-sized floor and bounded scan cover near-grazing crossings.
-    for (var i = 0u; i < SCULPT_VOLUME_SIDE * 4u; i++) {
+    for (var i = 0u; i < SCULPT_VOLUME_SIDE * 4u * sculpt_params.flags.z; i++) {
         let d = sculpt_distance(ro + rd * t);
         if (d <= epsilon) {
             let ht = field_crossing(prev_t, prev_d, t, d, epsilon);
@@ -78,35 +112,61 @@ fn trace_sculpt_sphere(ro: vec3<f32>, rd: vec3<f32>, lo: f32, hi: f32) -> Hit {
         }
         prev_t = t;
         prev_d = d;
-        let next = min(t + max(d * sculpt_params.scale.y, 0.25 * h), hi);
+        let next = min(t + max(d * sculpt_params.regions[0].scale.y, 0.25 * h), hi);
         if (next <= t) { break; }
         t = next;
     }
     return miss(0u);
 }
 
-// The original clipmap owns the ray outside the sphere. The dense captured
-// field owns the whole affected interval, even cells that previously were empty.
+// Trace the union of affected intervals in order. The original clipmap owns
+// every gap; overlapping supports are sampled as a single deformation.
 fn trace_sculpt_preview(ro: vec3<f32>, rd: vec3<f32>, limit: f32, counters: ptr<function, vec4<u32>>) -> Hit {
-    var interval = sculpt_interval(ro, rd, limit);
-    if (interval.y <= interval.x) { interval = vec2<f32>(limit); }
-    let ends = vec4<f32>(0.0, interval.x, interval.y, limit);
-    var steps = 0u;
-    for (var segment = 0u; segment < 3u; segment++) {
-        let lo = ends[segment];
-        let hi = ends[segment + 1u];
-        if (hi <= lo) { continue; }
-        var hit: Hit;
-        if (segment == 1u) {
-            hit = trace_sculpt_sphere(ro, rd, lo, hi);
-        } else {
-            hit = trace_scene_range(ro, rd, lo, hi, counters);
+    var intervals: array<vec2<f32>, 8>;
+    let count = sculpt_params.flags.z;
+    for (var i = 0u; i < count; i++) {
+        let interval = sculpt_interval(sculpt_params.regions[i], ro, rd, limit);
+        var j = i;
+        while (j > 0u) {
+            if (intervals[j - 1u].x <= interval.x) { break; }
+            intervals[j] = intervals[j - 1u];
+            j--;
         }
+        intervals[j] = interval;
+    }
+    var cursor = 0.0;
+    var steps = 0u;
+    var index = 0u;
+    while (index < count) {
+        let lo = intervals[index].x;
+        var hi = intervals[index].y;
+        index++;
+        if (hi <= lo) { break; }
+        while (index < count) {
+            if (intervals[index].x > hi) { break; }
+            hi = max(hi, intervals[index].y);
+            index++;
+        }
+        if (lo > cursor) {
+            var hit = trace_scene_range(ro, rd, cursor, lo, counters);
+            steps += hit.steps;
+            if (hit.hit && hit.t < lo) {
+                hit.steps = steps;
+                return hit;
+            }
+        }
+        var hit = trace_sculpt_sphere(ro, rd, lo, hi);
         steps += hit.steps;
-        if (hit.hit && (segment != 0u || interval.x == limit || hit.t < hi)) {
+        if (hit.hit) {
             hit.steps = steps;
             return hit;
         }
+        cursor = hi;
+    }
+    if (cursor < limit) {
+        var hit = trace_scene_range(ro, rd, cursor, limit, counters);
+        hit.steps += steps;
+        return hit;
     }
     return miss(steps);
 }

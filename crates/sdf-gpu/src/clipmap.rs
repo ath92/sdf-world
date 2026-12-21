@@ -2234,6 +2234,17 @@ impl ClipmapRenderer {
         self.sculpt_volume = Some(volume);
     }
 
+    pub fn prepare_symmetric_sculpt_volume(&mut self, symmetry: sdf_core::Symmetry) {
+        self.prepare_sculpt_volume();
+        let count = symmetry.reflections().count() as u32;
+        // Never replace a live capture's texture when settings change during
+        // a gesture. Its next press will reserve the newly selected capacity.
+        let volume = self.sculpt_volume.as_mut().expect("prepared sculpt volume");
+        if volume.capture.is_none() {
+            self.stats.persistent_bytes += volume.reserve(&self.device, count);
+        }
+    }
+
     /// Capture enough space for a full-strength Grab in any direction.
     pub fn begin_sculpt_volume(&mut self, centre: Vec3, radius: f64) -> bool {
         self.begin_sculpt_volume_on_plane(centre, Vec3::Z, 0.0, 3.0 * radius)
@@ -2248,10 +2259,38 @@ impl ClipmapRenderer {
         travel: f64,
         support: f64,
     ) -> bool {
+        self.begin_symmetric_sculpt_volume(
+            centre,
+            plane_normal,
+            travel,
+            support,
+            sdf_core::Symmetry::default(),
+        )
+    }
+
+    /// Capture the actual field around each reflected drag disk. The regions
+    /// share one source revision, texture atlas and material corpus.
+    pub fn begin_symmetric_sculpt_volume(
+        &mut self,
+        centre: Vec3,
+        plane_normal: Vec3,
+        travel: f64,
+        support: f64,
+        symmetry: sdf_core::Symmetry,
+    ) -> bool {
         self.clear_sculpt_volume();
-        let Some(bounds) =
-            crate::sculpt_volume::CaptureBounds::new(centre, plane_normal, travel, support)
-        else {
+        let bounds: Option<Vec<_>> = symmetry
+            .reflections()
+            .map(|mask| {
+                crate::sculpt_volume::CaptureBounds::new(
+                    symmetry.reflect_point(centre, mask),
+                    symmetry.reflect_vector(plane_normal, mask),
+                    travel,
+                    support,
+                )
+            })
+            .collect();
+        let Some(bounds) = bounds else {
             return false;
         };
         let Some(revision) = self.published_revision_ref() else {
@@ -2273,6 +2312,11 @@ impl ClipmapRenderer {
         self.prepare_sculpt_volume();
         let scene_bindings = self.create_trace_bind_group_with(&corpus);
         self.stats.persistent_bytes += corpus.size();
+        self.stats.persistent_bytes += self
+            .sculpt_volume
+            .as_mut()
+            .expect("prepared sculpt volume")
+            .reserve(&self.device, bounds.len() as u32);
         self.sculpt_volume
             .as_mut()
             .expect("prepared sculpt volume")
@@ -2299,7 +2343,7 @@ impl ClipmapRenderer {
             .as_mut()
             .and_then(|volume| volume.capture.as_mut())
         {
-            capture.warp = warp.filter(|warp| capture.bounds.accepts(*warp));
+            capture.warp = warp.filter(|warp| capture.accepts(*warp));
         }
     }
 

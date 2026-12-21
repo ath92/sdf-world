@@ -12,6 +12,7 @@ pub(crate) const REGISTER_MASK: u32 = 255;
 const MAX_RECORD_WORDS: usize = 1 << 26;
 const MAX_PROBES: usize = 32;
 const HEADER_WORDS: usize = 9;
+const WARP_WORDS: usize = 12;
 const BRICK_SIZE: usize = DEFORM_BRICK_SIZE;
 const BRICK_WORDS: usize = BRICK_SIZE * BRICK_SIZE * BRICK_SIZE * 3;
 
@@ -85,8 +86,10 @@ pub(crate) fn pack(field: &DeformField, consts: &mut Vec<f32>) -> Result<u32, St
     }
     let table = sparse_table(&keys)?;
     let address = consts.len().max(1).next_multiple_of(4);
-    let words =
-        HEADER_WORDS + field.recent().len() * 8 + table.len() * 4 + bricks.len() * BRICK_WORDS;
+    let words = HEADER_WORDS
+        + field.recent().len() * WARP_WORDS
+        + table.len() * 4
+        + bricks.len() * BRICK_WORDS;
     if address + words > MAX_RECORD_WORDS {
         return Err("deformation fields exceed GPU address space".into());
     }
@@ -106,7 +109,8 @@ pub(crate) fn pack(field: &DeformField, consts: &mut Vec<f32>) -> Result<u32, St
     consts.push(field.spacing() as f32);
     for warp in field.recent() {
         let center = warp.center();
-        let (direction, strength, radius) = match warp.kind() {
+        let (direction, strength, radius) = match warp.lobes().next().expect("identity lobe").kind()
+        {
             WarpKind::Grab { delta } => (delta, 0.0, warp.radius()),
             WarpKind::Pinch { normal, strength } => (normal, strength, -warp.radius()),
         };
@@ -119,6 +123,10 @@ pub(crate) fn pack(field: &DeformField, consts: &mut Vec<f32>) -> Result<u32, St
             direction.y as f32,
             direction.z as f32,
             strength as f32,
+            warp.symmetry().origin().x as f32,
+            warp.symmetry().origin().y as f32,
+            warp.symmetry().origin().z as f32,
+            f32::from(warp.symmetry().axes()),
         ]);
     }
     consts.extend(table.into_iter().flatten());
@@ -149,20 +157,42 @@ pub(crate) fn map(consts: &[f32], registers: u32, point: Vec3) -> Vec3 {
     }
     let recent = consts[address] as usize;
     for index in (0..recent).rev() {
-        let base = address + HEADER_WORDS + index * 8;
-        let local = point - vector(base);
+        let base = address + HEADER_WORDS + index * WARP_WORDS;
         let radius = consts[base + 3];
-        let t2 = (local / radius.abs()).length_squared();
-        if t2 < 1.0 {
-            let weight = (1.0 - t2) * (1.0 - t2);
-            let direction = vector(base + 4);
-            let strength = consts[base + 7];
-            if radius > 0.0 {
-                point -= direction * weight;
-            } else {
-                point += (local - direction * local.dot(direction)) * (strength * weight);
+        let direction = vector(base + 4);
+        let strength = consts[base + 7];
+        let origin = vector(base + 8);
+        let axes = consts[base + 11] as u32;
+        let mut displacement = Vec3::ZERO.as_vec3();
+        for mask in 0..8 {
+            if mask & !axes != 0 {
+                continue;
+            }
+            let signs = Vec3::new(
+                if mask & 1 == 0 { 1.0 } else { -1.0 },
+                if mask & 2 == 0 { 1.0 } else { -1.0 },
+                if mask & 4 == 0 { 1.0 } else { -1.0 },
+            )
+            .as_vec3();
+            let mut center = vector(base);
+            for axis in 0..3 {
+                if mask & (1 << axis) != 0 {
+                    center[axis] = origin[axis] - (center[axis] - origin[axis]);
+                }
+            }
+            let local = point - center;
+            let t2 = (local / radius.abs()).length_squared();
+            if t2 < 1.0 {
+                let weight = (1.0 - t2) * (1.0 - t2);
+                let motion = direction * signs;
+                if radius > 0.0 {
+                    displacement -= motion * weight;
+                } else {
+                    displacement += (local - motion * local.dot(motion)) * (strength * weight);
+                }
             }
         }
+        point += displacement;
     }
     let capacity = consts[address + 1] as usize;
     let lattice = point / consts[address + 8];
@@ -172,7 +202,7 @@ pub(crate) fn map(consts: &[f32], registers: u32, point: Vec3) -> Vec3 {
     let low = lattice.floor();
     let fraction = lattice - low;
     let low = low.as_ivec3();
-    let table = address + HEADER_WORDS + recent * 8;
+    let table = address + HEADER_WORDS + recent * WARP_WORDS;
     let samples = table + capacity * 4;
     let mut displacement = Vec3::ZERO.as_vec3();
     for corner in 0..8 {
@@ -221,4 +251,33 @@ pub(crate) fn map(consts: &[f32], registers: u32, point: Vec3) -> Vec3 {
         }
     }
     (point + displacement).as_dvec3()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sdf_core::{Symmetry, Warp};
+
+    #[test]
+    fn packed_reflected_maps_match_the_cpu_field() {
+        let origin = Vec3::new(0.13, -0.07, 0.21);
+        for axes in 0..8 {
+            let symmetry = Symmetry::new(axes, origin).unwrap();
+            let warp = Warp::grab(Vec3::new(-0.2, 0.1, 0.3), 0.5, Vec3::new(0.1, 0.15, -0.08))
+                .unwrap()
+                .with_symmetry(symmetry)
+                .unwrap();
+            let field = DeformField::default().preview(warp);
+            let mut consts = Vec::new();
+            let registers = pack(&field, &mut consts).unwrap();
+            for x in -5..=5 {
+                for y in -5..=5 {
+                    for z in -5..=5 {
+                        let p = Vec3::new(x as f64, y as f64, z as f64) * 0.11;
+                        assert!(map(&consts, registers, p).distance(field.map(p)) < 2e-6);
+                    }
+                }
+            }
+        }
+    }
 }

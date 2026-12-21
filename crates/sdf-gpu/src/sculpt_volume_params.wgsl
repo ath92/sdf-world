@@ -1,15 +1,30 @@
-struct SculptVolumeParams {
+struct SculptRegion {
     // Capture centre, half extent. World space for capture, focus-relative for tracing.
     grid: vec4<f32>,
     // Press plane normal and maximum travel of the brush centre.
     disk: vec4<f32>,
     // Warp centre and signed radius (positive Grab, negative Pinch).
     warp: vec4<f32>,
-    // Grab displacement, or Pinch normal and strength.
+    // Scaled Grab displacement, or Pinch normal and strength.
     motion: vec4<f32>,
     // Voxel spacing, conservative inverse Lipschitz bound, maximum support radius.
     scale: vec4<f32>,
-    // Explicit materials, ordinary hit-material sampling.
+};
+struct SculptVolumeParams {
+    regions: array<SculptRegion, 8>,
+    // Explicit materials, ordinary hit-material sampling, region count.
     flags: vec4<u32>,
 };
 const SCULPT_VOLUME_SIDE: u32 = 96u;
+
+fn sculpt_disk_distance(region: SculptRegion, p: vec3<f32>) -> f32 {
+    let offset = p - region.grid.xyz;
+    let depth = dot(offset, region.disk.xyz);
+    let radial = length(offset - depth * region.disk.xyz);
+    let outside = max(0.0, radial - region.disk.w);
+    return sqrt(depth * depth + outside * outside);
+}
+
+fn sculpt_tile(index: u32, tiles: vec3<u32>) -> vec3<u32> {
+    return vec3<u32>(index % tiles.x, (index / tiles.x) % tiles.y, index / (tiles.x * tiles.y));
+}

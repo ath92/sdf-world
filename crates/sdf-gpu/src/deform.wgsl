@@ -70,24 +70,37 @@ fn deform_map(input_point: vec3<f32>, field: u32) -> vec3<f32> {
     var point = input_point;
     let recent = u32(range_constant(address));
     for (var index = recent; index > 0u; index--) {
-        let base = address + 9u + (index - 1u) * 8u;
-        let local = point - deform_vector(base);
+        let base = address + 9u + (index - 1u) * 12u;
         let radius = range_constant(base + 3u);
-        let unit = local / abs(radius);
-        let t2 = dot(unit, unit);
-        if (t2 < 1.0) {
-            let weight = (1.0 - t2) * (1.0 - t2);
-            let direction = deform_vector(base + 4u);
-            let strength = range_constant(base + 7u);
-            if (radius > 0.0) {
-                point -= direction * weight;
-            } else {
-                point += (local - direction * dot(local, direction)) * (strength * weight);
+        let direction = deform_vector(base + 4u);
+        let strength = range_constant(base + 7u);
+        let origin = deform_vector(base + 8u);
+        let axes = u32(range_constant(base + 11u));
+        var displacement = vec3<f32>(0.0);
+        // All reflected copies operate on the same input point.
+        for (var mask = 0u; mask <= axes; mask++) {
+            if ((mask & ~axes) != 0u) { continue; }
+            let signs = select(vec3<f32>(1.0), vec3<f32>(-1.0),
+                (vec3<u32>(mask) & vec3<u32>(1u, 2u, 4u)) != vec3<u32>(0u));
+            let center = select(deform_vector(base), origin + (deform_vector(base) - origin) * signs,
+                signs < vec3<f32>(0.0));
+            let local = point - center;
+            let unit = local / abs(radius);
+            let t2 = dot(unit, unit);
+            if (t2 < 1.0) {
+                let weight = (1.0 - t2) * (1.0 - t2);
+                let motion = direction * signs;
+                if (radius > 0.0) {
+                    displacement -= motion * weight;
+                } else {
+                    displacement += (local - motion * dot(local, motion)) * (strength * weight);
+                }
             }
         }
+        point += displacement;
     }
     let lattice = point / range_constant(address + 8u);
-    return point + deform_lattice(lattice, address + 9u + recent * 8u, u32(range_constant(address + 1u)));
+    return point + deform_lattice(lattice, address + 9u + recent * 12u, u32(range_constant(address + 1u)));
 }
 
 // Ordered operands commonly share one field. Keep the last mapped coordinate

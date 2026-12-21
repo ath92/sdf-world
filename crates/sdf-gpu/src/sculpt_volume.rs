@@ -10,65 +10,69 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(super) struct Params {
+struct RegionParams {
     grid: [f32; 4],
     disk: [f32; 4],
     warp: [f32; 4],
     motion: [f32; 4],
     scale: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(super) struct Params {
+    regions: [RegionParams; 8],
     flags: [u32; 4],
 }
 
 impl Params {
     pub fn new(source: &Capture, focus: Vec3, hit_material_sampling: bool) -> Self {
-        let bounds = &source.bounds;
-        let centre = bounds.centre - focus;
-        let (warp, motion) = source.warp.map_or(([0.0; 4], [0.0; 4]), |warp| {
-            let p = warp.center() - focus;
-            let r = warp.radius() as f32;
-            match warp.kind() {
-                WarpKind::Grab { delta } => (
-                    [p.x as f32, p.y as f32, p.z as f32, r],
-                    [delta.x as f32, delta.y as f32, delta.z as f32, 0.0],
-                ),
-                WarpKind::Pinch { normal, strength } => (
-                    [p.x as f32, p.y as f32, p.z as f32, -r],
-                    [
-                        normal.x as f32,
-                        normal.y as f32,
-                        normal.z as f32,
-                        strength as f32,
-                    ],
-                ),
-            }
-        });
-        let has_materials = source.has_materials;
+        let mut regions = [RegionParams::zeroed(); 8];
+        let lobes: Vec<_> = source.warp.iter().flat_map(Warp::lobes).collect();
+        for (index, bounds) in source.bounds.iter().enumerate() {
+            let centre = bounds.centre - focus;
+            let (warp, motion) = lobes.get(index).map_or(([0.0; 4], [0.0; 4]), |warp| {
+                let p = warp.center() - focus;
+                let r = warp.radius() as f32;
+                match warp.kind() {
+                    WarpKind::Grab { delta } => (
+                        p.as_vec3().extend(r).to_array(),
+                        delta.as_vec3().extend(0.0).to_array(),
+                    ),
+                    WarpKind::Pinch { normal, strength } => (
+                        p.as_vec3().extend(-r).to_array(),
+                        normal.as_vec3().extend(strength as f32).to_array(),
+                    ),
+                }
+            });
+            regions[index] = RegionParams {
+                grid: centre
+                    .as_vec3()
+                    .extend(bounds.half_extent as f32)
+                    .to_array(),
+                disk: bounds
+                    .normal
+                    .as_vec3()
+                    .extend(bounds.travel as f32)
+                    .to_array(),
+                warp,
+                motion,
+                // Both single and reflected warps have displacement gradient
+                // below 0.77. Use the same conservative trilinear step bound.
+                scale: [
+                    bounds.spacing() as f32,
+                    (0.30 / source.revision.lipschitz.max(1.0)) as f32,
+                    bounds.support as f32,
+                    0.0,
+                ],
+            };
+        }
         Self {
-            grid: [
-                centre.x as f32,
-                centre.y as f32,
-                centre.z as f32,
-                bounds.half_extent as f32,
-            ],
-            disk: bounds
-                .normal
-                .as_vec3()
-                .extend(bounds.travel as f32)
-                .to_array(),
-            warp,
-            motion,
-            // Warp gradient < 0.77; component-wise trilinear gradients are
-            // bounded by the source Lipschitz bound, hence the factor 0.30.
-            scale: [
-                bounds.spacing() as f32,
-                (0.30 / source.revision.lipschitz.max(1.0)) as f32,
-                bounds.support as f32,
-                0.0,
-            ],
+            regions,
             flags: [
-                u32::from(has_materials),
-                u32::from(has_materials && hit_material_sampling),
-                0,
+                u32::from(source.has_materials),
+                u32::from(source.has_materials && hit_material_sampling),
+                source.bounds.len() as u32,
                 0,
             ],
         }
@@ -77,11 +81,22 @@ impl Params {
 
 pub(super) struct Capture {
     pub revision: RevisionRef,
-    pub bounds: CaptureBounds,
+    pub bounds: Vec<CaptureBounds>,
     pub warp: Option<Warp>,
     pub has_materials: bool,
     pub corpus: wgpu::Buffer,
     pub scene_bindings: wgpu::BindGroup,
+}
+
+impl Capture {
+    pub fn accepts(&self, warp: Warp) -> bool {
+        warp.lobes().count() == self.bounds.len()
+            && self
+                .bounds
+                .iter()
+                .zip(warp.lobes())
+                .all(|(bounds, lobe)| bounds.accepts(lobe))
+    }
 }
 
 /// Union of all possible support spheres over the disk of drag centres.
@@ -141,7 +156,9 @@ pub(super) struct SculptVolume {
     view: wgpu::TextureView,
     bake_layout: wgpu::BindGroupLayout,
     bake_pipeline: wgpu::ComputePipeline,
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
+    sampler: wgpu::Sampler,
+    capacity: u32,
 }
 
 impl SculptVolume {
@@ -149,20 +166,7 @@ impl SculptVolume {
         use super::clipmap::{
             sampled_texture_entry_3d, storage_entry, storage_texture_entry_3d, uniform_entry,
         };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sculpt-source-volume"),
-            size: wgpu::Extent3d {
-                width: SIDE,
-                height: SIDE,
-                depth_or_array_layers: SIDE,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D3,
-            format: FORMAT,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+        let texture = source_texture(device, 1);
         let view = texture.create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sculpt-source-sampler"),
@@ -189,24 +193,7 @@ impl SculptVolume {
                 },
             ],
         });
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sculpt-volume-trace-bindings"),
-            layout: &trace_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+        let bindings = trace_bindings(device, &trace_layout, &params, &view, &sampler);
         let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sculpt-volume-capture-layout"),
             entries: &[
@@ -242,8 +229,30 @@ impl SculptVolume {
             trace_pipeline: Default::default(),
             presentation_pipeline: Default::default(),
             capture: None,
-            _texture: texture,
+            texture,
+            sampler,
+            capacity: 1,
         }
+    }
+
+    /// Allocate only as many 96³ tiles as the largest enabled combination.
+    /// The pipelines and sampler remain warmed when the atlas grows.
+    pub fn reserve(&mut self, device: &wgpu::Device, count: u32) -> u64 {
+        if count <= self.capacity {
+            return 0;
+        }
+        let bytes = u64::from(count - self.capacity) * TEXTURE_BYTES;
+        self.texture = source_texture(device, count);
+        self.view = self.texture.create_view(&Default::default());
+        self.bindings = trace_bindings(
+            device,
+            &self.trace_layout,
+            &self.params,
+            &self.view,
+            &self.sampler,
+        );
+        self.capacity = count;
+        bytes
     }
 
     pub fn capture(
@@ -286,11 +295,64 @@ impl SculptVolume {
             });
             pass.set_pipeline(&self.bake_pipeline);
             pass.set_bind_group(0, &bindings, &[]);
-            pass.dispatch_workgroups(SIDE.div_ceil(4), SIDE.div_ceil(4), SIDE.div_ceil(4));
+            let extent = source_extent(source.bounds.len() as u32);
+            pass.dispatch_workgroups(
+                extent.width.div_ceil(4),
+                extent.height.div_ceil(4),
+                extent.depth_or_array_layers.div_ceil(4),
+            );
         }
         queue.submit(Some(encoder.finish()));
         self.capture = Some(source);
     }
+}
+
+fn source_extent(count: u32) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: SIDE * if count > 1 { 2 } else { 1 },
+        height: SIDE * if count > 2 { 2 } else { 1 },
+        depth_or_array_layers: SIDE * if count > 4 { 2 } else { 1 },
+    }
+}
+
+fn source_texture(device: &wgpu::Device, count: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sculpt-source-volume"),
+        size: source_extent(count),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+fn trace_bindings(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    params: &wgpu::Buffer,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sculpt-volume-trace-bindings"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 pub(super) fn bake_shader_source() -> String {
