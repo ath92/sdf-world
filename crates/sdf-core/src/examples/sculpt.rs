@@ -18,8 +18,8 @@ pub const CLAY: u32 = 0xc6a588;
 
 pub const POSE: CameraPose = CameraPose {
     name: "sculpt_overview",
-    // Scale the camera offset with the sphere radius to preserve its framing.
-    eye: Vec3::new(3.8, 2.2, 5.2),
+    // Front view along -Z at the original camera distance.
+    eye: Vec3::new(0.0, 0.0, 6.80588),
     target: Vec3::ZERO,
 };
 
@@ -57,6 +57,8 @@ mod tests {
                 .any(|(name, node)| *name == NAME && node.aabb().contains(Vec3::ZERO))
         );
         assert_eq!(crate::examples::example_materials(NAME).len(), 1);
+        assert_eq!(POSE.eye.x, 0.0);
+        assert_eq!((POSE.target - POSE.eye).normalize(), Vec3::NEG_Z);
         assert_eq!(
             crate::examples::example_pose(NAME)
                 .expect("sculpt pose")

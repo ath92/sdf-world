@@ -20,7 +20,7 @@ pub const SCULPT_EXAMPLES: [SculptExample; 3] = [
         label: "Terracotta Portrait",
         pose: CameraPose {
             name: "sculpt_portrait",
-            eye: scene_position(0.98, 0.46, 4.12),
+            eye: scene_position(0.0, 0.044, 4.25826),
             target: scene_position(0.0, 0.044, 0.09),
         },
         build: portrait,
@@ -30,8 +30,8 @@ pub const SCULPT_EXAMPLES: [SculptExample; 3] = [
         label: "Pip the Rover",
         pose: CameraPose {
             name: "sculpt_rover",
-            eye: scene_position(1.14, 0.65, 4.11),
-            target: scene_position(-0.15, 0.028, 0.0),
+            eye: scene_position(0.0, 0.028, 4.35237),
+            target: scene_position(0.0, 0.028, 0.0),
         },
         build: rover,
     },
@@ -40,7 +40,7 @@ pub const SCULPT_EXAMPLES: [SculptExample; 3] = [
         label: "Snow Cone Cottage",
         pose: CameraPose {
             name: "sculpt_snow_cone",
-            eye: scene_position(1.55, 1.37, 3.92),
+            eye: scene_position(0.0, -0.10, 4.46428),
             target: scene_position(0.0, -0.10, 0.0),
         },
         build: snow_cone,
@@ -758,6 +758,8 @@ mod tests {
             node.validate().unwrap();
 
             let pose = example.pose;
+            assert_eq!(pose.eye.x, 0.0);
+            assert_eq!((pose.target - pose.eye).normalize(), Vec3::NEG_Z);
             let ray = Ray::new(pose.eye, (pose.target - pose.eye).normalize());
             // Use the shelf's pick tolerance and step budget. A single thin
             // feature can otherwise slow every ray enough to miss the model.
