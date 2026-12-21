@@ -46,6 +46,22 @@ fn default_platform() -> &'static dyn Platform {
     return &sdf_core::platform::SERIAL;
 }
 
+/// Maximum spacing of the sampled deformation fields in this bake corpus.
+fn max_sampled_deformation_spacing(list: &EditList) -> f32 {
+    if !list.has_deformation() {
+        return 0.0;
+    }
+    list.edits()
+        .iter()
+        .filter_map(|edit| match &edit.node {
+            Node::Deform { field, .. } if field.bricks().next().is_some() => {
+                Some(field.spacing() as f32)
+            }
+            _ => None,
+        })
+        .fold(0.0, f32::max)
+}
+
 const ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 /// Bricks per axis in one occupancy-summary cell.
@@ -111,6 +127,7 @@ struct StreamBake {
     opk: Vec<u32>,
     /// CPU-side corpus retained for the GPU classifier's edit table.
     corpus: EditCorpus,
+    deformation_spacing: f32,
     revision: u64,
     revision_identity: RevisionRef,
 }
@@ -824,6 +841,7 @@ pub struct ClipmapRenderer {
     /// True when the trace blends the normal atlas instead of the field
     /// gradient. Mirrors `stats.normals`.
     normal_atlas_enabled: bool,
+    initial_deformation_spacing: f32,
     _maps: wgpu::Texture,
     /// 4³-block occupancy summary per level, used by the tracer's DDA.
     occupancy: wgpu::Texture,
@@ -1703,6 +1721,7 @@ impl ClipmapRenderer {
             normal_atlas,
             normal_atlas_view,
             normal_atlas_enabled,
+            initial_deformation_spacing: max_sampled_deformation_spacing(list),
             _maps: maps,
             occupancy,
             macro_occupancy,
@@ -2724,6 +2743,7 @@ impl ClipmapRenderer {
             info_slots: 0,
             opk: corpus.opk.clone(),
             corpus,
+            deformation_spacing: max_sampled_deformation_spacing(&revision.list),
             revision: revision.number,
             revision_identity: revision.clone(),
         });
@@ -5064,7 +5084,7 @@ impl ClipmapRenderer {
         Ok(())
     }
 
-    /// Bake-time normal enable flag and material sample count per brick axis.
+    /// Bake-time normal/material flags and maximum sampled deformation spacing.
     fn normal_bake_info(&self) -> [u32; 4] {
         [
             u32::from(self.normal_atlas_enabled),
@@ -5078,7 +5098,16 @@ impl ClipmapRenderer {
             } else {
                 0
             },
-            0,
+            if self.normal_atlas_enabled {
+                self.stream_bake
+                    .as_ref()
+                    .map_or(self.initial_deformation_spacing, |bake| {
+                        bake.deformation_spacing
+                    })
+                    .to_bits()
+            } else {
+                0
+            },
         ]
     }
 

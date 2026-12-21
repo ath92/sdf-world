@@ -462,10 +462,16 @@ pub fn field_bounds(
     }
 }
 
+/// Maximum normal-stencil radius in clipmap voxels. Keep the stencil inside
+/// the five-voxel pruning domain with one voxel of floating-point slack.
+/// Match the constant in `clipmap_bake.wgsl`.
+pub(crate) const NORMAL_STENCIL_MAX_H: f64 = 4.0;
+const NORMAL_STENCIL_SPACING_FRACTION: f64 = 0.5;
+
 /// Conservative reuse bounds for all distances consumed by a clipmap bake.
-/// The normal atlas uses a centered stencil extending one voxel beyond each
-/// brick face. Keeping that halo in the bounds also covers field-only bakes
-/// and proofs made before the GPU's sample extrema have been read back.
+/// The normal atlas can widen its stencil to span one displacement cell.
+/// Cover the maximum stencil of any active field, including before the GPU's
+/// (usually tighter) exact sample extrema have been read back.
 pub(crate) fn brick_bake_bounds(
     list: &EditList,
     active: &[EditId],
@@ -473,10 +479,23 @@ pub(crate) fn brick_bake_bounds(
     cell: u32,
     lipschitz: f64,
 ) -> (f64, f64) {
+    let h = domain.h();
+    let mut halo = 1.0_f64;
+    if list.has_deformation() {
+        for &id in active {
+            if let Node::Deform { field, .. } = &list.edits()[id as usize].node {
+                // Leave slack for f32 rounding of the voxel size and spacing.
+                let radius = (NORMAL_STENCIL_SPACING_FRACTION * field.spacing() / h + 1e-5)
+                    .ceil()
+                    .clamp(1.0, NORMAL_STENCIL_MAX_H);
+                halo = halo.max(radius);
+            }
+        }
+    }
     field_bounds(
         list,
         active,
-        &domain.brick_aabb(cell).expand(domain.h()),
+        &domain.brick_aabb(cell).expand(halo * h),
         lipschitz,
     )
 }

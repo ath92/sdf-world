@@ -1161,7 +1161,7 @@ fn gpu_deformed_normal_atlas_agrees_across_brick_faces() {
     use std::{collections::HashMap, sync::Arc};
 
     let ctx = context();
-    let mut field = DeformField::default();
+    let mut field = DeformField::with_lattice_scale(2);
     for i in 0..6 {
         let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
         let delta = Vec3::new(sign * 0.15, 0.03, 0.0);
@@ -1169,11 +1169,18 @@ fn gpu_deformed_normal_atlas_agrees_across_brick_faces() {
         let warp = Warp::grab(centre, 0.35, delta).unwrap();
         field = field.appended(warp).consolidated();
     }
-    let scene = Node::Deform {
-        field: Arc::new(field),
+    let field = Arc::new(field);
+    let base = Node::Deform {
+        field: field.clone(),
         child: Box::new(Node::sphere(2.4)),
     };
-    let list = EditList::new(scene.clone());
+    // A later undeformed dab exercises distinct active lists and interpolation
+    // of the stencil width across a smooth CSG blend.
+    let dab = Node::translate(Vec3::new(0.20, 0.20, 2.40), Node::sphere(0.12));
+    let blend = 0.06;
+    let mut list = EditList::new(base.clone());
+    list.push(sdf_core::EditOp::SmoothUnion { k: blend }, dab.clone());
+    let scene = list.to_node();
     let index = EditIndex::build(&list);
     let focus = Vec3::new(0.0, 0.2, 2.4);
     let clipmap = Clipmap::around(clipmap_config(1, Coverage::Ring, 4.0), focus).unwrap();
@@ -1199,6 +1206,7 @@ fn gpu_deformed_normal_atlas_agrees_across_brick_faces() {
 
     let mut cached = HashMap::new();
     let mut compared = 0;
+    let mut wide = 0;
     let mut worst = 0_u8;
     let mut worst_reference = 0_u8;
     for z in cz - 2..=cz + 1 {
@@ -1238,12 +1246,27 @@ fn gpu_deformed_normal_atlas_agrees_across_brick_faces() {
                             corner[axis] = 0;
                             let second = offset(corner);
                             let h = level.cell_size();
-                            let gradient = Vec3::new(
-                                scene.eval(p + Vec3::X * h) - scene.eval(p - Vec3::X * h),
-                                scene.eval(p + Vec3::Y * h) - scene.eval(p - Vec3::Y * h),
-                                scene.eval(p + Vec3::Z * h) - scene.eval(p - Vec3::Z * h),
-                            )
-                            .normalize();
+                            let gradient_at = |radius: f64| {
+                                let step = radius * h;
+                                Vec3::new(
+                                    scene.eval(p + Vec3::X * step) - scene.eval(p - Vec3::X * step),
+                                    scene.eval(p + Vec3::Y * step) - scene.eval(p - Vec3::Y * step),
+                                    scene.eval(p + Vec3::Z * step) - scene.eval(p - Vec3::Z * step),
+                                ) / radius
+                            };
+                            // Independent reference for the deformation-aware
+                            // centered differences and fractional width blend.
+                            let target = (0.5 * field.spacing() / h).clamp(1.0, 4.0);
+                            let amount = (field.map(p) - p).length();
+                            let t = (amount / (0.25 * field.spacing())).clamp(0.0, 1.0);
+                            let radius = 1.0 + (target - 1.0) * t * t * (3.0 - 2.0 * t);
+                            let weight =
+                                (0.5 + 0.5 * (base.eval(p) - dab.eval(p)) / blend).clamp(0.0, 1.0);
+                            let radius = radius * (1.0 - weight) + weight;
+                            wide += usize::from(radius >= 2.0);
+                            let gradient = gradient_at(radius.floor())
+                                .lerp(gradient_at(radius.ceil()), radius.fract())
+                                .normalize();
                             for component in 0..3 {
                                 worst =
                                     worst.max(a[first + component].abs_diff(b[second + component]));
@@ -1263,6 +1286,7 @@ fn gpu_deformed_normal_atlas_agrees_across_brick_faces() {
         "compared {compared} surface face normals, maximum encoded channel delta {worst}, CPU reference {worst_reference}"
     );
     assert!(compared > 1000, "insufficient shared face samples");
+    assert!(wide > 1000, "insufficient widened stencil samples: {wide}");
     assert!(
         worst <= 1,
         "shared face normals differ by {worst} RGBA8 steps"

@@ -33,8 +33,9 @@ pub(crate) struct BakeParams {
     pub(crate) grid_info: [u32; 4],
     /// `[source, first slot, end slot, 0]`; see [`BakeSource`].
     pub(crate) bake_info: [u32; 4],
-    /// `[write normals, normal atlas side, 0, 0]`. The single-cascade brickmap
-    /// bake leaves this at zero; only the clipmap can spend the normal atlas.
+    /// `[write normals, normal atlas side, material samples per axis, max
+    /// sampled deformation spacing (f32 bits)]`. The single-cascade brickmap
+    /// bake leaves this at zero.
     pub(crate) normal_info: [u32; 4],
 }
 

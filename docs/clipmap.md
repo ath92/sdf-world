@@ -220,9 +220,15 @@ carries a forward-difference bias of roughly `h/(2R)` and an R8 quantisation
 floor near 1°. `Atlas` (selected with `SDF_CLIPMAP_NORMALS=atlas`) bakes a
 per-corner normal at every field sample using central differences of the
 *unquantised* bake samples. Six 8×8 face planes supply the one-voxel halo
-needed at brick boundaries (384 additional samples per brick). The trace
-blends 8 normals at the hit, exactly like the field value. Edit reuse bounds
-include the halo, while R8 quantisation uses the 512 interior samples.
+needed at brick boundaries (384 additional samples per brick). In regions
+affected by sampled deformation fields, the centered stencil widens to span
+approximately one displacement lattice cell, up to four voxels on either
+side. The width fades with local displacement and follows the ordered CSG
+fold's winning operand or smooth blend. Each brick evaluates only as many
+halo layers as its widest stencil needs. Coarse levels whose ordinary stencil
+already spans the displacement cell skip the adaptive work. The trace blends
+8 normals at the hit, exactly like the field value. Edit reuse bounds include
+the halo, while R8 quantisation uses the 512 interior samples.
 
 The following historical measurements used one-sided face stencils on the
 2 km world against the tape-exact teacher, restricted to smooth non-grazing
@@ -287,6 +293,17 @@ RGB second differences in the 175×175 affected-region crop fell by 29%.
 Median total GPU bake time per gesture rose from 0.23 to 0.34 ms.
 Median enqueue-to-fine-convergence time was approximately 81 ms in both runs. The displacement lattice remains
 trilinear, so deformation-lattice normal variation can still be visible.
+
+With the deformation-aware stencil, a WebGPU A/B on Clay Sphere at 1280×720
+using twelve overlapping 0.80 m-radius Grabs reduced the RMS of three-pixel
+RGB second differences in a 125×230 normal-view crop from 4.03 to 1.97 (51%).
+Median total GPU bake time per gesture rose from 2.42 to 6.16 ms, while median
+enqueue-to-first-submit time was 35 vs 34 ms and fine-region convergence was
+401 vs 396 ms. The initial browser GPU backpressure also lasted approximately
+one second longer in this run. The GPU regression covering a deformed sphere
+and a subsequent smooth union found zero encoded channel difference across
+8,602 shared-face normal samples and at most one channel step of error against
+the CPU stencil.
 
 A lower-memory option for constrained targets would write field and normal
 into a single `Rgba8Unorm` atlas (field in `R`, normal in `GB` in the

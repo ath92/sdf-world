@@ -12,7 +12,7 @@
 //! during field edits, so the renderer only uploads the touched map spans.
 
 use crate::atlas::SlotAllocator;
-use crate::bake::{ActivePolicy, active_edits_with, brick_bake_bounds};
+use crate::bake::{ActivePolicy, NORMAL_STENCIL_MAX_H, active_edits_with, brick_bake_bounds};
 use crate::brickmap::{BrickmapDomain, CellPlanner, EMPTY_SLOT};
 use crate::dirty_region::project_dirty_regions;
 use crate::edit::{EditList, EditOp};
@@ -618,9 +618,15 @@ impl DetailRuntime {
                 let domain = self.tile_domain(tile)?;
                 let origin = domain.origin();
                 let world_tile = Aabb::new(origin, origin + Vec3::splat(self.tile_side));
-                let clean = edit_proofs.iter().all(|proof| {
-                    proof.leaves_unchanged(&world_tile.expand(domain.h()), detail.bounds)
-                });
+                let halo = domain.h()
+                    * if list.has_deformation() {
+                        NORMAL_STENCIL_MAX_H
+                    } else {
+                        1.0
+                    };
+                let clean = edit_proofs
+                    .iter()
+                    .all(|proof| proof.leaves_unchanged(&world_tile.expand(halo), detail.bounds));
                 if clean {
                     continue;
                 }
@@ -639,7 +645,7 @@ impl DetailRuntime {
                     };
                     let clean = edit_proofs
                         .iter()
-                        .all(|proof| proof.leaves_unchanged(&brick.expand(domain.h()), published));
+                        .all(|proof| proof.leaves_unchanged(&brick.expand(halo), published));
                     if !clean {
                         Self::mark_world(world, &mut cells);
                     }

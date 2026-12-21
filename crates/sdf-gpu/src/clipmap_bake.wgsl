@@ -11,7 +11,8 @@ struct BakeParams {
     // grid_info.y because a clipmap bakes one level at a time while the active
     // edit ranges stay global.
     bake_info: vec4<u32>,
-    // Normal atlas enabled, normal atlas side, material samples per brick axis, padding.
+    // Normal atlas enabled, normal atlas side, material samples per brick axis,
+    // maximum sampled deformation spacing (f32 bits).
     normal_info: vec4<u32>,
 };
 
@@ -23,7 +24,7 @@ struct BrickMeta {
     // Exact unquantised interior sample extrema, used for bake parity.
     sample_min: f32,
     sample_max: f32,
-    // Includes the six normal-stencil faces when atlas normals are enabled.
+    // Includes the complete normal-stencil halo when atlas normals are enabled.
     normal_min: f32,
     normal_max: f32,
 };
@@ -58,12 +59,48 @@ fn linear_to_srgb(value: vec3<f32>) -> vec3<f32> {
     return pow(max(value, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
 }
 
+// Keep the full stencil inside the value-exact pruning domain, including
+// the one-voxel floating-point slack. Match NORMAL_STENCIL_MAX_H in Rust.
+const NORMAL_STENCIL_MAX_H: u32 = 4u;
+// The two central-difference taps span approximately one displacement cell.
+const NORMAL_STENCIL_SPACING_FRACTION: f32 = 0.5;
+var<private> stencil_radius: f32;
+
+fn deformation_stencil(p: vec3<f32>, mapped: DeformPoint) -> f32 {
+    if (mapped.field == 0u) { return 1.0; }
+    let address = mapped.field * 4u;
+    // An analytic preview without sampled displacements needs no filtering.
+    if (range_constant(address + 1u) == 0.0) { return 1.0; }
+    let spacing = range_constant(address + 8u);
+    let radius = clamp(NORMAL_STENCIL_SPACING_FRACTION * spacing / asset_sample_spacing,
+        1.0, f32(NORMAL_STENCIL_MAX_H));
+    if (radius <= 1.0) { return 1.0; }
+    // Fade back to the narrow stencil as a local deformation goes to zero.
+    // The map is continuous, including across sparse displacement bricks.
+    let weight = smoothstep(0.0, 0.25 * spacing, length(mapped.point - p));
+    return mix(1.0, radius, weight);
+}
+
+// Follow the same winning operand and smooth-CSG weights as the distance.
+// This keeps newly added, undeformed clay at the narrow stencil even when
+// the underlying sculpt has accumulated a deformation field.
+fn fold_stencil(current: f32, incoming: f32, acc: f32, d: f32, op: u32, k: f32) -> f32 {
+    let operand = select(d, -d, op == 1u || op == 4u);
+    let advantage = select(operand - acc, acc - operand, op == 0u || op == 3u);
+    var weight = select(0.0, 1.0, advantage > 0.0);
+    if (op >= 3u && k > 0.0) {
+        weight = clamp(0.5 + 0.5 * advantage / k, 0.0, 1.0);
+    }
+    return mix(current, incoming, weight);
+}
+
 // One brick's active list from the streaming job/ref buffers. References have
 // the same two-word `[edit id, op | k_index << 8]` shape as the full build and
 // live in the tail of `pruned_instrs`, past the baked edit tapes.
-fn eval_job_fold(p: vec3<f32>, first: u32, count: u32, info_base: u32) -> f32 {
+fn eval_job_fold(p: vec3<f32>, first: u32, count: u32, info_base: u32, track_stencil: bool) -> f32 {
     var acc = 1e30;
     var mapped = DeformPoint(0u, p);
+    var mapped_stencil = 1.0;
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let base = (first + i) * 2u;
         let id = pruned_instrs[base];
@@ -71,8 +108,15 @@ fn eval_job_fold(p: vec3<f32>, first: u32, count: u32, info_base: u32) -> f32 {
         let op = opk & 0xFFu;
         let k = pruned_consts[opk >> 8u];
         let info = pruned_info[info_base + id];
+        let field_changed = (info.registers >> 8u) != mapped.field;
         mapped = map_deform_point(p, info.registers, mapped);
         let d = eval_edit_tape(mapped.point, info);
+        if (track_stencil) {
+            if (field_changed) {
+                mapped_stencil = deformation_stencil(p, mapped);
+            }
+            stencil_radius = fold_stencil(stencil_radius, mapped_stencil, acc, d, op, k);
+        }
         if (op == 0u) {
             acc = min(acc, d);
         } else if (op == 1u) {
@@ -140,14 +184,26 @@ fn fold_material_sample(
     );
 }
 
-fn eval_job_fold_material(p: vec3<f32>, first: u32, count: u32, info_base: u32) -> MaterialSample {
+fn eval_job_fold_material(p: vec3<f32>, first: u32, count: u32, info_base: u32, track_stencil: bool) -> MaterialSample {
     var sample = MaterialSample(1e30, empty_material());
     var mapped = DeformPoint(0u, p);
+    var mapped_stencil = 1.0;
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let base = (first + i) * 2u;
         let info = pruned_info[info_base + pruned_instrs[base]];
+        let field_changed = (info.registers >> 8u) != mapped.field;
         mapped = map_deform_point(p, info.registers, mapped);
-        sample = fold_material_sample(sample, mapped.point, info, pruned_instrs[base + 1u]);
+        let opk = pruned_instrs[base + 1u];
+        let op = opk & 255u;
+        let k = pruned_consts[opk >> 8u];
+        let d = eval_edit_tape(mapped.point, info);
+        if (track_stencil) {
+            if (field_changed) {
+                mapped_stencil = deformation_stencil(p, mapped);
+            }
+            stencil_radius = fold_stencil(stencil_radius, mapped_stencil, sample.distance, d, op, k);
+        }
+        sample = fold_material_distance(sample, d, op, k, info.material);
     }
     return sample;
 }
@@ -161,74 +217,96 @@ fn eval_job_fold_gpu_material(p: vec3<f32>, first: u32, count: u32) -> MaterialS
     return sample;
 }
 
-fn eval_brick_tape(p: vec3<f32>, slot: u32) -> f32 {
+fn eval_brick_tape(p: vec3<f32>, slot: u32, track_stencil: bool) -> f32 {
     if (params.bake_info.x == 2u) {
         return eval_tape(p, params.grid_info.z);
     }
     if (params.bake_info.x == 1u) {
-        return eval_active_fold(p, slot, params.grid_info.y);
+        let range = pruned_info[slot];
+        return eval_job_fold(p, range.instr_offset, range.instr_count, params.grid_info.y, track_stencil);
     }
     return eval_pruned_tape(p, slot);
 }
 
-fn eval_brick_material(p: vec3<f32>, slot: u32, first: u32, count: u32) -> MaterialSample {
+fn eval_brick_material(p: vec3<f32>, slot: u32, first: u32, count: u32, track_stencil: bool) -> MaterialSample {
     if (params.bake_info.x == 3u) {
-        return eval_job_fold_material(p, first, count, params.bake_info.w);
+        return eval_job_fold_material(p, first, count, params.bake_info.w, track_stencil);
     }
     if (params.bake_info.x == 1u) {
         let range = pruned_info[slot];
-        return eval_job_fold_material(p, range.instr_offset, range.instr_count, params.grid_info.y);
+        return eval_job_fold_material(p, range.instr_offset, range.instr_count, params.grid_info.y, track_stencil);
     }
-    return MaterialSample(eval_brick_tape(p, slot), empty_material());
+    return MaterialSample(eval_brick_tape(p, slot, track_stencil), empty_material());
 }
 
-// The 512 distance samples are followed by six 8×8 face halos. A central
-// difference needs just one extra sample along its axis, even at an edge or
-// corner. The active-list pruning domain already covers this one-voxel halo.
-var<workgroup> samples: array<f32, 896>;
+// Interior distances plus six face halos, up to four layers deep. Halo
+// samples are evaluated only for the largest stencil used by this brick.
+var<workgroup> samples: array<f32, 2048>;
+var<workgroup> stencils: array<f32, 512>;
+var<workgroup> shared_halo: u32;
 var<workgroup> brick_scale: f32;
 
 fn cell_coords(cell: u32, grid: u32) -> vec3<u32> {
     return vec3<u32>(cell % grid, (cell / grid) % grid, cell / (grid * grid));
 }
 
-fn sample_coord(lid: vec3<u32>, round: u32) -> vec3<i32> {
+fn sample_coord(lid: vec3<u32>, round: u32, halo: u32) -> vec3<i32> {
     if (round < 4u) {
         return vec3<i32>(vec3<u32>(lid.x * 4u + round, lid.y, lid.z));
     }
     let index = (round - 4u) * 128u + lid.x + 2u * (lid.y + 8u * lid.z);
-    let face = index / 64u;
+    let face = index / (64u * halo);
+    let layer = i32((index / 64u) % halo);
     let u = i32(index % 8u);
     let v = i32((index / 8u) % 8u);
-    let edge = select(-1, 8, face % 2u == 1u);
+    let edge = select(-1 - layer, 8 + layer, face % 2u == 1u);
     if (face < 2u) { return vec3<i32>(edge, u, v); }
     if (face < 4u) { return vec3<i32>(u, edge, v); }
     return vec3<i32>(u, v, edge);
 }
 
-fn sample_index(p: vec3<i32>) -> u32 {
+fn sample_index(p: vec3<i32>, halo: u32) -> u32 {
+    let face_size = 64u * halo;
     if (p.x < 0 || p.x > 7) {
-        return 512u + select(0u, 64u, p.x > 7) + u32(p.y + 8 * p.z);
+        let layer = select(-p.x - 1, p.x - 8, p.x > 7);
+        return 512u + select(0u, face_size, p.x > 7) + u32(layer) * 64u + u32(p.y + 8 * p.z);
     }
     if (p.y < 0 || p.y > 7) {
-        return 640u + select(0u, 64u, p.y > 7) + u32(p.x + 8 * p.z);
+        let layer = select(-p.y - 1, p.y - 8, p.y > 7);
+        return 512u + 2u * face_size + select(0u, face_size, p.y > 7) + u32(layer) * 64u + u32(p.x + 8 * p.z);
     }
     if (p.z < 0 || p.z > 7) {
-        return 768u + select(0u, 64u, p.z > 7) + u32(p.x + 8 * p.y);
+        let layer = select(-p.z - 1, p.z - 8, p.z > 7);
+        return 512u + 4u * face_size + select(0u, face_size, p.z > 7) + u32(layer) * 64u + u32(p.x + 8 * p.y);
     }
     return u32(p.x + 8 * (p.y + 8 * p.z));
 }
 
-fn brick_normal(a: i32, b: i32, c: i32) -> vec3<f32> {
-    let p = vec3<i32>(a, b, c);
-    let dx = vec3<i32>(1, 0, 0);
-    let dy = vec3<i32>(0, 1, 0);
-    let dz = vec3<i32>(0, 0, 1);
-    let n = vec3<f32>(
-        samples[sample_index(p + dx)] - samples[sample_index(p - dx)],
-        samples[sample_index(p + dy)] - samples[sample_index(p - dy)],
-        samples[sample_index(p + dz)] - samples[sample_index(p - dz)],
-    );
+fn stencil_gradient(p: vec3<i32>, radius: i32, halo: u32) -> vec3<f32> {
+    let dx = vec3<i32>(radius, 0, 0);
+    let dy = vec3<i32>(0, radius, 0);
+    let dz = vec3<i32>(0, 0, radius);
+    // Divide by radius so gradients of different widths can be blended.
+    return vec3<f32>(
+        samples[sample_index(p + dx, halo)] - samples[sample_index(p - dx, halo)],
+        samples[sample_index(p + dy, halo)] - samples[sample_index(p - dy, halo)],
+        samples[sample_index(p + dz, halo)] - samples[sample_index(p - dz, halo)],
+    ) / f32(radius);
+}
+
+fn brick_normal(p: vec3<i32>, halo: u32, adaptive: bool) -> vec3<f32> {
+    var n: vec3<f32>;
+    if (adaptive) {
+        let radius = stencils[sample_index(p, halo)];
+        let low = i32(floor(radius));
+        let high = i32(ceil(radius));
+        n = stencil_gradient(p, low, halo);
+        if (high > low) {
+            n = mix(n, stencil_gradient(p, high, halo), fract(radius));
+        }
+    } else {
+        n = stencil_gradient(p, 1, halo);
+    }
     let len = length(n);
     return select(n / len, vec3<f32>(0.0, 1.0, 0.0), len <= 2e-12);
 }
@@ -269,26 +347,53 @@ fn main(
     let frame = brick_frame(cell);
     asset_sample_spacing = frame.h;
     let material_samples = params.normal_info.z;
-    let rounds = select(4u, 7u, params.normal_info.x == 1u);
+    let adaptive = params.normal_info.x == 1u &&
+        NORMAL_STENCIL_SPACING_FRACTION * bitcast<f32>(params.normal_info.w) > frame.h;
+    var halo = select(0u, 1u, params.normal_info.x == 1u);
+    var rounds = 4u + 3u * halo;
+    var max_radius = 1.0;
     for (var j: u32 = 0u; j < rounds; j = j + 1u) {
-        let corner = sample_coord(lid, j);
+        let corner = sample_coord(lid, j, halo);
         let point = frame.min + vec3<f32>(corner) * frame.h;
-        let index = sample_index(corner);
+        let index = sample_index(corner, halo);
+        let track_stencil = adaptive && j < 4u;
+        stencil_radius = 1.0;
         if (material_samples == 8u && j < 4u) {
-            let sample = eval_brick_material(point, slot, ref_first, ref_count);
+            let sample = eval_brick_material(point, slot, ref_first, ref_count, track_stencil);
             samples[index] = sample.distance;
             write_material_sample(slot, vec3<u32>(corner), sample.material);
         } else if (params.bake_info.x == 3u) {
-            samples[index] = eval_job_fold(point, ref_first, ref_count, params.bake_info.w);
+            samples[index] = eval_job_fold(point, ref_first, ref_count, params.bake_info.w, track_stencil);
         } else {
-            samples[index] = eval_brick_tape(point, slot);
+            samples[index] = eval_brick_tape(point, slot, track_stencil);
+        }
+        if (track_stencil) {
+            let radius = clamp(stencil_radius, 1.0, f32(NORMAL_STENCIL_MAX_H));
+            stencils[index] = radius;
+            max_radius = max(max_radius, radius);
+        }
+        if (adaptive && j == 3u) {
+            // Reduce the 128 per-thread maxima in the not-yet-used face
+            // halo. The actual halo samples overwrite this scratch storage.
+            let lane = lid.x + 2u * (lid.y + 8u * lid.z);
+            samples[512u + lane] = max_radius;
+            workgroupBarrier();
+            if (all(lid == vec3<u32>(0u))) {
+                var radius = 1.0;
+                for (var i = 512u; i < 640u; i++) {
+                    radius = max(radius, samples[i]);
+                }
+                shared_halo = u32(ceil(radius));
+            }
+            halo = workgroupUniformLoad(&shared_halo);
+            rounds = 4u + 3u * halo;
         }
     }
-    bake_finish(slot, cell, frame, lid);
+    bake_finish(slot, cell, frame, lid, halo, adaptive);
     if (material_samples == 4u && lid.x == 0u) {
         let corner = reduced_material_corner(lid);
         let point = frame.min + vec3<f32>(corner) * (7.0 / 3.0) * frame.h;
-        let sample = eval_brick_material(point, slot, ref_first, ref_count);
+        let sample = eval_brick_material(point, slot, ref_first, ref_count, false);
         write_material_sample(slot, corner, sample.material);
     }
 }
@@ -315,7 +420,7 @@ fn brick_frame(cell: u32) -> BrickFrame {
 
 /// Quantise the workgroup's samples and write the atlas word, metadata, and
 /// optional per-corner normals. Shared by the pruned-tape and classifier bakes.
-fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
+fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>, halo: u32, adaptive: bool) {
     let tx = lid.x;
     let ty = lid.y;
     let tz = lid.z;
@@ -336,7 +441,8 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
         var normal_min = dmin;
         var normal_max = dmax;
         if (params.normal_info.x == 1u) {
-            for (var i: u32 = 512u; i < 896u; i = i + 1u) {
+            let sample_count = 512u + 6u * 64u * halo;
+            for (var i: u32 = 512u; i < sample_count; i = i + 1u) {
                 normal_min = min(normal_min, samples[i]);
                 normal_max = max(normal_max, samples[i]);
             }
@@ -379,12 +485,12 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
     let word = (atlas_x / 4u) + words_per_row * (atlas_y + atlas_width * atlas_z);
     atlas[word] = packed;
 
-    // All corners, including shared faces, use the same centered stencil
-    // over the unquantised field.
+    // A stencil is chosen per corner, so shared faces agree even if the
+    // two bricks need different amounts of halo sampling.
     if (params.normal_info.x == 1u) {
         for (var j: u32 = 0u; j < 4u; j = j + 1u) {
             let lx = i32(x0 + j);
-            let n = brick_normal(lx, i32(ty), i32(tz));
+            let n = brick_normal(vec3<i32>(lx, i32(ty), i32(tz)), halo, adaptive);
             textureStore(
                 normal_out,
                 vec3<i32>(i32(atlas_x + j), i32(atlas_y), i32(atlas_z)),
@@ -437,11 +543,12 @@ fn gpu_main(
     let frame = brick_frame(cell);
     asset_sample_spacing = frame.h;
     let material_samples = params.normal_info.z;
-    let rounds = select(4u, 7u, params.normal_info.x == 1u);
+    let halo = select(0u, 1u, params.normal_info.x == 1u);
+    let rounds = 4u + 3u * halo;
     for (var j: u32 = 0u; j < rounds; j = j + 1u) {
-        let corner = sample_coord(lid, j);
+        let corner = sample_coord(lid, j, halo);
         let point = frame.min + vec3<f32>(corner) * frame.h;
-        let index = sample_index(corner);
+        let index = sample_index(corner, halo);
         if (material_samples == 8u && j < 4u) {
             let sample = eval_job_fold_gpu_material(point, ref_first, ref_count);
             samples[index] = sample.distance;
@@ -450,7 +557,7 @@ fn gpu_main(
             samples[index] = eval_job_fold_gpu(point, ref_first, ref_count);
         }
     }
-    bake_finish(slot, cell, frame, lid);
+    bake_finish(slot, cell, frame, lid, halo, false);
     if (material_samples == 4u && lid.x == 0u) {
         let corner = reduced_material_corner(lid);
         let point = frame.min + vec3<f32>(corner) * (7.0 / 3.0) * frame.h;
