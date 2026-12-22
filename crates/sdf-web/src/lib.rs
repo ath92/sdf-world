@@ -1441,9 +1441,6 @@ impl App {
     fn sync_symmetry_ui(&self) {
         self.hud.symmetry.sync(self.symmetry);
         self.hud.symmetry_mobile.sync(self.symmetry);
-        self.hud
-            .sculpt_m_symmetry_label
-            .set_inner_text(&self.symmetry.label());
     }
 
     fn draw_symmetry(&self, brush: Option<(Vec3, f64)>, subtract: bool) {
@@ -4499,10 +4496,11 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    // Mobile foldout buttons: one panel open at a time, tracked by the
-    // data-foldout attribute on #sculpt-ui (see sculpt.css). Material and
-    // More toggle on click; Size/Smooth/Strength are drag controls — drag
-    // vertically to change the value like the panel slider's thumb, tap
+    // Foldout buttons: one panel open at a time, tracked by the
+    // data-foldout attribute on #sculpt-ui (see sculpt.css). Symmetry on both
+    // layouts and mobile Material and More toggle on click.
+    // Mobile Size/Smooth/Strength are drag controls — drag vertically
+    // to change the value like the panel slider's thumb, tap
     // without dragging to toggle the panel. A tap on the canvas closes
     // whichever panel is open.
     let fold_buttons = [
@@ -4511,7 +4509,8 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         (hud.sculpt_m_fold_smooth.clone(), "smooth"),
         (hud.sculpt_m_fold_csg_strength.clone(), "csg-strength"),
         (hud.sculpt_m_fold_strength.clone(), "strength"),
-        (hud.sculpt_m_fold_symmetry.clone(), "symmetry"),
+        (hud.symmetry.fold.clone(), "symmetry"),
+        (hud.symmetry_mobile.fold.clone(), "symmetry"),
         (hud.sculpt_m_fold_more.clone(), "more"),
     ];
     for (button, name) in &fold_buttons {
@@ -4591,7 +4590,7 @@ const DRAG_CM_PER_PX: f64 = 0.25;
 /// Smoothness/strength percent per pixel of vertical drag.
 const DRAG_PERCENT_PER_PX: f64 = 0.5;
 
-/// Toggle which mobile foldout panel is open (none when `fold` is already
+/// Toggle which foldout panel is open (none when `fold` is already
 /// open) and sync the buttons' aria-expanded state.
 fn toggle_foldout(ui: &HtmlElement, buttons: &[(HtmlButtonElement, &'static str)], fold: &str) {
     let current = ui.get_attribute("data-foldout").unwrap_or_default();
@@ -4764,8 +4763,6 @@ struct Hud {
     symmetry: symmetry::Controls,
     symmetry_mobile: symmetry::Controls,
     symmetry_overlay: symmetry::Overlay,
-    sculpt_m_fold_symmetry: HtmlButtonElement,
-    sculpt_m_symmetry_label: HtmlElement,
     title: HtmlElement,
     fps: HtmlElement,
     stats: HtmlElement,
@@ -4857,8 +4854,6 @@ impl Hud {
             symmetry: symmetry::Controls::new(document, "sculpt")?,
             symmetry_mobile: symmetry::Controls::new(document, "sculpt-m")?,
             symmetry_overlay: symmetry::Overlay::new(document)?,
-            sculpt_m_fold_symmetry: element(document, "sculpt-m-fold-symmetry")?,
-            sculpt_m_symmetry_label: element(document, "sculpt-m-symmetry-label")?,
             title: element(document, "hud-title")?,
             fps: element(document, "hud-fps")?,
             stats: element(document, "hud-stats")?,

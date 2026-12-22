@@ -82,6 +82,7 @@ impl Settings {
 }
 
 pub struct Controls {
+    pub fold: HtmlButtonElement,
     enable: HtmlButtonElement,
     axes: [HtmlButtonElement; 3],
     offsets: [HtmlInputElement; 3],
@@ -93,6 +94,7 @@ impl Controls {
     pub fn new(document: &Document, prefix: &str) -> Result<Self, JsValue> {
         let id = |suffix: &str| format!("{prefix}-symmetry{suffix}");
         Ok(Self {
+            fold: element(document, &format!("{prefix}-fold-symmetry"))?,
             enable: element(document, &id(""))?,
             axes: [
                 element(document, &id("-x"))?,
@@ -111,6 +113,14 @@ impl Controls {
 
     pub fn sync(&self, settings: Settings) {
         let pressed = |value| if value { "true" } else { "false" };
+        let label = settings.label();
+        let _ = self
+            .fold
+            .toggle_attribute_with_force("data-active", settings.enabled);
+        let _ = self
+            .fold
+            .set_attribute("aria-label", &format!("{label}, settings"));
+        self.fold.set_title(&format!("{label} (M toggles)"));
         let _ = self
             .enable
             .set_attribute("aria-pressed", pressed(settings.enabled));

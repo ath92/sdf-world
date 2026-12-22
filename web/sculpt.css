@@ -710,8 +710,40 @@
 }
 
 /* Reflection controls follow the existing sculpt shelf palette. */
-.symmetry-settings {
-  margin-bottom: 12px;
+#sculpt-fold-symmetry {
+  flex: 0 0 36px;
+  min-height: 34px;
+  padding: 5px;
+}
+
+.symmetry-glyph {
+  width: 22px;
+  height: 22px;
+  color: #fff;
+  pointer-events: none;
+}
+
+.symmetry-trigger[data-active] {
+  border-color: var(--sculpt-accent);
+  background: rgba(228, 163, 116, 0.18);
+}
+
+#sculpt-fold-symmetry[aria-expanded="true"] {
+  border-color: rgba(255, 228, 200, 0.5);
+  background: rgba(48, 38, 30, 0.92);
+}
+
+#sculpt-panel-symmetry {
+  display: none;
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--sculpt-line);
+  border-radius: 10px;
+  background: rgba(15, 14, 13, 0.64);
+}
+
+#sculpt-ui[data-foldout="symmetry"] #sculpt-panel-symmetry {
+  display: block;
 }
 .symmetry-row, .symmetry-axes {
   display: flex;
@@ -740,12 +772,9 @@
   min-width: 29px;
 }
 .symmetry-options {
-  margin-top: 6px;
+  margin-top: 12px;
   font-size: 11px;
   color: var(--sculpt-muted);
-}
-.symmetry-options summary {
-  cursor: pointer;
 }
 .symmetry-offsets {
   display: flex;
@@ -780,6 +809,6 @@
   pointer-events: none;
 }
 @media (max-width: 720px), (any-pointer: coarse) {
-  .symmetry-settings { margin-bottom: 0; }
   .symmetry-settings button { min-height: 40px; }
+  .symmetry-offsets input { min-height: 36px; }
 }

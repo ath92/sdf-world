@@ -14,6 +14,26 @@ export async function symmetrySmoke({ send, waitFor, state, width, height, out, 
   const prefix = args.has('touch') ? 'sculpt-m' : 'sculpt';
   const button = id => evaluate(`document.getElementById('${prefix}-${id}').click()`);
   const pressed = (id, value) => `document.getElementById('${prefix}-${id}').getAttribute('aria-pressed') === '${value}'`;
+  const foldout = open => `(() => {
+    const trigger = document.getElementById('${prefix}-fold-symmetry');
+    const visible = !!document.getElementById(trigger.getAttribute('aria-controls')).offsetParent;
+    return trigger.getAttribute('aria-expanded') === '${open}' && visible === ${open};
+  })()`;
+  const active = enabled => `document.getElementById('${prefix}-fold-symmetry').hasAttribute('data-active') === ${enabled}`;
+  const toggleFoldout = async open => {
+    const point = await evaluate(`(() => {
+      const rect = document.getElementById('${prefix}-fold-symmetry').getBoundingClientRect();
+      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    })()`);
+    if (args.has('touch')) {
+      await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    } else {
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
+    }
+    await require(foldout(open), `symmetry foldout should be ${open ? 'open' : 'closed'}`);
+  };
   const setOffset = value => evaluate(`(() => {
     const input = document.getElementById('${prefix}-symmetry-offset-x');
     input.value = '${value}';
@@ -51,9 +71,11 @@ export async function symmetrySmoke({ send, waitFor, state, width, height, out, 
   })()`, 'opening camera faces straight down Z with X centered');
   await require(pressed('symmetry', false), 'symmetry should default off');
   await require(pressed('symmetry-x', true), 'X should be preselected');
-  if (args.has('touch')) await button('fold-symmetry');
+  await require(foldout(false) + ' && ' + active(false), 'symmetry foldout should start closed and inactive');
+  await toggleFoldout(true);
+  await require(pressed('symmetry', false) + ` && !!document.getElementById('${prefix}-symmetry-offset-x').offsetParent`, 'opening shows offsets without enabling symmetry');
   await button('symmetry');
-  await require(pressed('symmetry', true), 'symmetry toggle');
+  await require(pressed('symmetry', true) + ' && ' + active(true), 'symmetry toggle and active icon');
   await require(`(() => {
     const canvas = document.getElementById('symmetry-overlay');
     const x = Math.floor(canvas.width / 2), y = Math.floor(canvas.height / 3);
@@ -70,6 +92,8 @@ export async function symmetrySmoke({ send, waitFor, state, width, height, out, 
   await require('!document.getElementById("symmetry-overlay").hidden', 'show guides');
   await evaluate(`document.getElementById('${prefix}-symmetry-guides').click()`);
   await require('!document.getElementById("sculpt-symmetry-guides").checked && !document.getElementById("sculpt-m-symmetry-guides").checked', 'guide option synchronizes');
+  await toggleFoldout(false);
+  await require(active(true), 'closing keeps symmetry enabled');
 
   await clear();
   await click();
@@ -86,8 +110,10 @@ export async function symmetrySmoke({ send, waitFor, state, width, height, out, 
   await require(pressed('grab', true), 'Grab selected');
   // The front-view opening pick is near x=0, so these captures overlap across a
   // nonzero reflection plane. Exercise the blended GPU sampling path.
+  await toggleFoldout(true);
   await setOffset(0.05);
   await require('Number(document.getElementById("sculpt-symmetry-offset-x").value) === 0.05', 'offset for overlapping Grab');
+  await toggleFoldout(false);
   // Give any fine-region refill a chance to settle before the measured press.
   await rest(500);
   await evaluate('for (const id of ["brush-cursor", "symmetry-overlay"]) document.getElementById(id).style.visibility = "hidden"');
@@ -114,18 +140,19 @@ export async function symmetrySmoke({ send, waitFor, state, width, height, out, 
   await history('undo', 2, 2);
   await history('redo', 3, 2);
   await evaluate('for (const id of ["brush-cursor", "symmetry-overlay"]) document.getElementById(id).style.removeProperty("visibility")');
+  await toggleFoldout(true);
   await button('symmetry-reset');
   await button('symmetry-guides');
+  await toggleFoldout(false);
   if (!args.has('touch')) {
     await mouse('mouseMoved');
     const key = type => send('Input.dispatchKeyEvent', { type, code: 'KeyM', key: 'm' });
     await key('keyDown'); await key('keyUp');
-    await require(pressed('symmetry', false), 'M should disable symmetry');
+    await require(pressed('symmetry', false) + ' && ' + active(false), 'M should disable symmetry');
     await key('keyDown'); await key('keyUp');
-    await require(pressed('symmetry', true), 'M should restore axes');
-  } else {
-    await button('fold-symmetry');
+    await require(pressed('symmetry', true) + ' && ' + active(true), 'M should restore axes');
   }
+  await toggleFoldout(true);
   const { data } = await send('Page.captureScreenshot', { format: 'png' });
   writeFileSync(out, Buffer.from(data, 'base64'));
   assert.equal(exceptions.length, 0, exceptions.join('\n'));

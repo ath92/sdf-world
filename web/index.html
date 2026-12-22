@@ -7,7 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=22" />
-    <link rel="stylesheet" href="./sculpt.css?v=10" />
+    <link rel="stylesheet" href="./sculpt.css?v=11" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -171,7 +171,14 @@
           <span class="sculpt-label">Rough</span>
           <input id="sculpt-material-roughness" type="range" min="0" max="100" step="1" value="65" />
         </label>
-        <div class="symmetry-settings">
+        <div class="sculpt-actions">
+          <button id="sculpt-undo" type="button" title="Undo last edit (Z)" disabled>Undo <kbd>Z</kbd></button>
+          <button id="sculpt-redo" type="button" title="Redo last edit (Shift+Z)" disabled>Redo <kbd>⇧Z</kbd></button>
+          <button id="sculpt-fold-symmetry" class="sculpt-op symmetry-trigger" type="button" aria-expanded="false" aria-controls="sculpt-panel-symmetry" aria-label="Symmetry off, settings" title="Symmetry off (M toggles)">
+            <svg class="symmetry-glyph" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5v14h6zM21 5v14h-6z"/><path d="M12 3v3m0 3v3m0 3v3m0 3v1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+        <div id="sculpt-panel-symmetry" class="symmetry-settings" role="group" aria-label="Symmetry settings">
           <div class="symmetry-row">
             <button type="button" class="symmetry-toggle" id="sculpt-symmetry" aria-pressed="false" title="Toggle symmetry (M)">Symmetry</button>
             <div class="symmetry-axes" role="group" aria-label="Reflection axes">
@@ -180,8 +187,8 @@
               <button type="button" id="sculpt-symmetry-z" aria-pressed="false" title="Reflect across Z">Z</button>
             </div>
           </div>
-          <details class="symmetry-options">
-            <summary>Plane offsets (m)</summary>
+          <div class="symmetry-options">
+            <span class="sculpt-label">Plane offsets (m)</span>
             <div class="symmetry-offsets">
               <label>X <input id="sculpt-symmetry-offset-x" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="X plane offset in metres" /></label>
               <label>Y <input id="sculpt-symmetry-offset-y" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="Y plane offset in metres" /></label>
@@ -191,11 +198,7 @@
               <label class="symmetry-guide"><input id="sculpt-symmetry-guides" type="checkbox" checked /> Show guides</label>
               <button id="sculpt-symmetry-reset" type="button">Reset</button>
             </div>
-          </details>
-        </div>
-        <div class="sculpt-actions">
-          <button id="sculpt-undo" type="button" title="Undo last edit (Z)" disabled>Undo <kbd>Z</kbd></button>
-          <button id="sculpt-redo" type="button" title="Redo last edit (Shift+Z)" disabled>Redo <kbd>⇧Z</kbd></button>
+          </div>
         </div>
       </div>
       <div class="sculpt-hint">
@@ -255,9 +258,8 @@
           <span class="m-fold-icon" aria-hidden="true">💪</span>
           <span id="sculpt-m-strength-label" class="m-fold-label">100%</span>
         </button>
-        <button id="sculpt-m-fold-symmetry" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-symmetry">
-          <span class="m-fold-icon" aria-hidden="true">↔</span>
-          <span id="sculpt-m-symmetry-label" class="m-fold-label">Symmetry off</span>
+        <button id="sculpt-m-fold-symmetry" class="m-fold-button m-fold-icon-only symmetry-trigger" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-symmetry" aria-label="Symmetry off, settings" title="Symmetry off (M toggles)">
+          <svg class="symmetry-glyph" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5v14h6zM21 5v14h-6z"/><path d="M12 3v3m0 3v3m0 3v3m0 3v1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
         </button>
         <button id="sculpt-m-fold-more" class="m-fold-button m-fold-icon-only" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-more" aria-label="More settings">
           <span class="m-fold-icon" aria-hidden="true">⋯</span>
@@ -317,8 +319,7 @@
           </label>
         </div>
 
-        <div id="sculpt-m-panel-symmetry" class="m-panel">
-          <div class="symmetry-settings">
+        <div id="sculpt-m-panel-symmetry" class="m-panel symmetry-settings" role="group" aria-label="Symmetry settings">
           <div class="symmetry-row">
             <button type="button" class="symmetry-toggle" id="sculpt-m-symmetry" aria-pressed="false" title="Toggle symmetry (M)">Symmetry</button>
             <div class="symmetry-axes" role="group" aria-label="Reflection axes">
@@ -327,8 +328,8 @@
               <button type="button" id="sculpt-m-symmetry-z" aria-pressed="false" title="Reflect across Z">Z</button>
             </div>
           </div>
-          <details class="symmetry-options">
-            <summary>Plane offsets (m)</summary>
+          <div class="symmetry-options">
+            <span class="sculpt-label">Plane offsets (m)</span>
             <div class="symmetry-offsets">
               <label>X <input id="sculpt-m-symmetry-offset-x" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="X plane offset in metres" /></label>
               <label>Y <input id="sculpt-m-symmetry-offset-y" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="Y plane offset in metres" /></label>
@@ -338,8 +339,7 @@
               <label class="symmetry-guide"><input id="sculpt-m-symmetry-guides" type="checkbox" checked /> Show guides</label>
               <button id="sculpt-m-symmetry-reset" type="button">Reset</button>
             </div>
-          </details>
-        </div>
+          </div>
         </div>
         <div id="sculpt-m-panel-more" class="m-panel">
           <label class="sculpt-field">
