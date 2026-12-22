@@ -108,9 +108,9 @@ edits, and undo history.
 
 ## Sculpt LOD experiments
 
-Open **More settings (⋯) → LOD streaming** in the sculpt workspace to compare
-geometry detail on an existing sculpture. **Baseline detail** adds a finer level (half the
-original level-0 sample spacing). **Extra finest level** adds another level
+Open the sculpt viewer with `?lod_controls=1` to expose **LOD streaming**
+under **More settings (⋯)** and compare geometry detail on an existing sculpture.
+**Baseline detail** adds a finer level (half the original level-0 sample spacing). **Extra finest level** adds another level
 with half the resulting spacing, either always enabled or only while idle.
 The smaller fine windows follow the centre of the visible surface; outer
 windows retain the original coverage. The original LOD uses its ordinary
@@ -156,6 +156,7 @@ Useful for sharing a view and for captures:
 &normals=atlas|field  normal reconstruction (default: atlas)
 &shadows=0|1
 &stream=0|1        disable/enable camera-following updates
+&lod_controls=1    expose the experimental LOD settings in the sculpt menu
 &lod_bias=0|1      add one finer sculpt clipmap level (default 0)
 &lod_extra=off|always|idle  optional additional finest sculpt level (default off)
 &lod_bias_distance=0      baseline load distance in metres (0 = unlimited)
@@ -253,7 +254,7 @@ shading work as the number of colored edits grows. Append
 |---|---|
 | Drag on the sculpture | Sculpt with the current Add/Subtract or deformation brush |
 | Shift+left-drag, or drag off the sculpture | Orbit |
-| Right-drag | Pan |
+| Right-drag or middle-drag (desktop) | Pan |
 | W/A/S/D or arrows | Move |
 | Q / E | Move down / up |
 | Shift / Ctrl | 4× / 0.25× move speed |
@@ -273,11 +274,15 @@ shading work as the number of colored edits grows. Append
 | Undo / `Z` | Undo the last edit (one dab, or one deformation gesture) |
 | Redo / `Shift+Z` | Reapply the last undone edit |
 | `R` / `G` | Reset camera / frame the sculpture |
-| `H` | Show or hide the sculpt controls and hint |
+| `H` | Show or hide the sculpt controls |
+| `V` | Cycle renderer debug views |
+| `1`–`9` (or numpad) | Brush size presets |
+| `Esc` | Close the controls reference when open |
 
 The Add, Subtract, and Grab tool buttons share the bottom dock. Brush settings,
 Material, and the symmetry icon open separate popouts, with Output, camera
-controls, and LOD streaming under More settings (⋯). On touch devices, the
+controls and fullscreen under More settings (⋯). The question-mark button beside
+Undo and Redo opens the complete controls reference for the current layout. On touch devices, the
 settings icons sit above the tool dock, and dragging the Brush icon adjusts
 size directly. A press that starts on empty canvas becomes an orbit drag, so a stroke that
 misses the sculpture never starts halfway through a rotation. Add and Subtract

@@ -122,6 +122,8 @@ pub struct Controls {
 
 impl Controls {
     pub fn new(document: &Document) -> Result<Self, JsValue> {
+        let panel: HtmlElement = element(document, "sculpt-lod-panel")?;
+        panel.set_hidden(query_param("lod_controls").as_deref() != Some("1"));
         Ok(Self {
             baseline: element(document, "sculpt-lod-bias")?,
             extra: element(document, "sculpt-lod-extra")?,

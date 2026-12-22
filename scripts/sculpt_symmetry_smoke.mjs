@@ -72,6 +72,25 @@ export async function symmetrySmoke({ send, waitFor, state, width, height, out, 
   };
   if (state.startVisible) await evaluate("document.getElementById('start').click()");
   await require('!!window.__sdfPerf && !document.getElementById("sculpt-ui").hidden && window.__sdfFrames > 2', 'sculpt ready');
+  await button('fold-help');
+  await require(`(() => {
+    const trigger = document.getElementById('${prefix}-fold-help');
+    const popover = document.getElementById('sculpt-panel-help');
+    const panel = popover.getBoundingClientRect();
+    const button = trigger.getBoundingClientRect();
+    const tip = panel.left + parseFloat(getComputedStyle(popover, '::after').left);
+    return trigger.getAttribute('aria-expanded') === 'true' && panel.top > button.bottom &&
+      Math.abs(tip - button.left - button.width / 2) < 1 &&
+      panel.left >= 0 && panel.right <= innerWidth + 1 &&
+      document.getElementById('sculpt-help-keyboard').open === ${!args.has('touch')};
+  })()`, 'controls reference opens below its button with the appropriate layout');
+  await evaluate("document.querySelector('#sculpt-panel-help .sculpt-popover-close').click()");
+  await require("!document.getElementById('sculpt-panel-help').getClientRects().length", 'help closes');
+  for (const hidden of [true, false]) {
+    await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'h', code: 'KeyH' });
+    await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'h', code: 'KeyH' });
+    await require(`document.getElementById('sculpt-ui').hidden === ${hidden}`, 'H toggles the active sculpt UI on each press');
+  }
   await require(`(() => {
     const values = window.__sdfCamera.match(/-?\\d+\\.\\d+/g).map(Number);
     return values[0] === 0 && values[3] === 0 && values[1] === values[4] && values[2] > values[5];

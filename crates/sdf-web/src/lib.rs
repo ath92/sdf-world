@@ -961,7 +961,11 @@ impl App {
             return self.present_scene(frame_started, output);
         }
         if frame.toggle_ui {
-            let hide = !self.hud.viewer_ui.hidden();
+            let hide = if self.is_sculpt() {
+                !self.hud.sculpt_ui.hidden()
+            } else {
+                !self.hud.viewer_ui.hidden()
+            };
             self.hud.viewer_ui.set_hidden(hide);
             self.hud.sculpt_ui.set_hidden(hide);
         }
@@ -4774,12 +4778,37 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    for button in [&hud.fullscreen, &hud.sculpt_m_fullscreen] {
-        let canvas = hud.canvas.clone();
+    // Fullscreen the document rather than the canvas so the floating HTML
+    // controls, cursor and symmetry overlay remain in the fullscreen subtree.
+    if let Some(document) = hud.canvas.owner_document() {
+        for button in [&hud.fullscreen, &hud.sculpt_m_fullscreen] {
+            let document = document.clone();
+            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                if document.fullscreen_element().is_some() {
+                    document.exit_fullscreen();
+                } else if let Some(root) = document.document_element() {
+                    let _ = root.request_fullscreen();
+                }
+            });
+            let _ =
+                button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
+            closure.forget();
+        }
+        let buttons = [hud.fullscreen.clone(), hud.sculpt_m_fullscreen.clone()];
+        let fullscreen_document = document.clone();
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-            let _ = canvas.request_fullscreen();
+            let active = fullscreen_document.fullscreen_element().is_some();
+            for button in &buttons {
+                button.set_inner_text(if active {
+                    "Exit fullscreen"
+                } else {
+                    "Fullscreen"
+                });
+                let _ = button.set_attribute("aria-pressed", if active { "true" } else { "false" });
+            }
         });
-        let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
+        let _ = document
+            .add_event_listener_with_callback("fullscreenchange", closure.as_ref().unchecked_ref());
         closure.forget();
     }
     for (buttons, add) in [
@@ -4864,7 +4893,7 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    // The desktop and touch docks share the same three settings popouts.
+    // The desktop and touch layouts share the same popout state.
     // The mobile Brush button also supports a quick vertical size adjustment.
     let fold_buttons = [
         (hud.sculpt_fold_brush.clone(), "brush"),
@@ -4875,6 +4904,8 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         (hud.symmetry_mobile.fold.clone(), "symmetry"),
         (hud.sculpt_fold_more.clone(), "more"),
         (hud.sculpt_m_fold_more.clone(), "more"),
+        (hud.sculpt_fold_help.clone(), "help"),
+        (hud.sculpt_m_fold_help.clone(), "help"),
     ];
     for (button, name) in &fold_buttons {
         if button == &hud.sculpt_m_fold_size {
@@ -5143,7 +5174,6 @@ struct Hud {
     sculpt_add: HtmlButtonElement,
     sculpt_subtract: HtmlButtonElement,
     sculpt_grab: HtmlButtonElement,
-    sculpt_tool_hint: HtmlElement,
     sculpt_size: HtmlInputElement,
     sculpt_strength: HtmlInputElement,
     sculpt_csg_strength: HtmlInputElement,
@@ -5164,6 +5194,8 @@ struct Hud {
     sculpt_fold_brush: HtmlButtonElement,
     sculpt_fold_material: HtmlButtonElement,
     sculpt_fold_more: HtmlButtonElement,
+    sculpt_fold_help: HtmlButtonElement,
+    sculpt_m_fold_help: HtmlButtonElement,
     sculpt_m_fold_material: HtmlButtonElement,
     sculpt_m_fold_size: HtmlButtonElement,
     sculpt_m_fold_more: HtmlButtonElement,
@@ -5239,7 +5271,6 @@ impl Hud {
             sculpt_add: element(document, "sculpt-add")?,
             sculpt_subtract: element(document, "sculpt-subtract")?,
             sculpt_grab: element(document, "sculpt-grab")?,
-            sculpt_tool_hint: element(document, "sculpt-tool-hint")?,
             sculpt_size: element(document, "sculpt-size")?,
             sculpt_strength: element(document, "sculpt-strength")?,
             sculpt_csg_strength: element(document, "sculpt-csg-strength")?,
@@ -5258,6 +5289,8 @@ impl Hud {
             sculpt_fold_brush: element(document, "sculpt-fold-brush")?,
             sculpt_fold_material: element(document, "sculpt-fold-material")?,
             sculpt_fold_more: element(document, "sculpt-fold-more")?,
+            sculpt_fold_help: element(document, "sculpt-fold-help")?,
+            sculpt_m_fold_help: element(document, "sculpt-m-fold-help")?,
             sculpt_m_fold_material: element(document, "sculpt-m-fold-material")?,
             sculpt_m_fold_size: element(document, "sculpt-m-fold-size")?,
             sculpt_m_fold_more: element(document, "sculpt-m-fold-more")?,
@@ -5400,13 +5433,6 @@ impl Hud {
             for button in [&self.sculpt_fold_material, &self.sculpt_m_fold_material] {
                 let _ = button.set_attribute("aria-expanded", "false");
             }
-        }
-        let hint = match tool {
-            EditTool::Grab => "Drag up to one brush radius. Longer pulls widen the brush.",
-            _ => "Alt swaps Add and Subtract.",
-        };
-        if self.sculpt_tool_hint.inner_text() != hint {
-            self.sculpt_tool_hint.set_inner_text(hint);
         }
         self.sculpt_smoothness.set_disabled(tool.is_deformation());
         self.sculpt_m_smoothness.set_disabled(tool.is_deformation());
