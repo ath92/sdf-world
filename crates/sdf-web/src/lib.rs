@@ -113,16 +113,18 @@ struct ViewOutput {
 }
 
 impl ViewOutput {
-    fn for_canvas(quality: &Quality, canvas: &HtmlCanvasElement) -> Self {
+    fn for_canvas(quality: &Quality, canvas: &HtmlCanvasElement, sculpt: bool) -> Self {
         let width = canvas.client_width();
         let height = canvas.client_height();
-        if width > 0 && width < height {
+        if width > 0 && height > 0 && (sculpt || width < height) {
             let aspect = f64::from(width) / f64::from(height);
+            // Sculpt fills the canvas at every aspect ratio. Fit the trace inside
+            // the preset textures, keeping its pixel count within the quality budget.
+            let trace_height = f64::from(quality.height).min(f64::from(quality.width) / aspect);
             Self {
-                // Fit a portrait trace in the existing quality preset's textures.
                 size: (
-                    ((f64::from(quality.height) * aspect).round() as u32).max(1),
-                    quality.height,
+                    ((trace_height * aspect).round() as u32).clamp(1, quality.width),
+                    (trace_height.round() as u32).clamp(1, quality.height),
                 ),
                 aspect,
                 fill_viewport: true,
@@ -870,7 +872,7 @@ impl App {
             baked_edits: 0,
             pointer_locked: false,
             last_camera: Camera::default(),
-            last_output: ViewOutput::for_canvas(&QUALITIES[quality], canvas),
+            last_output: ViewOutput::for_canvas(&QUALITIES[quality], canvas, scene.is_sculpt()),
             started: false,
             pending_scene: None,
             pending_quality: None,
@@ -939,7 +941,8 @@ impl App {
         self.stream_ms = 0.0;
         self.queue_ms = 0.0;
 
-        let output = ViewOutput::for_canvas(&QUALITIES[self.quality], self.canvas);
+        let output =
+            ViewOutput::for_canvas(&QUALITIES[self.quality], self.canvas, self.is_sculpt());
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_presentation_aspect(output.aspect);
         }
@@ -1575,8 +1578,8 @@ impl App {
         }
     }
 
-    /// The authored examples are framed much farther away than Clay Sphere.
-    /// Scale the brush to match the scene's world-space framing.
+    /// The authored examples use a broader deformation brush than Clay Sphere;
+    /// add/subtract dabs always keep the raw brush radius.
     fn base_deformation_scale(&self) -> u32 {
         if self.scene.is_sculpt_example() { 8 } else { 1 }
     }
@@ -4194,10 +4197,29 @@ impl App {
             // Frame scene button — unless a pose was explicitly requested.
             // This covers the first build and later scene switches; home
             // follows below so Reset camera keeps the framed view.
-            if sculpt && self.pose_name.is_none() && self.input.borrow().compact_controls() {
-                self.camera.frame(bounds);
-                // Keep the default X reflection plane centered in the front view.
-                self.camera.target.x = 0.0;
+            if sculpt && self.pose_name.is_none() {
+                if self.input.borrow().compact_controls() {
+                    self.camera.frame(bounds);
+                    // Keep the default X reflection plane centered in the front view.
+                    self.camera.target.x = 0.0;
+                    // Give wide sculptures (especially Clay Sphere) horizontal
+                    // breathing room on narrow phones, preserving the framed eye.
+                    let aspect = f64::from(self.canvas.client_width().max(1))
+                        / f64::from(self.canvas.client_height().max(1));
+                    let half_width = (bounds.max.x - self.camera.target.x)
+                        .max(self.camera.target.x - bounds.min.x);
+                    let horizontal_half_fov = (1.1 * half_width / self.camera.distance)
+                        .clamp(0.0, 0.99)
+                        .asin();
+                    self.camera.fov_y = self
+                        .camera
+                        .fov_y
+                        .max(2.0 * (horizontal_half_fov.tan() / aspect).atan());
+                } else {
+                    // Give the floating dock a margin while preserving the authored
+                    // opening eye and the surface-focused streaming origin.
+                    self.camera.fov_y = 2.0 * ((self.camera.fov_y * 0.5).tan() * 1.32).atan();
+                }
             }
             self.pose_name = None;
         }
@@ -4399,41 +4421,56 @@ impl App {
         let size = format!("{size_cm:.0}");
         let size_text = format!("{:.0} cm", self.brush_radius() * 100.0);
         for range in [&self.hud.sculpt_size, &self.hud.sculpt_m_size] {
-            if range.value() != size {
-                range.set_value(&size);
+            sync_sculpt_range(range, &size);
+        }
+        for label in [&self.hud.sculpt_size_label, &self.hud.sculpt_m_size_label] {
+            let text = &size_text;
+            if label.text_content().as_deref() != Some(text) {
+                label.set_text_content(Some(text));
             }
         }
-        self.hud.sculpt_m_size_label.set_inner_text(&size_text);
         let strength = format!("{:.0}", self.deformation_strength * 100.0);
         for range in [&self.hud.sculpt_strength, &self.hud.sculpt_m_strength] {
-            if range.value() != strength {
-                range.set_value(&strength);
+            sync_sculpt_range(range, &strength);
+        }
+        for label in [
+            &self.hud.sculpt_strength_label,
+            &self.hud.sculpt_m_strength_label,
+        ] {
+            let text = &format!("{strength}%");
+            if label.text_content().as_deref() != Some(text) {
+                label.set_text_content(Some(text));
             }
         }
-        self.hud
-            .sculpt_m_strength_label
-            .set_inner_text(&format!("{strength}%"));
         let csg_strength = format!("{:.0}", self.brush_strength * 100.0);
         for range in [
             &self.hud.sculpt_csg_strength,
             &self.hud.sculpt_m_csg_strength,
         ] {
-            if range.value() != csg_strength {
-                range.set_value(&csg_strength);
+            sync_sculpt_range(range, &csg_strength);
+        }
+        for label in [
+            &self.hud.sculpt_csg_strength_label,
+            &self.hud.sculpt_m_csg_strength_label,
+        ] {
+            let text = &format!("{csg_strength}%");
+            if label.text_content().as_deref() != Some(text) {
+                label.set_text_content(Some(text));
             }
         }
-        self.hud
-            .sculpt_m_csg_strength_label
-            .set_inner_text(&format!("{csg_strength}%"));
         let smooth = format!("{smoothness:.0}");
         for range in [&self.hud.sculpt_smoothness, &self.hud.sculpt_m_smoothness] {
-            if range.value() != smooth {
-                range.set_value(&smooth);
+            sync_sculpt_range(range, &smooth);
+        }
+        for label in [
+            &self.hud.sculpt_smooth_label,
+            &self.hud.sculpt_m_smooth_label,
+        ] {
+            let text = &format!("{smoothness:.0}%");
+            if label.text_content().as_deref() != Some(text) {
+                label.set_text_content(Some(text));
             }
         }
-        self.hud
-            .sculpt_m_smooth_label
-            .set_inner_text(&format!("{smoothness:.0}%"));
         let undo_available = if self.is_sculpt() {
             self.has_active_deformation() || !self.sculpt_strokes.is_empty()
         } else {
@@ -4570,6 +4607,23 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
     wire_material_editor(&hud.material_editor, input);
     wire_material_editor(&hud.sculpt_material_editor, input);
     wire_material_editor(&hud.sculpt_m_material_editor, input);
+    // Native slider thumbs move immediately; update their filled tracks on the
+    // same input event while the periodic HUD sync handles external changes.
+    {
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            if let Some(range) = event
+                .target()
+                .and_then(|target| target.dyn_into::<HtmlInputElement>().ok())
+                .filter(|input| input.type_() == "range")
+            {
+                sync_sculpt_range(&range, &range.value());
+            }
+        });
+        let _ = hud
+            .sculpt_ui
+            .add_event_listener_with_callback("input", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
     {
         let select = hud.landing_select.clone();
         let input = Rc::clone(input);
@@ -4810,25 +4864,20 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         let _ = button.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    // Foldout buttons: one panel open at a time, tracked by the
-    // data-foldout attribute on #sculpt-ui (see sculpt.css). Symmetry on both
-    // layouts and mobile Material and More toggle on click.
-    // Mobile Size/Smooth/Strength are drag controls — drag vertically
-    // to change the value like the panel slider's thumb, tap
-    // without dragging to toggle the panel. A tap on the canvas closes
-    // whichever panel is open.
+    // The desktop and touch docks share the same three settings popouts.
+    // The mobile Brush button also supports a quick vertical size adjustment.
     let fold_buttons = [
+        (hud.sculpt_fold_brush.clone(), "brush"),
+        (hud.sculpt_m_fold_size.clone(), "brush"),
+        (hud.sculpt_fold_material.clone(), "material"),
         (hud.sculpt_m_fold_material.clone(), "material"),
-        (hud.sculpt_m_fold_size.clone(), "size"),
-        (hud.sculpt_m_fold_smooth.clone(), "smooth"),
-        (hud.sculpt_m_fold_csg_strength.clone(), "csg-strength"),
-        (hud.sculpt_m_fold_strength.clone(), "strength"),
         (hud.symmetry.fold.clone(), "symmetry"),
         (hud.symmetry_mobile.fold.clone(), "symmetry"),
+        (hud.sculpt_fold_more.clone(), "more"),
         (hud.sculpt_m_fold_more.clone(), "more"),
     ];
     for (button, name) in &fold_buttons {
-        if *name != "material" && *name != "more" && *name != "symmetry" {
+        if button == &hud.sculpt_m_fold_size {
             continue;
         }
         let ui = hud.sculpt_ui.clone();
@@ -4844,42 +4893,27 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         &hud.sculpt_ui,
         &hud.sculpt_m_fold_size,
         &hud.sculpt_m_size,
-        "size",
+        "brush",
         &fold_buttons,
         DRAG_CM_PER_PX,
         input,
         |input, cm| input.brush_request = Some(cm / 100.0),
     );
-    wire_drag_button(
-        &hud.sculpt_ui,
-        &hud.sculpt_m_fold_smooth,
-        &hud.sculpt_m_smoothness,
-        "smooth",
-        &fold_buttons,
-        DRAG_PERCENT_PER_PX,
-        input,
-        |input, percent| input.smoothness_request = Some(percent / 100.0),
-    );
-    wire_drag_button(
-        &hud.sculpt_ui,
-        &hud.sculpt_m_fold_csg_strength,
-        &hud.sculpt_m_csg_strength,
-        "csg-strength",
-        &fold_buttons,
-        DRAG_PERCENT_PER_PX,
-        input,
-        |input, percent| input.brush_strength_request = Some(percent / 100.0),
-    );
-    wire_drag_button(
-        &hud.sculpt_ui,
-        &hud.sculpt_m_fold_strength,
-        &hud.sculpt_m_strength,
-        "strength",
-        &fold_buttons,
-        DRAG_PERCENT_PER_PX,
-        input,
-        |input, percent| input.deformation_strength_request = Some(percent / 100.0),
-    );
+    // Keyboard and assistive-technology activation has no pointer sequence.
+    {
+        let ui = hud.sculpt_ui.clone();
+        let all = fold_buttons.clone();
+        let closure =
+            Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |event: web_sys::MouseEvent| {
+                if event.detail() == 0 {
+                    toggle_foldout(&ui, &all, "brush");
+                }
+            });
+        let _ = hud
+            .sculpt_m_fold_size
+            .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
     {
         let ui = hud.sculpt_ui.clone();
         let all = fold_buttons.clone();
@@ -4901,8 +4935,6 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
 const DRAG_THRESHOLD_PX: f64 = 6.0;
 /// Brush centimetres per pixel of vertical drag on the Size button.
 const DRAG_CM_PER_PX: f64 = 0.25;
-/// Smoothness/strength percent per pixel of vertical drag.
-const DRAG_PERCENT_PER_PX: f64 = 0.5;
 
 /// Toggle which foldout panel is open (none when `fold` is already
 /// open) and sync the buttons' aria-expanded state.
@@ -5042,6 +5074,23 @@ fn wire_drag_button(
     }
 }
 
+/// Keep programmatic updates and native slider input in sync with the filled track.
+fn sync_sculpt_range(range: &HtmlInputElement, value: &str) {
+    if range.value() != value {
+        range.set_value(value);
+    }
+    let min = range.min().parse::<f64>().unwrap_or(0.0);
+    let max = range.max().parse::<f64>().unwrap_or(100.0);
+    let fill = format!(
+        "{:.1}%",
+        (range.value_as_number() - min) / (max - min) * 100.0
+    );
+    let style = range.style();
+    if style.get_property_value("--range-fill").ok().as_deref() != Some(&fill) {
+        let _ = style.set_property("--range-fill", &fill);
+    }
+}
+
 struct MaterialEditorControls {
     color: HtmlInputElement,
     metalness: HtmlInputElement,
@@ -5063,13 +5112,9 @@ impl MaterialEditorControls {
             self.color.set_value(&colour);
         }
         let metalness = format!("{:.0}", (f64::from(material.metalness) * 100.0).round());
-        if self.metalness.value() != metalness {
-            self.metalness.set_value(&metalness);
-        }
+        sync_sculpt_range(&self.metalness, &metalness);
         let roughness = format!("{:.0}", (f64::from(material.roughness) * 100.0).round());
-        if self.roughness.value() != roughness {
-            self.roughness.set_value(&roughness);
-        }
+        sync_sculpt_range(&self.roughness, &roughness);
     }
 }
 
@@ -5116,14 +5161,18 @@ struct Hud {
     sculpt_m_undo: HtmlButtonElement,
     sculpt_m_redo: HtmlButtonElement,
     sculpt_m_scene: HtmlSelectElement,
+    sculpt_fold_brush: HtmlButtonElement,
+    sculpt_fold_material: HtmlButtonElement,
+    sculpt_fold_more: HtmlButtonElement,
     sculpt_m_fold_material: HtmlButtonElement,
     sculpt_m_fold_size: HtmlButtonElement,
-    sculpt_m_fold_smooth: HtmlButtonElement,
-    sculpt_m_fold_strength: HtmlButtonElement,
-    sculpt_m_fold_csg_strength: HtmlButtonElement,
     sculpt_m_fold_more: HtmlButtonElement,
     sculpt_m_swatch: HtmlElement,
     sculpt_m_subtitle: HtmlElement,
+    sculpt_size_label: HtmlElement,
+    sculpt_strength_label: HtmlElement,
+    sculpt_csg_strength_label: HtmlElement,
+    sculpt_smooth_label: HtmlElement,
     sculpt_m_size_label: HtmlElement,
     sculpt_m_smooth_label: HtmlElement,
     sculpt_m_strength_label: HtmlElement,
@@ -5206,14 +5255,18 @@ impl Hud {
             sculpt_m_undo: element(document, "sculpt-m-undo")?,
             sculpt_m_redo: element(document, "sculpt-m-redo")?,
             sculpt_m_scene: element(document, "sculpt-m-scene")?,
+            sculpt_fold_brush: element(document, "sculpt-fold-brush")?,
+            sculpt_fold_material: element(document, "sculpt-fold-material")?,
+            sculpt_fold_more: element(document, "sculpt-fold-more")?,
             sculpt_m_fold_material: element(document, "sculpt-m-fold-material")?,
             sculpt_m_fold_size: element(document, "sculpt-m-fold-size")?,
-            sculpt_m_fold_smooth: element(document, "sculpt-m-fold-smooth")?,
-            sculpt_m_fold_strength: element(document, "sculpt-m-fold-strength")?,
-            sculpt_m_fold_csg_strength: element(document, "sculpt-m-fold-csg-strength")?,
             sculpt_m_fold_more: element(document, "sculpt-m-fold-more")?,
             sculpt_m_swatch: element(document, "sculpt-m-swatch")?,
             sculpt_m_subtitle: element(document, "sculpt-m-subtitle")?,
+            sculpt_size_label: element(document, "sculpt-size-value")?,
+            sculpt_strength_label: element(document, "sculpt-strength-value")?,
+            sculpt_csg_strength_label: element(document, "sculpt-csg-strength-value")?,
+            sculpt_smooth_label: element(document, "sculpt-smoothness-value")?,
             sculpt_m_size_label: element(document, "sculpt-m-size-label")?,
             sculpt_m_smooth_label: element(document, "sculpt-m-smooth-label")?,
             sculpt_m_strength_label: element(document, "sculpt-m-strength-label")?,
@@ -5340,6 +5393,14 @@ impl Hud {
         let _ = self
             .sculpt_ui
             .toggle_attribute_with_force("data-subtract", tool.adds_material() == Some(false));
+        if adds != Some(true)
+            && self.sculpt_ui.get_attribute("data-foldout").as_deref() == Some("material")
+        {
+            let _ = self.sculpt_ui.remove_attribute("data-foldout");
+            for button in [&self.sculpt_fold_material, &self.sculpt_m_fold_material] {
+                let _ = button.set_attribute("aria-expanded", "false");
+            }
+        }
         let hint = match tool {
             EditTool::Grab => "Drag up to one brush radius. Longer pulls widen the brush.",
             _ => "Alt swaps Add and Subtract.",

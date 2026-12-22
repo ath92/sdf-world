@@ -108,8 +108,8 @@ edits, and undo history.
 
 ## Sculpt LOD experiments
 
-Open **LOD streaming** in the sculpt workspace to compare geometry detail on
-an existing sculpture. **Baseline detail** adds a finer level (half the
+Open **More settings (⋯) → LOD streaming** in the sculpt workspace to compare
+geometry detail on an existing sculpture. **Baseline detail** adds a finer level (half the
 original level-0 sample spacing). **Extra finest level** adds another level
 with half the resulting spacing, either always enabled or only while idle.
 The smaller fine windows follow the centre of the visible surface; outer
@@ -229,9 +229,9 @@ the material-atlas size.
 The browser opens the clay workspace by default (`?scene=sculpt`; aliases:
 `clay`, `zbrush`). It opens directly without a Start click or pointer capture. The
 scene starts as one large matte clay sphere with a streaming clipmap focused
-on the visible surface, a neutral studio sweep instead of the daylight sky,
-and the game HUD is replaced by a brush shelf. Use its **Scene** picker to start
-fresh with one of these editable sculptures:
+on the visible surface, a mint studio sweep instead of the daylight sky,
+and a floating brush dock. Use the **Scene** picker at the top to start fresh
+with one of these editable sculptures:
 
 | Scene | Direct link |
 | --- | --- |
@@ -273,10 +273,13 @@ shading work as the number of colored edits grows. Append
 | Undo / `Z` | Undo the last edit (one dab, or one deformation gesture) |
 | Redo / `Shift+Z` | Reapply the last undone edit |
 | `R` / `G` | Reset camera / frame the sculpture |
-| `H` | Show or hide the sculpt shelf and hint |
+| `H` | Show or hide the sculpt controls and hint |
 
-The Add, Subtract, and Grab tool buttons share one equal-width icon-only row. A
-press that starts on empty canvas becomes an orbit drag, so a stroke that
+The Add, Subtract, and Grab tool buttons share the bottom dock. Brush settings,
+Material, and the symmetry icon open separate popouts, with Output, camera
+controls, and LOD streaming under More settings (⋯). On touch devices, the
+settings icons sit above the tool dock, and dragging the Brush icon adjusts
+size directly. A press that starts on empty canvas becomes an orbit drag, so a stroke that
 misses the sculpture never starts halfway through a rotation. Add and Subtract
 use the same sphere-dab brush as the world viewer. The press places one dab on
 the surface, and while the button stays down another dab is placed at the live
@@ -296,7 +299,10 @@ same material editor as the world viewer; the selected material applies to
 additive dabs, so a metal or plastic dab smooth-unions into the sculpture,
 while subtract dabs carve the material already there. Editing any material
 value while a preset or Inherit surface is selected forks it into the Custom
-entry. The sculpt header's swatch and subtitle preview the selected material.
+entry. The Material button's swatch previews the selected material.
+
+The workspace fills the viewport at its actual aspect ratio.
+
 The ring cursor shows the projected brush radius at the surface under the
 pointer, dims off the sculpture, and turns warm when the brush is subtracting.
 On touch devices, one finger follows the same sculpt-or-orbit rule, while two

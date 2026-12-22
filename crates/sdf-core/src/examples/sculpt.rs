@@ -7,19 +7,24 @@
 use crate::{Aabb, CameraPose, MaterialRegion, Node, Vec3};
 
 pub const NAME: &str = "sculpt";
-pub const RADIUS: f64 = 2.4;
+/// World scale of the opening sphere, camera, streaming extents and material
+/// region relative to the original study. Brush sizes are independent of this
+/// scale, so dabs cover proportionally finer detail on the larger clay.
+pub const SCALE: f64 = 2.0;
+pub const RADIUS: f64 = 2.4 * SCALE;
 // Level 0 spans the front of the sphere while the camera's focus bias points
 // the fine levels at the visible surface. The outer level still covers the
 // whole sculpture from the opening pose.
-pub const STREAM_BASE_EXTENT: f64 = 4.0;
+pub const STREAM_BASE_EXTENT: f64 = 4.0 * SCALE;
 pub const STREAM_LEVELS: u32 = 4;
 pub const FOCUS_BIAS: f64 = 0.75;
 pub const CLAY: u32 = 0xc6a588;
 
 pub const POSE: CameraPose = CameraPose {
     name: "sculpt_overview",
-    // Front view along -Z at the original camera distance.
-    eye: Vec3::new(0.0, 0.0, 6.80588),
+    // Front view along -Z at the original camera distance, scaled with the
+    // sphere so the opening framing is unchanged.
+    eye: Vec3::new(0.0, 0.0, 6.80588 * SCALE),
     target: Vec3::ZERO,
 };
 
@@ -28,7 +33,10 @@ pub fn sculpt() -> (Node, Vec<MaterialRegion>) {
     let sphere = Node::sphere(RADIUS);
     // One solid volume gives every dab the same warm clay colour. Geometry
     // that grows past the box still borrows the region's outer colour.
-    let clay = MaterialRegion::from_rgb(Aabb::new(Vec3::splat(-6.0), Vec3::splat(6.0)), CLAY);
+    let clay = MaterialRegion::from_rgb(
+        Aabb::new(Vec3::splat(-6.0 * SCALE), Vec3::splat(6.0 * SCALE)),
+        CLAY,
+    );
     (sphere, vec![clay])
 }
 

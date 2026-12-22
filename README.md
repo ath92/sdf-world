@@ -116,7 +116,7 @@ Backends are `cpu` (f64 reference), `gpu` (tape teacher), `dense` (grid), and `b
 | Temporarily invert Add / Subtract | Hold `Alt` | — |
 | Undo / redo | `Z` / `Shift+Z` or buttons | Buttons |
 | Mirror symmetry | `M` or Symmetry settings | Symmetry settings |
-| Adjust brush | Size, Strength, Smooth, and Material controls | Toolbar foldouts |
+| Adjust brush | Brush and Material popouts | Floating settings icons |
 | Reset / frame camera | `R` / `G` | More settings |
 
 The Scene picker offers four starting sculptures. See the [full sculpt controls and brush behavior](docs/web-viewer.md#sculpt).

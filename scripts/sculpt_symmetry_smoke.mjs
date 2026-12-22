@@ -16,8 +16,15 @@ export async function symmetrySmoke({ send, waitFor, state, width, height, out, 
   const pressed = (id, value) => `document.getElementById('${prefix}-${id}').getAttribute('aria-pressed') === '${value}'`;
   const foldout = open => `(() => {
     const trigger = document.getElementById('${prefix}-fold-symmetry');
-    const visible = !!document.getElementById(trigger.getAttribute('aria-controls')).offsetParent;
-    return trigger.getAttribute('aria-expanded') === '${open}' && visible === ${open};
+    const popover = document.getElementById(trigger.getAttribute('aria-controls'));
+    const visible = popover.getClientRects().length > 0;
+    if (trigger.getAttribute('aria-expanded') !== '${open}' || visible !== ${open}) return false;
+    if (!visible) return true;
+    const panel = popover.getBoundingClientRect();
+    const button = trigger.getBoundingClientRect();
+    const tip = panel.left + parseFloat(getComputedStyle(popover, '::after').left);
+    return Math.abs(tip - button.left - button.width / 2) < 1 &&
+      panel.left >= 0 && panel.right <= innerWidth + 1;
   })()`;
   const active = enabled => `document.getElementById('${prefix}-fold-symmetry').hasAttribute('data-active') === ${enabled}`;
   const toggleFoldout = async open => {
@@ -74,6 +81,16 @@ export async function symmetrySmoke({ send, waitFor, state, width, height, out, 
   await require(foldout(false) + ' && ' + active(false), 'symmetry foldout should start closed and inactive');
   await toggleFoldout(true);
   await require(pressed('symmetry', false) + ` && !!document.getElementById('${prefix}-symmetry-offset-x').offsetParent`, 'opening shows offsets without enabling symmetry');
+  await require(`(() => {
+    const rect = id => document.getElementById('${prefix}-' + id).getBoundingClientRect();
+    const center = r => r.y + r.height / 2;
+    const toggle = rect('symmetry');
+    const knob = document.querySelector('#${prefix}-symmetry .sculpt-toggle-knob').getBoundingClientRect();
+    const axes = ['symmetry-x', 'symmetry-y', 'symmetry-z'].map(rect);
+    const guides = document.getElementById('${prefix}-symmetry-guides').parentElement.getBoundingClientRect();
+    return axes.every(axis => Math.abs(center(axis) - center(toggle)) < 0.5) &&
+      Math.abs(center(knob) - center(toggle)) < 0.5 && rect('symmetry-reset').left - guides.right >= 16;
+  })()`, 'toggle, knob and axis buttons align with space between guides and Reset');
   await button('symmetry');
   await require(pressed('symmetry', true) + ' && ' + active(true), 'symmetry toggle and active icon');
   await require(`(() => {
@@ -92,8 +109,8 @@ export async function symmetrySmoke({ send, waitFor, state, width, height, out, 
   await require('!document.getElementById("symmetry-overlay").hidden', 'show guides');
   await evaluate(`document.getElementById('${prefix}-symmetry-guides').click()`);
   await require('!document.getElementById("sculpt-symmetry-guides").checked && !document.getElementById("sculpt-m-symmetry-guides").checked', 'guide option synchronizes');
-  await toggleFoldout(false);
-  await require(active(true), 'closing keeps symmetry enabled');
+  await evaluate(`document.querySelector('#${prefix}-panel-symmetry .sculpt-popover-close').click()`);
+  await require(foldout(false) + ' && ' + active(true), 'closing keeps symmetry enabled');
 
   await clear();
   await click();

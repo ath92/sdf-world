@@ -1,16 +1,45 @@
-/* Sculpt workspace, brush shelf, and ring cursor. */
-
+/* Sculpt workspace and tactile, canvas-first controls. */
 #view[data-sculpt-mode] ~ #viewer-ui,
 #view[data-sculpt-mode] ~ #landings,
 #view[data-sculpt-mode] ~ #shortcuts {
   display: none;
 }
 
+#view[data-sculpt-mode] { background: #bad2c7; }
+
 #sculpt-ui {
-  --sculpt-ink: #f2e9df;
-  --sculpt-muted: #ab9b8a;
-  --sculpt-accent: #e4a374;
-  --sculpt-line: rgba(255, 235, 215, 0.12);
+  --sculpt-ink: #4b3324;
+  --sculpt-muted: #705c48;
+  --sculpt-accent: #8bc4ac;
+  --sculpt-line: #d8c8af;
+  --sculpt-cream: linear-gradient(165deg, #fff9ee 0%, #fcf2e3 36%, #f5e8d4 80%, #ebd9bd 100%);
+  --sculpt-mint: linear-gradient(165deg, #ccebd9 0%, #bae2cb 38%, #a5d5ba 80%, #91c2a5 100%);
+  /* Short edge highlights and a compressed lower rim give the clay a clear
+     thickness; the wider outer shadow provides the contact with the shelf. */
+  --sculpt-control-shadow:
+    0 5px 7px #70563b42,
+    0 2px 2px #69513538,
+    inset 0 2px 2px #fffdf4f5,
+    inset 2px 0 2px #fffaf0a0,
+    inset -2px -3px 3px #ac895c75,
+    inset 0 0 0 1px #d4bd9b45;
+  --sculpt-panel-shadow:
+    0 10px 19px #594d3442,
+    0 3px 3px #69513532,
+    inset 0 3px 3px #fffef3f4,
+    inset 3px 0 4px #fffaf0af,
+    inset -3px -4px 4px #b49b7662,
+    inset 0 0 0 1px #e2cdb14a;
+  --sculpt-selected-shadow:
+    0 5px 7px #50745b43,
+    0 2px 2px #50745b3e,
+    inset 0 1px 2px #e4f9e9dc,
+    inset 2px 0 2px #d4efdc9a,
+    inset -2px -4px 3px #518e6e98,
+    inset 0 0 0 1px #76ad9276;
+  --sculpt-edge: 20px;
+  --sculpt-dock-height: 94px;
+  --sculpt-bottom: max(var(--sculpt-edge), env(safe-area-inset-bottom));
   display: none;
   position: fixed;
   inset: 0;
@@ -18,381 +47,619 @@
   pointer-events: none;
   color: var(--sculpt-ink);
   font-family: var(--sans);
+  font-size: 14px;
+  color-scheme: light;
+  -webkit-tap-highlight-color: transparent;
 }
 
-#view[data-sculpt-mode] ~ #sculpt-ui {
-  display: block;
-}
+#view[data-sculpt-mode] ~ #sculpt-ui { display: block; }
+.sculpt-mobile { display: none; }
 
-.sculpt-panel {
+.sculpt-sr-only {
   position: absolute;
-  top: 20px;
-  left: 20px;
-  width: 238px;
-  max-height: calc(100dvh - 60px);
-  overflow: auto;
-  padding: 16px 16px 13px;
-  border: 1px solid var(--sculpt-line);
-  border-radius: 16px;
-  background:
-    linear-gradient(180deg, rgba(34, 31, 28, 0.9), rgba(17, 16, 15, 0.9));
-  box-shadow:
-    0 18px 50px rgba(0, 0, 0, 0.45),
-    inset 0 1px 0 rgba(255, 255, 255, 0.04);
-  backdrop-filter: blur(18px) saturate(1.1);
-  -webkit-backdrop-filter: blur(18px) saturate(1.1);
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.sculpt-topbar {
+  position: absolute;
+  top: max(var(--sculpt-edge), env(safe-area-inset-top));
+  left: max(var(--sculpt-edge), env(safe-area-inset-left));
+  right: max(var(--sculpt-edge), env(safe-area-inset-right));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sculpt-scene, .sculpt-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
   pointer-events: auto;
 }
 
-.sculpt-head {
+.sculpt-brand {
   display: flex;
   align-items: center;
-  gap: 11px;
-  margin-bottom: 16px;
-}
-
-.sculpt-swatch {
-  width: 34px;
-  height: 34px;
-  flex: 0 0 auto;
-  border-radius: 50%;
-  background: radial-gradient(circle at 34% 28%, #eccdae, #c6a588 57%, #8c6f55);
-  box-shadow:
-    inset -3px -4px 8px rgba(60, 35, 20, 0.35),
-    0 0 0 1px rgba(255, 230, 205, 0.12);
-}
-
-.sculpt-title {
-  margin: 0;
+  gap: 8px;
+  padding: 11px 16px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--sculpt-mint);
+  box-shadow: var(--sculpt-selected-shadow);
   font-size: 17px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  line-height: 1.1;
-  color: #f8f0e6;
+  font-weight: 750;
+  white-space: nowrap;
 }
 
-.sculpt-subtitle {
-  margin-top: 3px;
-  font-size: 10px;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--sculpt-muted);
+.sculpt-brand-mark {
+  width: 19px;
+  height: 19px;
+  flex: none;
+  border-radius: 50%;
+  background: radial-gradient(circle at 30% 23%, #e1f4dd, #81b99d 65%, #588b74);
+  box-shadow: 1px 2px 3px #456c5838;
 }
 
-.sculpt-group {
-  margin-bottom: 14px;
-}
+.sculpt-scene-field { min-width: 0; }
 
-.sculpt-label {
-  display: block;
-  margin-bottom: 6px;
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--sculpt-muted);
-}
-
-.sculpt-operation {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.sculpt-op,
-#sculpt-undo,
-#sculpt-redo {
-  border: 1px solid var(--sculpt-line);
-  border-radius: 10px;
-  background: rgba(255, 240, 220, 0.045);
-  color: #d9cbbc;
-  font-family: var(--sans);
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.sculpt-op {
+.sculpt-dock,
+.sculpt-settings,
+.sculpt-tools {
   display: flex;
   align-items: center;
-  justify-content: center;
-  min-height: 38px;
-  padding: 8px;
+  gap: 8px;
 }
 
-.sculpt-icon {
-  display: block;
-  font-size: 19px;
-  line-height: 1;
-  pointer-events: none;
+.sculpt-dock {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: var(--sculpt-bottom);
+  margin-inline: auto;
+  width: max-content;
+  max-width: calc(100% - 2 * var(--sculpt-edge));
+  height: var(--sculpt-dock-height);
+  padding: 12px 21px;
+  border: 0;
+  border-radius: 32px;
+  background: var(--sculpt-cream);
+  box-shadow: var(--sculpt-panel-shadow);
+  pointer-events: auto;
 }
 
-.sculpt-op:hover,
-#sculpt-undo:hover:not(:disabled),
-#sculpt-redo:hover:not(:disabled) {
-  border-color: rgba(255, 225, 195, 0.28);
-  color: #fff7ee;
+.sculpt-tools { flex: 0 1 auto; min-width: 0; }
+.sculpt-settings {
+  position: relative;
+  flex: 0 0 auto;
+  padding-left: 19px;
+  margin-left: 7px;
+  gap: 12px;
+  border-left: 1px solid #d5c4aa80;
+}
+.sculpt-control { position: relative; }
+
+#sculpt-ui button,
+#sculpt-ui select,
+#sculpt-ui input[type="number"] {
+  font: inherit;
+  color: var(--sculpt-ink);
 }
 
-.sculpt-op[aria-pressed="true"],
-.sculpt-op[aria-pressed="true"]:hover {
-  border-color: rgba(255, 228, 200, 0.5);
-  background: linear-gradient(180deg, #ebb183, #cf9465);
-  color: #2a1a0f;
-  box-shadow: 0 3px 14px rgba(200, 130, 80, 0.24);
+#sculpt-ui button, .sculpt-select {
+  border: 0;
+  border-radius: 17px;
+  background: var(--sculpt-cream);
+  box-shadow: var(--sculpt-control-shadow);
+  font-weight: 650;
+  cursor: pointer;
+  transition: box-shadow 120ms ease, filter 120ms ease;
 }
 
-/* Add/Subtract use inline SVG glyphs so the icon colour follows the button
-   state via currentColor: bright grey at rest, bright white on hover, dark
-   on the pressed (orange) button. The symmetric viewBox paths centre the
-   strokes exactly, unlike text glyphs whose baseline sits low in the line
-   box. */
-.sculpt-op .sculpt-glyph {
+#sculpt-ui button:hover:not(:disabled),
+.sculpt-select:hover { filter: brightness(1.025); }
+
+#sculpt-ui button[aria-pressed="true"],
+#sculpt-ui button[aria-expanded="true"],
+#sculpt-ui button[data-active] {
+  background: var(--sculpt-mint);
+  box-shadow: var(--sculpt-selected-shadow);
+}
+
+/* An open symmetry popout does not imply that mirroring is enabled. */
+#sculpt-ui .symmetry-trigger[aria-expanded="true"]:not([data-active]) {
+  background: var(--sculpt-cream);
+  box-shadow: inset 0 2px 5px #725c3e37, 0 1px 2px #70563b22;
+}
+
+#sculpt-ui button:active:not(:disabled) {
+  box-shadow: inset 0 2px 4px #725c3e30;
+}
+
+#sculpt-ui button:disabled {
+  color: #9c8b78;
+  cursor: default;
+  box-shadow: var(--sculpt-control-shadow);
+}
+
+#sculpt-ui :is(button, input, select, summary):focus-visible {
+  outline: 2px solid #397c64;
+  outline-offset: 3px;
+}
+
+.sculpt-glyph {
   width: 24px;
   height: 24px;
+  flex: 0 0 auto;
   fill: none;
   stroke: currentColor;
   stroke-width: 2.5;
   stroke-linecap: round;
-  color: #d8d0c5;
+  stroke-linejoin: round;
   pointer-events: none;
 }
 
-.sculpt-op:hover .sculpt-glyph {
-  color: #ffffff;
-}
-
-.sculpt-op[aria-pressed="true"] .sculpt-glyph,
-.sculpt-op[aria-pressed="true"]:hover .sculpt-glyph {
-  color: #2a1a0f;
-}
-
-.sculpt-op:focus-visible,
-#sculpt-undo:focus-visible,
-#sculpt-redo:focus-visible,
-.sculpt-range input:focus-visible,
-.sculpt-select:focus-visible,
-.sculpt-color:focus-visible {
-  outline: 2px solid rgba(255, 218, 185, 0.75);
-  outline-offset: 2px;
-}
-
-.sculpt-field {
-  display: block;
-  margin-bottom: 14px;
-}
-
-/* Brush size/smoothness sit directly under the tool buttons; the material
-   settings below are their own section, set off by a divider. */
-.sculpt-material-field {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(255, 235, 215, 0.08);
-}
-
-.sculpt-field .sculpt-label {
+#sculpt-ui .sculpt-op {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  flex: 0 0 84px;
+  width: 84px;
+  height: 70px;
+  padding: 4px 7px;
+  border-radius: 18px;
+  font-size: 15px;
 }
+.sculpt-op .sculpt-glyph { width: 28px; height: 28px; }
 
-.sculpt-note {
-  font-size: 9.5px;
-  font-weight: 500;
-  letter-spacing: 0.02em;
-  text-transform: none;
-  color: rgba(171, 155, 138, 0.8);
-}
-
-.sculpt-color-field {
+#sculpt-ui .sculpt-setting, #sculpt-ui .sculpt-history {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 10px;
+  justify-content: center;
+  gap: 9px;
+  height: 54px;
+  min-width: 54px;
+  padding: 9px 18px;
+  border-radius: 19px;
+  white-space: nowrap;
+}
+#sculpt-ui .sculpt-history { height: 51px; min-width: 51px; border-radius: 999px; }
+#sculpt-ui .sculpt-setting { font-size: 15px; }
+#sculpt-ui .sculpt-icon-button { padding: 8px; width: 54px; }
+#sculpt-ui .symmetry-trigger { width: 58px; height: 58px; border-radius: 50%; }
+#sculpt-ui .sculpt-setting-label + .sculpt-chevron { margin-left: 3px; }
+.sculpt-chevron { width: 10px; height: 10px; stroke: currentColor; fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+.sculpt-history .sculpt-glyph { width: 20px; height: 20px; }
+.sculpt-setting .sculpt-glyph { width: 26px; height: 26px; }
+.symmetry-trigger .sculpt-glyph { width: 30px; height: 30px; stroke-width: 1.9; }
+.sculpt-setting .sculpt-more-glyph, .sculpt-op .sculpt-more-glyph {
+  width: 26px;
+  height: 26px;
+  fill: currentColor;
+  stroke: none;
 }
 
-.sculpt-color-field .sculpt-label {
-  margin-bottom: 0;
+.sculpt-swatch {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: 50%;
+  background: radial-gradient(circle at 32% 24%, #f6b58c, #c27650 62%, #9b5536);
+  box-shadow: 0 2px 3px #8c4c3336, inset 0 1px 1px #ffdfc6a0;
 }
 
-.sculpt-color {
-  width: 64px;
-  height: 24px;
-  padding: 0;
-  border: 1px solid var(--sculpt-line);
-  border-radius: 8px;
-  background: rgba(255, 240, 220, 0.045);
-  cursor: pointer;
-}
-
-.sculpt-color::-webkit-color-swatch-wrapper {
-  padding: 2px;
-}
-
-.sculpt-color::-webkit-color-swatch {
-  border: 0;
-  border-radius: 6px;
-}
-
-.sculpt-color::-moz-color-swatch {
-  border: 0;
-  border-radius: 6px;
-}
-
-.sculpt-select {
-  box-sizing: border-box;
+#sculpt-ui .sculpt-select {
+  font-weight: 650;
   width: 100%;
-  padding: 9px 10px;
-  border: 1px solid var(--sculpt-line);
-  border-radius: 10px;
-  background: rgba(255, 240, 220, 0.045);
-  color: var(--sculpt-ink);
-  font-family: var(--sans);
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
-  /* Native arrows hug the right border and ignore padding, so draw the
-     chevron ourselves at a fixed inset from the container edge. */
+  min-height: 47px;
+  padding: 9px 36px 9px 16px;
+  text-overflow: ellipsis;
   -webkit-appearance: none;
   appearance: none;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23f2e9df' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%234b3324' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"), var(--sculpt-cream);
   background-repeat: no-repeat;
-  background-position: right 12px center;
-  padding-right: 30px;
+  background-position: right 13px center, center;
+}
+#sculpt-ui .sculpt-scene-field .sculpt-select { width: 220px; max-width: 100%; border-radius: 999px; }
+
+.sculpt-popover {
+  display: none;
+  position: fixed;
+  width: min(320px, calc(100vw - 2 * var(--sculpt-edge)));
+  left: var(--popover-left, auto);
+  right: auto;
+  bottom: var(--popover-bottom, calc(var(--sculpt-bottom) + var(--sculpt-dock-height) + 10px));
+  border: 0;
+  border-radius: 25px;
+  background: var(--sculpt-cream);
+  box-shadow: var(--sculpt-panel-shadow);
+  pointer-events: auto;
+  z-index: 3;
+}
+.sculpt-popover-body {
+  position: relative;
+  max-height: var(--popover-height, calc(100dvh - var(--sculpt-dock-height) - 100px - var(--sculpt-bottom)));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 19px;
+  border-radius: inherit;
+}
+.sculpt-popover::after {
+  content: "";
+  position: absolute;
+  left: var(--popover-arrow, 50%);
+  top: calc(100% - 5px);
+  width: 29px;
+  height: 24px;
+  background: linear-gradient(160deg, #f4e7d2 12%, #edddc5 100%);
+  clip-path: polygon(0 0, 100% 0, 58% 89%, 50% 100%, 42% 89%);
+  transform: translateX(-50%);
+  pointer-events: none;
 }
 
-.sculpt-select:hover {
-  border-color: rgba(255, 225, 195, 0.28);
-  color: #fff7ee;
-}
+#sculpt-ui[data-foldout="brush"] :is(#sculpt-panel-brush, #sculpt-m-panel-brush),
+#sculpt-ui[data-foldout="material"] :is(#sculpt-panel-material, #sculpt-m-panel-material),
+#sculpt-ui[data-foldout="symmetry"] :is(#sculpt-panel-symmetry, #sculpt-m-panel-symmetry),
+#sculpt-ui[data-foldout="more"] #sculpt-m-panel-more { display: block; }
 
-.sculpt-select:focus-visible {
-  outline: 2px solid rgba(255, 218, 185, 0.75);
-  outline-offset: 2px;
+.sculpt-popover-title {
+  margin: 0 0 13px;
+  font-size: 20px;
+  font-weight: 750;
+  line-height: 1.2;
 }
-
-.sculpt-range {
-  display: grid;
-  grid-template-columns: minmax(72px, max-content) minmax(0, 1fr);
+.sculpt-popover .sculpt-label { font-weight: 650; color: var(--sculpt-ink); }
+.sculpt-note { color: var(--sculpt-muted); font-weight: 400; font-size: 11px; }
+.sculpt-field { display: grid; gap: 6px; margin-bottom: 12px; }
+.sculpt-field .sculpt-label { display: flex; justify-content: space-between; gap: 6px; }
+.sculpt-range, .sculpt-color-field {
+  display: flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
+  gap: 10px;
+  min-height: 36px;
+  margin-bottom: 4px;
 }
-
-.sculpt-range .sculpt-label {
-  margin-bottom: 0;
+.sculpt-range > .sculpt-label, .sculpt-color-field > .sculpt-label { flex: 0 0 62px; }
+.sculpt-range output {
+  flex: 0 0 auto;
+  min-width: 52px;
+  padding: 5px 4px;
+  border-radius: 12px;
+  background: linear-gradient(160deg, #fff6e8, #f1e2ca);
+  box-shadow: var(--sculpt-control-shadow);
+  text-align: center;
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
 }
 
 .sculpt-range input[type="range"] {
-  width: 100%;
-  height: 18px;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 28px;
   margin: 0;
-  flex: none;
-  accent-color: var(--sculpt-accent);
   background: transparent;
+  accent-color: #83b99e;
+  -webkit-appearance: none;
+  appearance: none;
   cursor: pointer;
-  -webkit-appearance: none;
-  appearance: none;
+  touch-action: none;
 }
-
 .sculpt-range input[type="range"]::-webkit-slider-runnable-track {
-  height: 3px;
-  border-radius: 2px;
-  background: rgba(255, 240, 220, 0.16);
+  height: 9px;
+  border-radius: 999px;
+  background: linear-gradient(to bottom, #ffffff40, #6e563214), linear-gradient(to right, #91c9ad var(--range-fill, 0%), #dfccb0 var(--range-fill, 0%));
+  box-shadow: inset 0 2px 3px #6b57443b, 0 1px 2px #fffdf1;
 }
-
 .sculpt-range input[type="range"]::-webkit-slider-thumb {
-  width: 13px;
-  height: 13px;
-  margin-top: -5px;
-  border: 0;
-  border-radius: 50%;
-  background: #f4ccaa;
-  box-shadow: 0 0 0 3px rgba(228, 163, 116, 0.18);
-  -webkit-appearance: none;
   appearance: none;
-}
-
-.sculpt-range input[type="range"]::-moz-range-track {
-  height: 3px;
-  border-radius: 2px;
-  background: rgba(255, 240, 220, 0.16);
-}
-
-.sculpt-range input[type="range"]::-moz-range-progress {
-  height: 3px;
-  border-radius: 2px;
-  background: var(--sculpt-accent);
-}
-
-.sculpt-range input[type="range"]::-moz-range-thumb {
-  width: 13px;
-  height: 13px;
+  -webkit-appearance: none;
+  width: 23px;
+  height: 23px;
+  margin-top: -7px;
   border: 0;
   border-radius: 50%;
-  background: #f4ccaa;
+  background: var(--sculpt-cream);
+  box-shadow: var(--sculpt-control-shadow);
+}
+.sculpt-range input[type="range"]::-moz-range-track {
+  height: 9px;
+  border-radius: 999px;
+  background: #dfccb0;
+  box-shadow: inset 0 2px 3px #6b57443b, 0 1px 2px #fffdf1;
+}
+.sculpt-range input[type="range"]::-moz-range-progress {
+  height: 9px;
+  border-radius: 999px;
+  background: linear-gradient(#b8e3cc, #8ec5a7);
+}
+.sculpt-range input[type="range"]::-moz-range-thumb {
+  width: 23px;
+  height: 23px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--sculpt-cream);
+  box-shadow: var(--sculpt-control-shadow);
 }
 
-.sculpt-actions {
-  display: flex;
-  gap: 6px;
-  margin-top: 13px;
-  padding-top: 11px;
-  border-top: 1px solid rgba(255, 235, 215, 0.08);
-}
-
-#sculpt-undo,
-#sculpt-redo {
-  display: flex;
+#sculpt-ui .sculpt-color {
   flex: 1;
-  align-items: center;
-  justify-content: space-between;
-  padding: 8px 10px;
+  height: 30px;
+  min-width: 0;
+  padding: 2px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--sculpt-cream);
+  box-shadow: inset 0 2px 4px #826b4a40;
+  cursor: pointer;
+}
+#sculpt-ui .sculpt-color::-webkit-color-swatch-wrapper { padding: 0; }
+#sculpt-ui .sculpt-color::-webkit-color-swatch { border: 0; border-radius: 6px; }
+#sculpt-ui .sculpt-color::-moz-color-swatch { border: 0; border-radius: 6px; }
+
+.sculpt-tool-hint {
+  margin: 7px 0 0;
   font-size: 11px;
+  line-height: 1.45;
+  color: var(--sculpt-muted);
 }
-
-#sculpt-undo kbd,
-#sculpt-redo kbd {
-  padding: 1px 5px;
-  border: 1px solid rgba(255, 235, 215, 0.14);
-  border-radius: 5px;
-  background: rgba(255, 240, 220, 0.06);
-  color: #bcaa97;
-  font: 10px var(--mono);
-}
-
-#sculpt-undo:disabled,
-#sculpt-redo:disabled {
-  opacity: 0.35;
-  cursor: default;
-}
-
 .sculpt-hint {
   position: absolute;
-  left: 50%;
-  bottom: calc(18px + env(safe-area-inset-bottom));
+  left: max(clamp(20px, 3vw, 44px), env(safe-area-inset-left));
+  bottom: calc(var(--sculpt-bottom) + var(--sculpt-dock-height) + 50px);
   display: flex;
-  gap: 16px;
-  padding: 9px 15px;
-  transform: translateX(-50%);
-  border: 1px solid rgba(255, 235, 215, 0.08);
-  border-radius: 999px;
-  background: rgba(15, 14, 13, 0.64);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  color: #b9a999;
-  font-size: 10.5px;
-  white-space: nowrap;
+  align-items: center;
+  gap: 12px;
+  color: var(--sculpt-ink);
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+.sculpt-hint-icon {
+  width: 28px;
+  height: 35px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.1;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.sculpt-hint-secondary {
+  display: block;
+  margin-top: 3px;
+  color: var(--sculpt-muted);
+  font-size: 12px;
+  font-weight: 500;
 }
 
-.sculpt-hint b {
-  color: #ecdfd0;
-  font-weight: 600;
+.symmetry-settings { width: min(300px, calc(100vw - 2 * var(--sculpt-edge))); }
+.sculpt-popover-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 13px;
+}
+.sculpt-popover-heading .sculpt-popover-title { margin: 0; }
+#sculpt-ui .symmetry-settings .sculpt-popover-close {
+  display: grid;
+  place-items: center;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 6px;
+  margin: -4px -4px -4px 0;
+  background: transparent;
+  box-shadow: none;
+}
+.sculpt-popover-close .sculpt-glyph { width: 19px; height: 19px; }
+.symmetry-row, .symmetry-axes { display: flex; align-items: center; gap: 8px; }
+.symmetry-row { justify-content: space-between; }
+#sculpt-ui .symmetry-settings button { min-height: 36px; padding: 5px 11px; border-radius: 13px; }
+#sculpt-ui .symmetry-settings .symmetry-toggle {
+  --toggle-width: 64px;
+  --toggle-knob-size: 28px;
+  --toggle-padding: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex: 0 0 auto;
+  width: var(--toggle-width);
+  height: calc(var(--toggle-knob-size) + 2 * var(--toggle-padding));
+  min-height: 0;
+  padding: var(--toggle-padding);
+  border-radius: 999px;
+  background: linear-gradient(165deg, #e0cdb0, #f1e4ce);
+  box-shadow: inset 0 0 0 1px #c5b08c80, inset 0 2px 3px #806a4a55, 0 1px 1px #fffaf0;
+}
+#sculpt-ui .symmetry-settings .symmetry-toggle[aria-pressed="true"] {
+  background: linear-gradient(165deg, #a1d3b6, #bce6cf);
+  box-shadow: inset 0 0 0 1px #7bb39798, inset 0 2px 3px #558f705a, 0 1px 1px #fffaf0;
+}
+.sculpt-toggle-knob {
+  display: block;
+  flex: 0 0 var(--toggle-knob-size);
+  width: var(--toggle-knob-size);
+  height: var(--toggle-knob-size);
+  border-radius: 50%;
+  background: var(--sculpt-cream);
+  box-shadow: 0 2px 3px #6b553c45, inset 0 2px 2px #fffdf3e8, inset 0 -2px 2px #ac895c55;
+  transform: translateX(0);
+  transition: transform 120ms ease;
+}
+.symmetry-toggle[aria-pressed="true"] .sculpt-toggle-knob {
+  transform: translateX(calc(var(--toggle-width) - var(--toggle-knob-size) - 2 * var(--toggle-padding)));
+}
+#sculpt-ui .symmetry-axes button {
+  display: grid;
+  place-items: center;
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  font-size: 15px;
+}
+#sculpt-ui .symmetry-settings .symmetry-reset {
+  flex: 0 0 auto;
+  margin-left: auto;
+  min-width: 94px;
+  padding: 8px 20px;
+}
+.symmetry-options .symmetry-row { gap: 16px; }
+.symmetry-guide { flex: 0 0 auto; }
+.symmetry-options { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--sculpt-line); }
+.symmetry-offsets { display: flex; gap: 6px; margin: 8px 0 12px; }
+.symmetry-offsets label { flex: 1; min-width: 0; font-size: 11px; font-weight: 600; }
+#sculpt-ui input[type="number"] {
+  display: block;
+  width: 100%;
+  height: 35px;
+  padding: 4px 7px;
+  border: 0;
+  border-radius: 10px;
+  background: #f6e9d4;
+  box-shadow: inset 0 2px 4px #9b815b36, 0 1px 1px #fff9ec;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.symmetry-offsets input { margin-top: 4px; }
+.symmetry-guide, .m-check { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+#sculpt-ui input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  margin: 0;
+  border: 2px solid #bca88d;
+  border-radius: 5px;
+  background: #f9efdd;
+  box-shadow: inset 0 1px 2px #927a4a30, 0 1px 1px #fffaf2;
+  cursor: pointer;
+}
+#sculpt-ui input[type="checkbox"]:checked {
+  border-color: #89bca0;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m3.3 8 3.2 3.1 6.2-6.3' fill='none' stroke='%23426346' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 15px no-repeat, linear-gradient(#c8e8d2, #aad4b8);
+}
+
+.m-panel-buttons { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+.m-panel-buttons button { flex: 1 1 auto; padding: 9px; }
+.desktop-gestures, .m-gestures { font-size: 12px; line-height: 1.7; color: var(--sculpt-muted); }
+.m-gestures { display: none; }
+.sculpt-lod-panel { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--sculpt-line); }
+.sculpt-lod-panel summary { cursor: pointer; font-weight: 650; }
+.sculpt-lod-controls { margin-top: 12px; }
+.sculpt-lod-controls button { width: 100%; min-height: 38px; margin-bottom: 6px; padding: 7px; }
+#sculpt-lod-status, #sculpt-lod-stats { color: var(--sculpt-muted); font: 11px/1.5 var(--mono); white-space: pre-line; }
+.sculpt-lod-note { margin: -4px 0 12px; color: var(--sculpt-muted); font-size: 11px; line-height: 1.4; }
+
+#sculpt-ui:not([data-deformation]) [data-deformation-only],
+#sculpt-ui[data-deformation] [data-csg-only],
+#sculpt-ui[data-subtract] [data-add-only] { display: none; }
+
+/* Keep the expanded desktop dock within compact laptop windows. */
+@media (min-width: 721px) and (max-width: 840px) {
+  .sculpt-panel .sculpt-setting-label,
+  .sculpt-panel .sculpt-chevron { display: none; }
+  #sculpt-ui .sculpt-panel .sculpt-setting { width: 51px; padding: 8px; }
+}
+
+@media (max-width: 720px), (any-pointer: coarse) {
+  #sculpt-ui { --sculpt-edge: 12px; --sculpt-dock-height: 82px; }
+  .sculpt-panel { display: none; }
+  .sculpt-mobile { display: block; }
+  .sculpt-topbar { align-items: flex-end; gap: 8px; }
+  .sculpt-scene { flex: 1; flex-direction: column; align-items: flex-start; gap: 9px; }
+  .sculpt-brand { background: none; box-shadow: none; border: 0; padding: 0; font-size: 18px; }
+  .sculpt-scene-field { width: 100%; }
+  #sculpt-ui .sculpt-scene-field .sculpt-select { width: 100%; height: 44px; }
+  .sculpt-actions { gap: 6px; }
+  #sculpt-ui .sculpt-history { width: 44px; padding: 7px; }
+  .sculpt-history span { display: none; }
+  .sculpt-dock {
+    bottom: var(--sculpt-bottom);
+    max-width: calc(100% - max(24px, env(safe-area-inset-left) + env(safe-area-inset-right)));
+    width: min(450px, calc(100% - 24px));
+    justify-content: center;
+    padding: 9px;
+    border-radius: 28px;
+  }
+  .sculpt-tools { flex: 1 1 auto; min-width: 0; overflow-x: auto; padding: 9px; margin: -9px; scrollbar-width: none; }
+  #sculpt-ui .sculpt-op { flex: 1 1 0; width: 0; min-width: 64px; height: 64px; border-radius: 16px; font-size: 13px; }
+  #sculpt-ui .sculpt-more-button { flex: 0 0 48px; width: 48px; min-width: 48px; }
+  .sculpt-settings {
+    position: absolute;
+    bottom: calc(100% + 11px);
+    right: 0;
+    margin: 0;
+    padding: 7px;
+    gap: 8px;
+    border: 0;
+    border-radius: 23px;
+    background: var(--sculpt-cream);
+    box-shadow: var(--sculpt-panel-shadow);
+    pointer-events: auto;
+  }
+  .sculpt-settings .sculpt-control { position: static; }
+  #sculpt-ui .sculpt-setting { width: 44px; min-width: 44px; height: 44px; padding: 7px; }
+  .sculpt-mobile .sculpt-setting .sculpt-glyph { width: 24px; height: 24px; }
+  .sculpt-mobile .symmetry-trigger .sculpt-glyph { width: 26px; height: 26px; }
+  .sculpt-setting-label, .sculpt-chevron { display: none; }
+  #sculpt-ui .symmetry-trigger { width: 44px; height: 44px; }
+  #sculpt-m-fold-size { touch-action: none; }
+  .sculpt-range { min-height: 43px; }
+  .sculpt-range input[type="range"] { height: 40px; }
+  #sculpt-ui .symmetry-settings button { min-height: 44px; min-width: 44px; }
+  #sculpt-ui .symmetry-settings .sculpt-popover-close {
+    flex-basis: 44px; width: 44px; min-height: 44px; height: 44px; margin: -10px -8px -10px 0;
+  }
+  #sculpt-ui .symmetry-settings .symmetry-toggle {
+    --toggle-width: 72px;
+    --toggle-knob-size: 32px;
+    --toggle-padding: 6px;
+  }
+  #sculpt-ui input[type="number"] { height: 42px; font-size: 16px; }
+  #sculpt-ui .sculpt-select { font-size: 16px; }
+  .desktop-gestures { display: none; }
+  .m-gestures { display: block; }
+  .sculpt-mobile .sculpt-hint {
+    left: max(var(--sculpt-edge), env(safe-area-inset-left));
+    bottom: calc(var(--sculpt-bottom) + var(--sculpt-dock-height) + 21px);
+    gap: 7px;
+    max-width: calc(100vw - 200px);
+    font-size: 12px;
+  }
+  .sculpt-mobile .sculpt-hint-icon { width: 23px; height: 26px; }
+  .sculpt-mobile .sculpt-hint-secondary { margin-top: 1px; font-size: 11px; }
+  #sculpt-ui[data-foldout] .sculpt-mobile .sculpt-hint { display: none; }
+}
+
+@media (max-width: 350px) {
+  .sculpt-mobile .sculpt-hint { display: none; }
+}
+
+@media (max-height: 480px) and (orientation: landscape) {
+  #sculpt-ui { --sculpt-edge: 8px; --sculpt-dock-height: 70px; }
+  .sculpt-dock { padding: 7px 10px; }
+  .sculpt-scene { flex-direction: row; align-items: center; }
+  .sculpt-brand { font-size: 14px; }
+  .sculpt-scene-field { width: 190px; }
+  #sculpt-ui .sculpt-op { height: 50px; }
+  .sculpt-mobile .sculpt-dock { width: max-content; }
+  .sculpt-mobile .sculpt-tools { flex: 0 0 auto; }
+  #sculpt-ui .sculpt-mobile .sculpt-op { flex: 0 0 60px; width: 60px; }
+  .sculpt-mobile .sculpt-settings { position: relative; bottom: auto; right: auto; padding: 0 0 0 8px; border: 0; border-left: 1px solid var(--sculpt-line); border-radius: 0; background: none; box-shadow: none; }
+  .sculpt-hint { display: none; }
 }
 
 /* The brush ring replaces the system cursor over the viewport. It sits under
@@ -420,264 +687,6 @@
 
 #brush-cursor[data-surface="0"] {
   opacity: 0.36;
-}
-
-/* Mobile chrome (toolbar, scene select, foldout buttons and panels) exists
-   only inside the compact/touch media query below. */
-.m-toolbar,
-.m-scene,
-.m-foldouts {
-  display: none;
-}
-
-@media (max-width: 720px), (any-pointer: coarse) {
-  /* The scene fills the screen; the desktop shelf panel is replaced by the
-     floating chrome below. */
-  #view[data-sculpt-mode] ~ #sculpt-ui .sculpt-panel,
-  #view[data-sculpt-mode] ~ #sculpt-ui .sculpt-hint {
-    display: none;
-  }
-
-  .m-toolbar {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    position: fixed;
-    left: 50%;
-    bottom: calc(10px + env(safe-area-inset-bottom));
-    transform: translateX(-50%);
-    padding: 6px;
-    border: 1px solid var(--sculpt-line);
-    border-radius: 999px;
-    background: rgba(15, 14, 13, 0.82);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
-    pointer-events: auto;
-  }
-
-  .m-tool {
-    width: 48px;
-    height: 48px;
-    min-height: 48px;
-    padding: 0;
-    border-radius: 50%;
-  }
-
-  .m-tool .sculpt-icon {
-    font-size: 22px;
-  }
-
-  .m-tool:disabled {
-    opacity: 0.35;
-    cursor: default;
-  }
-
-  .m-toolbar-divider {
-    width: 1px;
-    align-self: stretch;
-    margin: 6px 2px;
-    background: var(--sculpt-line);
-  }
-
-  .m-scene {
-    display: block;
-    position: fixed;
-    top: calc(10px + env(safe-area-inset-top));
-    left: 10px;
-    width: min(190px, 52vw);
-    pointer-events: auto;
-  }
-
-  .m-scene .sculpt-label {
-    margin-bottom: 4px;
-    text-shadow: 0 1px 3px #000;
-  }
-
-  .m-foldouts {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    gap: 8px;
-    position: fixed;
-    top: calc(10px + env(safe-area-inset-top));
-    right: 10px;
-    max-width: calc(100vw - 20px);
-    pointer-events: none;
-  }
-
-  .m-fold-button {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-height: 44px;
-    padding: 6px 14px 6px 8px;
-    border: 1px solid var(--sculpt-line);
-    border-radius: 999px;
-    background: rgba(15, 14, 13, 0.82);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    color: var(--sculpt-ink);
-    font-family: var(--sans);
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    touch-action: none;
-    pointer-events: auto;
-  }
-
-  .m-fold-button[aria-expanded="true"] {
-    border-color: rgba(255, 228, 200, 0.5);
-    background: rgba(48, 38, 30, 0.92);
-  }
-
-  .m-fold-button .sculpt-swatch {
-    width: 30px;
-    height: 30px;
-  }
-
-  .m-fold-icon-only {
-    width: 44px;
-    padding: 6px;
-    justify-content: center;
-  }
-
-  .m-fold-icon {
-    width: 30px;
-    font-size: 17px;
-    line-height: 1;
-    text-align: center;
-  }
-
-  .m-fold-label {
-    max-width: 34vw;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .m-panel {
-    display: none;
-    box-sizing: border-box;
-    width: min(280px, calc(100vw - 20px));
-    max-height: calc(100dvh - 240px);
-    overflow: auto;
-    padding: 12px 14px;
-    border: 1px solid var(--sculpt-line);
-    border-radius: 16px;
-    background: linear-gradient(180deg, rgba(34, 31, 28, 0.96), rgba(17, 16, 15, 0.96));
-    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
-    backdrop-filter: blur(18px) saturate(1.1);
-    -webkit-backdrop-filter: blur(18px) saturate(1.1);
-    pointer-events: auto;
-  }
-
-  #sculpt-ui[data-foldout="material"] #sculpt-m-panel-material,
-  #sculpt-ui[data-foldout="size"] #sculpt-m-panel-size,
-  #sculpt-ui[data-foldout="smooth"] #sculpt-m-panel-smooth,
-  #sculpt-ui[data-foldout="csg-strength"] #sculpt-m-panel-csg-strength,
-  #sculpt-ui[data-foldout="strength"] #sculpt-m-panel-strength,
-  #sculpt-ui[data-foldout="symmetry"] #sculpt-m-panel-symmetry,
-  #sculpt-ui[data-foldout="more"] #sculpt-m-panel-more {
-    display: block;
-  }
-
-  /* Mode-dependent buttons: grab/deformation mode has no material or
-     smoothness, and CSG mode has no strength. These must follow the show
-     rules above to win at equal specificity. */
-  #sculpt-ui[data-deformation] #sculpt-m-fold-material,
-  #sculpt-ui[data-deformation] #sculpt-m-panel-material,
-  #sculpt-ui[data-subtract] #sculpt-m-fold-material,
-  #sculpt-ui[data-subtract] #sculpt-m-panel-material,
-  #sculpt-ui[data-deformation] #sculpt-m-fold-smooth,
-  #sculpt-ui[data-deformation] #sculpt-m-panel-smooth,
-  #sculpt-ui[data-deformation] #sculpt-m-fold-csg-strength,
-  #sculpt-ui[data-deformation] #sculpt-m-panel-csg-strength,
-  #sculpt-ui:not([data-deformation]) #sculpt-m-fold-strength,
-  #sculpt-ui:not([data-deformation]) #sculpt-m-panel-strength {
-    display: none;
-  }
-
-  .m-panel .sculpt-field,
-  .m-panel .sculpt-range,
-  .m-panel .sculpt-color-field {
-    margin-bottom: 10px;
-  }
-
-  .m-panel .sculpt-material-field {
-    margin-top: 0;
-    padding-top: 0;
-    border-top: 0;
-  }
-
-  .m-check {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-bottom: 10px;
-    cursor: pointer;
-  }
-
-  .m-check .sculpt-label {
-    margin-bottom: 0;
-  }
-
-  .m-panel-buttons {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 10px;
-  }
-
-  .m-panel-buttons button {
-    flex: 1 1 auto;
-    padding: 8px 10px;
-    border: 1px solid var(--sculpt-line);
-    border-radius: 10px;
-    background: rgba(255, 240, 220, 0.045);
-    color: #d9cbbc;
-    font-family: var(--sans);
-    font-size: 11.5px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .m-gestures {
-    margin-bottom: 10px;
-    color: var(--sculpt-muted);
-    font-size: 11px;
-    line-height: 1.7;
-  }
-
-  .m-gestures .sculpt-label {
-    margin-bottom: 4px;
-  }
-
-  .m-gestures b {
-    color: var(--sculpt-ink);
-    font-weight: 600;
-  }
-}
-
-.sculpt-tool-hint {
-  margin-top: 8px;
-  color: var(--sculpt-muted);
-  font-size: 11px;
-  line-height: 1.4;
-}
-
-#sculpt-ui:not([data-deformation]) [data-deformation-only],
-#sculpt-ui[data-deformation] [data-csg-only] {
-  display: none;
-}
-
-/* Material only applies to additive dabs; subtract mode hides it. */
-#sculpt-ui[data-subtract] [data-add-only] {
-  display: none;
-}
-
-#sculpt-ui[data-deformation] .sculpt-swatch {
-  opacity: 0.65;
 }
 
 #brush-cursor[data-operation="grab"] {
@@ -709,97 +718,6 @@
   background: rgba(255, 255, 255, 0.65);
 }
 
-/* Reflection controls follow the existing sculpt shelf palette. */
-#sculpt-fold-symmetry {
-  flex: 0 0 36px;
-  min-height: 34px;
-  padding: 5px;
-}
-
-.symmetry-glyph {
-  width: 22px;
-  height: 22px;
-  color: #fff;
-  pointer-events: none;
-}
-
-.symmetry-trigger[data-active] {
-  border-color: var(--sculpt-accent);
-  background: rgba(228, 163, 116, 0.18);
-}
-
-#sculpt-fold-symmetry[aria-expanded="true"] {
-  border-color: rgba(255, 228, 200, 0.5);
-  background: rgba(48, 38, 30, 0.92);
-}
-
-#sculpt-panel-symmetry {
-  display: none;
-  margin-top: 10px;
-  padding: 10px;
-  border: 1px solid var(--sculpt-line);
-  border-radius: 10px;
-  background: rgba(15, 14, 13, 0.64);
-}
-
-#sculpt-ui[data-foldout="symmetry"] #sculpt-panel-symmetry {
-  display: block;
-}
-.symmetry-row, .symmetry-axes {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-.symmetry-row {
-  justify-content: space-between;
-}
-.symmetry-settings button {
-  min-height: 29px;
-  padding: 4px 8px;
-  border: 1px solid var(--sculpt-line);
-  border-radius: 7px;
-  color: var(--sculpt-ink);
-  background: rgba(255, 240, 220, 0.045);
-  font: 600 11px var(--sans);
-  cursor: pointer;
-}
-.symmetry-settings button[aria-pressed="true"] {
-  border-color: var(--sculpt-accent);
-  color: var(--sculpt-accent);
-  background: rgba(228, 163, 116, 0.12);
-}
-.symmetry-axes button {
-  min-width: 29px;
-}
-.symmetry-options {
-  margin-top: 12px;
-  font-size: 11px;
-  color: var(--sculpt-muted);
-}
-.symmetry-offsets {
-  display: flex;
-  gap: 5px;
-  margin: 8px 0;
-}
-.symmetry-offsets label {
-  flex: 1;
-  min-width: 0;
-}
-.symmetry-offsets input {
-  display: block;
-  width: 100%;
-  box-sizing: border-box;
-  color: var(--sculpt-ink);
-  background: rgba(255, 240, 220, 0.05);
-  border: 1px solid var(--sculpt-line);
-  border-radius: 5px;
-  padding: 4px 2px;
-}
-.symmetry-guide {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
 #symmetry-overlay {
   position: fixed;
   inset: 0;
@@ -807,74 +725,4 @@
   height: 100%;
   z-index: 1;
   pointer-events: none;
-}
-@media (max-width: 720px), (any-pointer: coarse) {
-  .symmetry-settings button { min-height: 40px; }
-  .symmetry-offsets input { min-height: 36px; }
-}
-
-/* Collapsible experiment settings, available on desktop and touch. */
-.sculpt-lod-panel {
-  position: absolute;
-  top: max(20px, env(safe-area-inset-top));
-  right: max(20px, env(safe-area-inset-right));
-  width: max-content;
-  max-width: min(260px, calc(100vw - 32px));
-  max-height: calc(100dvh - 100px);
-  overflow: auto;
-  padding: 10px 14px;
-  border: 1px solid var(--sculpt-line);
-  border-radius: 12px;
-  background: rgba(25, 22, 20, 0.94);
-  font-size: 13px;
-  pointer-events: auto;
-}
-.sculpt-lod-panel[open] { width: 260px; }
-.sculpt-lod-panel summary { cursor: pointer; }
-.sculpt-lod-controls { margin-top: 16px; }
-.sculpt-lod-controls button {
-  width: 100%;
-  padding: 8px;
-  border: 1px solid var(--sculpt-line);
-  border-radius: 8px;
-  background: rgba(255, 235, 215, 0.08);
-  color: var(--sculpt-ink);
-  cursor: pointer;
-}
-#sculpt-lod-view {
-  margin-top: 6px;
-}
-#sculpt-lod-view[aria-pressed="true"] {
-  border-color: var(--sculpt-accent);
-  color: var(--sculpt-accent);
-}
-#sculpt-lod-status, #sculpt-lod-stats {
-  margin-top: 10px;
-  color: var(--sculpt-muted);
-  font: 11px/1.5 var(--mono);
-  white-space: pre-line;
-}
-@media (max-width: 720px), (any-pointer: coarse) {
-  .sculpt-lod-panel {
-    top: calc(70px + env(safe-area-inset-top));
-    left: max(10px, env(safe-area-inset-left));
-    right: auto;
-    z-index: 1;
-    max-height: calc(100dvh - 160px);
-  }
-  .sculpt-lod-panel[open] { width: 240px; }
-}
-
-.sculpt-lod-note {
-  color: var(--sculpt-muted);
-  font-size: 11px;
-  line-height: 1.4;
-  margin: -5px 0 14px;
-}
-.sculpt-lod-controls input[type="number"] {
-  width: 100%;
-  background-image: none;
-  padding-right: 10px;
-  user-select: text;
-  -webkit-user-select: text;
 }

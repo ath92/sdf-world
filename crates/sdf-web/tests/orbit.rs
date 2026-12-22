@@ -32,7 +32,9 @@ fn off_center_pick_stays_at_the_press_pixel_and_depth() {
 #[test]
 fn sculpt_zoom_keeps_the_visible_surface_in_the_finest_window() {
     use sdf_core::clipmap::{Clipmap, ClipmapConfig};
-    use sdf_core::examples::{SCULPT_FOCUS_BIAS, SCULPT_RADIUS, SCULPT_STREAM_BASE_EXTENT};
+    use sdf_core::examples::{
+        SCULPT_FOCUS_BIAS, SCULPT_RADIUS, SCULPT_SCALE, SCULPT_STREAM_BASE_EXTENT,
+    };
     use sdf_core::{Node, Ray};
 
     let scene = Node::sphere(SCULPT_RADIUS);
@@ -42,7 +44,9 @@ fn sculpt_zoom_keeps_the_visible_surface_in_the_finest_window() {
         levels: 4,
         ..ClipmapConfig::default()
     };
-    for distance in [4.40588, 1.63, 0.67, 0.13, 0.01] {
+    // Surface distances from the original study, scaled with the scene; the
+    // first is the opening pose's surface distance.
+    for distance in [4.40588, 1.63, 0.67, 0.13, 0.01].map(|d| d * SCULPT_SCALE) {
         camera.look_from(Vec3::Z * (SCULPT_RADIUS + distance), Vec3::ZERO);
         let ray = Ray::new(camera.eye(), camera.forward());
         let (hit_depth, hit) = scene.trace_deformed(&ray).unwrap();
@@ -63,7 +67,7 @@ fn sculpt_zoom_keeps_the_visible_surface_in_the_finest_window() {
     }
 
     // Without a center-ray hit, don't push the focus behind a close orbit target.
-    camera.look_from(Vec3::Z * 0.1, Vec3::ZERO);
+    camera.look_from(Vec3::Z * (0.1 * SCULPT_SCALE), Vec3::ZERO);
     assert!(
         camera
             .sculpt_focus(config.base_extent, None, false)

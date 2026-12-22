@@ -128,11 +128,17 @@ fn pointer_at(desc: LevelDesc, cell: vec3<i32>) -> u32 {
 }
 
 fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
-    let inv = vec3<f32>(1.0) / rd;
+    // A ray parallel to a slab either stays inside it or misses it entirely.
+    // In particular, a ray on a brick face must not multiply zero by infinity:
+    // an odd trace dimension can put an entire row or column on that face.
+    let parallel = rd == vec3<f32>(0.0);
+    let inv = vec3<f32>(1.0) / select(rd, vec3<f32>(1.0), parallel);
     let t0 = (bmin - ro) * inv;
     let t1 = (bmax - ro) * inv;
-    let tmin = min(t0, t1);
-    let tmax = max(t0, t1);
+    let inside = (ro >= bmin) & (ro <= bmax);
+    let bound = vec3<f32>(1e30);
+    let tmin = select(min(t0, t1), select(bound, -bound, inside), parallel);
+    let tmax = select(max(t0, t1), select(-bound, bound, inside), parallel);
     return vec2<f32>(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
 }
 
@@ -582,9 +588,10 @@ fn trace_level(
     );
     let step = select(vec3<i32>(1), vec3<i32>(-1), rd < vec3<f32>(0.0));
     let safe = abs(rd) < vec3<f32>(1e-8);
+    let inv_rd = vec3<f32>(1.0) / select(rd, vec3<f32>(1.0), safe);
     let next_boundary = bmin + vec3<f32>(cell + max(step, vec3<i32>(0))) * cell_size;
-    var tmax = select((next_boundary - ro) / rd, vec3<f32>(1e30), safe);
-    let tdelta = select(abs(vec3<f32>(cell_size) / rd), vec3<f32>(1e30), safe);
+    var tmax = select((next_boundary - ro) * inv_rd, vec3<f32>(1e30), safe);
+    let tdelta = select(abs(vec3<f32>(cell_size) * inv_rd), vec3<f32>(1e30), safe);
     var t = t_enter;
 
     for (var i: u32 = 0u; i < 256u; i = i + 1u) {
@@ -626,7 +633,7 @@ fn trace_level(
                         vec3<i32>(grid - 1),
                     );
                     let next_boundary = bmin + vec3<f32>(cell + max(step, vec3<i32>(0))) * cell_size;
-                    tmax = select((next_boundary - ro) / rd, vec3<f32>(1e30), safe);
+                    tmax = select((next_boundary - ro) * inv_rd, vec3<f32>(1e30), safe);
                     *steps = *steps + 1u;
                     continue;
                 }
@@ -673,30 +680,27 @@ fn trace_level(
         }
         if (slot < UNRESOLVED) {
             let m = brick_meta[slot];
-            // The level grid is focus-relative but the baked metadata is in
-            // world coordinates. The brick AABB is exactly the cell box, so
-            // derive it from the level descriptor instead of mixing frames.
-            let bb = intersect_aabb(ro, rd, cell_min, cell_min + vec3<f32>(desc.cell.z));
-            if (bb.x <= bb.y && bb.y >= 0.0) {
-                let bt = max(bb.x, t_enter);
-                let be = min(bb.y, t_exit);
-                if (bt <= be) {
-                    (*counters).x = (*counters).x + 1u;
-                    let hit = march_brick(
-                        ro,
-                        rd,
-                        sample_desc,
-                        vec3<u32>(sample_cell),
-                        slot,
-                        m,
-                        bt,
-                        be,
-                        steps,
-                        counters,
-                    );
-                    if (hit.hit) {
-                        return hit;
-                    }
+            // The DDA already owns the current cell's ray interval, including
+            // rays that run along a shared face. Use that interval directly,
+            // as in trace_detail, rather than intersecting the same box again.
+            let bt = max(t, t_enter);
+            let be = min(min(tmax.x, min(tmax.y, tmax.z)), t_exit);
+            if (bt <= be) {
+                (*counters).x = (*counters).x + 1u;
+                let hit = march_brick(
+                    ro,
+                    rd,
+                    sample_desc,
+                    vec3<u32>(sample_cell),
+                    slot,
+                    m,
+                    bt,
+                    be,
+                    steps,
+                    counters,
+                );
+                if (hit.hit) {
+                    return hit;
                 }
             }
         }
@@ -727,8 +731,9 @@ fn trace_detail(ro: vec3<f32>, rd: vec3<f32>, node: DetailNode, lo: f32, hi: f32
     var cell = clamp(vec3<i32>(floor((ro + rd * lo - origin) / size)), vec3<i32>(0), dims - vec3<i32>(1));
     let step = select(vec3<i32>(1), vec3<i32>(-1), rd < vec3<f32>(0.0));
     let safe = abs(rd) < vec3<f32>(1e-8);
-    var tmax = select((origin + vec3<f32>(cell + max(step, vec3<i32>(0))) * size - ro) / rd, vec3<f32>(1e30), safe);
-    let delta = select(abs(vec3<f32>(size) / rd), vec3<f32>(1e30), safe);
+    let inv_rd = vec3<f32>(1.0) / select(rd, vec3<f32>(1.0), safe);
+    var tmax = select((origin + vec3<f32>(cell + max(step, vec3<i32>(0))) * size - ro) * inv_rd, vec3<f32>(1e30), safe);
+    let delta = select(abs(vec3<f32>(size) * inv_rd), vec3<f32>(1e30), safe);
     var t = lo;
     var steps = 0u;
     // A patch is at most 64 cells on each axis, hence <= 192 DDA steps.
@@ -749,7 +754,7 @@ fn trace_detail(ro: vec3<f32>, rd: vec3<f32>, node: DetailNode, lo: f32, hi: f32
                     t = min(jump + size * 1e-4, hi);
                     cell = vec3<i32>(floor((ro + rd * t - origin) / size));
                     let boundary = origin + vec3<f32>(cell + max(step, vec3<i32>(0))) * size;
-                    tmax = select((boundary - ro) / rd, vec3<f32>(1e30), safe);
+                    tmax = select((boundary - ro) * inv_rd, vec3<f32>(1e30), safe);
                     steps++;
                     continue;
                 }
@@ -1365,6 +1370,13 @@ fn studio_background(dir: vec3<f32>) -> vec3<f32> {
     return mix(vec3<f32>(0.009, 0.008, 0.0075), vec3<f32>(0.085, 0.076, 0.068), t * t);
 }
 
+// Visible mint studio backdrop. Keep the neutral environment used for
+// material reflections so changing the UI doesn't tint authored materials.
+fn sculpt_backdrop(dir: vec3<f32>) -> vec3<f32> {
+    let t = clamp(0.5 * (dir.y + 1.0), 0.0, 1.0);
+    return mix(vec3<f32>(0.35, 0.52, 0.45), vec3<f32>(0.64, 0.77, 0.70), t);
+}
+
 const MATERIAL_PI: f32 = 3.14159265;
 
 fn shade_material_surface(
@@ -1577,7 +1589,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     } else if (debug == 0u) {
         // detail.w selects the modeling studio sweep over the daylight sky.
-        color = select(daylight_sky(dir), studio_background(dir), params.detail.w > 0.5);
+        color = select(daylight_sky(dir), sculpt_backdrop(dir), params.detail.w > 0.5);
     } else if (debug == 4u || debug == 6u || debug == 7u || debug == 8u || debug == 9u) {
         color = vec3<f32>(0.0);
     } else {

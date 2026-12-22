@@ -7,7 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏺</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=22" />
-    <link rel="stylesheet" href="./sculpt.css?v=13" />
+    <link rel="stylesheet" href="./sculpt.css?v=17" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -104,285 +104,293 @@
 
     <section id="sculpt-ui" aria-label="Sculpt controls">
       <div class="sculpt-panel">
-        <div class="sculpt-heading">
-          <div class="sculpt-head">
-            <span id="sculpt-swatch" class="sculpt-swatch" aria-hidden="true"></span>
-            <div>
-              <h1 class="sculpt-title">Sculpt</h1>
-              <div id="sculpt-subtitle" class="sculpt-subtitle">Inherit surface</div>
-            </div>
+        <div class="sculpt-topbar">
+          <div class="sculpt-scene">
+            <span class="sculpt-brand"><span aria-hidden="true" class="sculpt-brand-mark"></span>SDF World</span>
+            <label class="sculpt-scene-field"><span class="sculpt-sr-only">Scene</span><select id="sculpt-scene" class="sculpt-select"></select></label>
           </div>
-          <label class="sculpt-field sculpt-scene-field">
-            <span class="sculpt-label">Scene</span>
-            <select id="sculpt-scene" class="sculpt-select"></select>
-          </label>
+          <div class="sculpt-actions" role="group" aria-label="Edit history">
+            <button id="sculpt-undo" class="sculpt-history" type="button" title="Undo last edit (Z)" aria-label="Undo" disabled>
+              <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4 3 10l6 6M3 10h10a7 7 0 0 1 7 7v2"/></svg>
+              <span>Undo</span>
+            </button>
+            <button id="sculpt-redo" class="sculpt-history" type="button" title="Redo last edit (Shift+Z)" aria-label="Redo" disabled>
+              <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 4 6 6-6 6m6-6H11a7 7 0 0 0-7 7v2"/></svg>
+              <span>Redo</span>
+            </button>
+          </div>
         </div>
-        <div class="sculpt-group">
-          <span class="sculpt-label">Brush</span>
-          <div class="sculpt-operation" role="group" aria-label="Sculpt tools">
-            <button id="sculpt-add" class="sculpt-op" type="button" title="Add clay" aria-label="Add" aria-pressed="true">
+        <div class="sculpt-dock">
+          <div class="sculpt-operation sculpt-tools" role="group" aria-label="Sculpt tools">
+            <button id="sculpt-add" class="sculpt-op" type="button" title="Add clay" aria-pressed="true">
               <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
+              <span>Add</span>
             </button>
-            <button id="sculpt-subtract" class="sculpt-op" type="button" title="Subtract clay" aria-label="Subtract" aria-pressed="false">
+            <button id="sculpt-subtract" class="sculpt-op" type="button" title="Subtract clay" aria-pressed="false">
               <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16"/></svg>
+              <span>Subtract</span>
             </button>
-            <button id="sculpt-grab" class="sculpt-op" type="button" title="Grab the surface" aria-label="Grab" aria-pressed="false">
-              <span class="sculpt-icon" aria-hidden="true">🤏</span>
+            <button id="sculpt-grab" class="sculpt-op" type="button" title="Grab the surface" aria-pressed="false">
+              <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 13V5a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-5a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v6a8 8 0 0 1-15 4l-3-5a1.6 1.6 0 0 1 2.5-2l3.5 4"/></svg>
+              <span>Grab</span>
             </button>
           </div>
-          <div id="sculpt-tool-hint" class="sculpt-tool-hint" aria-live="polite">Alt swaps Add and Subtract.</div>
-        </div>
-        <label class="sculpt-range">
-          <span class="sculpt-label">Size</span>
-          <input id="sculpt-size" type="range" min="5" max="80" step="1" value="25" />
-        </label>
-        <label class="sculpt-range" data-csg-only>
-          <span class="sculpt-label">Strength</span>
-          <input id="sculpt-csg-strength" type="range" min="10" max="100" step="1" value="50" />
-        </label>
-        <label class="sculpt-range" data-csg-only>
-          <span class="sculpt-label">Smooth</span>
-          <input id="sculpt-smoothness" type="range" min="0" max="100" step="1" value="50" />
-        </label>
-        <label class="sculpt-range" data-deformation-only>
-          <span class="sculpt-label">Strength</span>
-          <input id="sculpt-strength" type="range" min="10" max="100" step="1" value="100" />
-        </label>
-        <label class="sculpt-field sculpt-material-field" data-csg-only data-add-only>
-          <span class="sculpt-label">Material <span class="sculpt-note">for + Add dabs</span></span>
-          <select id="sculpt-material" class="sculpt-select">
-            <option value="0">Inherit surface</option>
-            <option value="1">Brushed metal</option>
-            <option value="2">Polished metal</option>
-            <option value="3">Copper</option>
-            <option value="4">Matte plastic</option>
-            <option value="5">Custom</option>
-          </select>
-        </label>
-        <label class="sculpt-color-field" data-csg-only data-add-only>
-          <span class="sculpt-label">Color</span>
-          <input id="sculpt-material-color" class="sculpt-color" type="color" value="#e4ddd0" aria-label="Custom material color" />
-        </label>
-        <label class="sculpt-range" data-csg-only data-add-only>
-          <span class="sculpt-label">Metal</span>
-          <input id="sculpt-material-metalness" type="range" min="0" max="100" step="1" value="0" />
-        </label>
-        <label class="sculpt-range" data-csg-only data-add-only>
-          <span class="sculpt-label">Rough</span>
-          <input id="sculpt-material-roughness" type="range" min="0" max="100" step="1" value="65" />
-        </label>
-        <div class="sculpt-actions">
-          <button id="sculpt-undo" type="button" title="Undo last edit (Z)" disabled>Undo <kbd>Z</kbd></button>
-          <button id="sculpt-redo" type="button" title="Redo last edit (Shift+Z)" disabled>Redo <kbd>⇧Z</kbd></button>
-          <button id="sculpt-fold-symmetry" class="sculpt-op symmetry-trigger" type="button" aria-expanded="false" aria-controls="sculpt-panel-symmetry" aria-label="Symmetry off, settings" title="Symmetry off (M toggles)">
-            <svg class="symmetry-glyph" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5v14h6zM21 5v14h-6z"/><path d="M12 3v3m0 3v3m0 3v3m0 3v1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-          </button>
-        </div>
-        <div id="sculpt-panel-symmetry" class="symmetry-settings" role="group" aria-label="Symmetry settings">
-          <div class="symmetry-row">
-            <button type="button" class="symmetry-toggle" id="sculpt-symmetry" aria-pressed="false" title="Toggle symmetry (M)">Symmetry</button>
-            <div class="symmetry-axes" role="group" aria-label="Reflection axes">
-              <button type="button" id="sculpt-symmetry-x" aria-pressed="true" title="Reflect across X">X</button>
-              <button type="button" id="sculpt-symmetry-y" aria-pressed="false" title="Reflect across Y">Y</button>
-              <button type="button" id="sculpt-symmetry-z" aria-pressed="false" title="Reflect across Z">Z</button>
+          <div class="sculpt-settings" role="group" aria-label="Sculpt settings">
+            <div class="sculpt-control">
+              <button id="sculpt-fold-brush" class="sculpt-setting" type="button" aria-label="Brush settings" title="Brush settings" aria-expanded="false" aria-controls="sculpt-panel-brush">
+                <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6h6m4 0h10M2 12h13m4 0h3M2 18h3m4 0h13"/><circle cx="10" cy="6" r="2"/><circle cx="17" cy="12" r="2"/><circle cx="7" cy="18" r="2"/></svg>
+                <span class="sculpt-setting-label">Brush</span><svg class="sculpt-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="m2 4 4 4 4-4"/></svg>
+              </button>
+              <div id="sculpt-panel-brush" class="sculpt-popover" aria-label="Brush settings">
+                <div class="sculpt-popover-body">
+                  <h2 class="sculpt-popover-title">Brush</h2>
+                  <label class="sculpt-range">
+                    <span class="sculpt-label">Size</span>
+                    <input id="sculpt-size" type="range" min="5" max="80" step="1" value="25" />
+                    <output id="sculpt-size-value" for="sculpt-size">25 cm</output>
+                  </label>
+                  <label class="sculpt-range" data-csg-only>
+                    <span class="sculpt-label">Strength</span>
+                    <input id="sculpt-csg-strength" type="range" min="10" max="100" step="1" value="50" />
+                    <output id="sculpt-csg-strength-value" for="sculpt-csg-strength">50%</output>
+                  </label>
+                  <label class="sculpt-range" data-csg-only>
+                    <span class="sculpt-label">Smooth</span>
+                    <input id="sculpt-smoothness" type="range" min="0" max="100" step="1" value="50" />
+                    <output id="sculpt-smoothness-value" for="sculpt-smoothness">50%</output>
+                  </label>
+                  <label class="sculpt-range" data-deformation-only>
+                    <span class="sculpt-label">Strength</span>
+                    <input id="sculpt-strength" type="range" min="10" max="100" step="1" value="100" />
+                    <output id="sculpt-strength-value" for="sculpt-strength">100%</output>
+                  </label>
+                  <p id="sculpt-tool-hint" class="sculpt-tool-hint" aria-live="polite">Alt swaps Add and Subtract.</p>
+                </div>
+              </div>
             </div>
+            <div class="sculpt-control" data-csg-only data-add-only>
+              <button id="sculpt-fold-material" class="sculpt-setting" type="button" aria-label="Material settings" aria-describedby="sculpt-subtitle" title="Material settings" aria-expanded="false" aria-controls="sculpt-panel-material">
+                <span id="sculpt-swatch" class="sculpt-swatch" aria-hidden="true"></span><span class="sculpt-setting-label">Material</span><svg class="sculpt-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="m2 4 4 4 4-4"/></svg><span id="sculpt-subtitle" class="sculpt-sr-only">Inherit surface</span>
+              </button>
+              <div id="sculpt-panel-material" class="sculpt-popover" aria-label="Material settings">
+                <div class="sculpt-popover-body">
+                  <h2 class="sculpt-popover-title">Material</h2>
+                  <label class="sculpt-field sculpt-material-field" data-csg-only data-add-only>
+                    <span class="sculpt-label">Preset <span class="sculpt-note">for + Add dabs</span></span>
+                    <select id="sculpt-material" class="sculpt-select">
+                      <option value="0">Inherit surface</option>
+                      <option value="1">Brushed metal</option>
+                      <option value="2">Polished metal</option>
+                      <option value="3">Copper</option>
+                      <option value="4">Matte plastic</option>
+                      <option value="5">Custom</option>
+                    </select>
+                  </label>
+                  <label class="sculpt-color-field" data-csg-only data-add-only>
+                    <span class="sculpt-label">Color</span>
+                    <input id="sculpt-material-color" class="sculpt-color" type="color" value="#e4ddd0" aria-label="Custom material color" />
+                  </label>
+                  <label class="sculpt-range" data-csg-only data-add-only>
+                    <span class="sculpt-label">Metal</span>
+                    <input id="sculpt-material-metalness" type="range" min="0" max="100" step="1" value="0" />
+                  </label>
+                  <label class="sculpt-range" data-csg-only data-add-only>
+                    <span class="sculpt-label">Rough</span>
+                    <input id="sculpt-material-roughness" type="range" min="0" max="100" step="1" value="65" />
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div class="sculpt-control">
+              <button id="sculpt-fold-symmetry" class="sculpt-setting symmetry-trigger sculpt-icon-button" type="button" aria-expanded="false" aria-controls="sculpt-panel-symmetry" aria-label="Symmetry off, settings" title="Symmetry off (M toggles)">
+                <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v14l6-7zM21 5v14l-6-7zM12 2v3m0 3v3m0 3v3m0 3v2"/></svg>
+              </button>
+              <div id="sculpt-panel-symmetry" class="sculpt-popover symmetry-settings" role="group" aria-label="Symmetry settings">
+                <div class="sculpt-popover-body">
+                  <div class="sculpt-popover-heading">
+                    <h2 class="sculpt-popover-title">Symmetry</h2>
+                    <button class="sculpt-popover-close" type="button" aria-label="Close symmetry settings" title="Close symmetry settings">
+                      <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+                    </button>
+                  </div>
+                  <div class="symmetry-row">
+                    <button type="button" class="symmetry-toggle" id="sculpt-symmetry" aria-pressed="false" title="Toggle symmetry (M)" aria-label="Enable symmetry"><span class="sculpt-toggle-knob" aria-hidden="true"></span></button>
+                    <div class="symmetry-axes" role="group" aria-label="Reflection axes">
+                      <button type="button" id="sculpt-symmetry-x" aria-pressed="true" title="Reflect across X">X</button>
+                      <button type="button" id="sculpt-symmetry-y" aria-pressed="false" title="Reflect across Y">Y</button>
+                      <button type="button" id="sculpt-symmetry-z" aria-pressed="false" title="Reflect across Z">Z</button>
+                    </div>
+                  </div>
+                  <div class="symmetry-options">
+                    <span class="sculpt-label">Plane offsets (m)</span>
+                    <div class="symmetry-offsets">
+                      <label>X <input id="sculpt-symmetry-offset-x" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="X plane offset in metres" /></label>
+                      <label>Y <input id="sculpt-symmetry-offset-y" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="Y plane offset in metres" /></label>
+                      <label>Z <input id="sculpt-symmetry-offset-z" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="Z plane offset in metres" /></label>
+                    </div>
+                    <div class="symmetry-row">
+                      <label class="symmetry-guide"><input id="sculpt-symmetry-guides" type="checkbox" checked /> Show guides</label>
+                      <button id="sculpt-symmetry-reset" class="symmetry-reset" type="button">Reset</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <button id="sculpt-fold-more" class="sculpt-setting sculpt-icon-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-more" aria-label="More settings" title="More settings">
+              <svg class="sculpt-glyph sculpt-more-glyph" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="12" cy="12" r="2.5"/><circle cx="19" cy="12" r="2.5"/></svg>
+            </button>
           </div>
-          <div class="symmetry-options">
-            <span class="sculpt-label">Plane offsets (m)</span>
-            <div class="symmetry-offsets">
-              <label>X <input id="sculpt-symmetry-offset-x" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="X plane offset in metres" /></label>
-              <label>Y <input id="sculpt-symmetry-offset-y" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="Y plane offset in metres" /></label>
-              <label>Z <input id="sculpt-symmetry-offset-z" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="Z plane offset in metres" /></label>
-            </div>
-            <div class="symmetry-row">
-              <label class="symmetry-guide"><input id="sculpt-symmetry-guides" type="checkbox" checked /> Show guides</label>
-              <button id="sculpt-symmetry-reset" type="button">Reset</button>
-            </div>
-          </div>
+        </div>
+        <div class="sculpt-hint">
+          <svg class="sculpt-hint-icon" viewBox="0 0 24 32" aria-hidden="true"><rect x="3" y="2" width="18" height="28" rx="9"/><path d="M12 3v9"/></svg>
+          <span>Drag to sculpt<span class="sculpt-hint-secondary">Shift-drag to orbit</span></span>
         </div>
       </div>
-      <details class="sculpt-lod-panel" id="sculpt-lod-panel">
-        <summary>LOD streaming</summary>
-        <div class="sculpt-lod-controls">
-          <label class="sculpt-field">
-            <span class="sculpt-label">Baseline detail</span>
-            <select id="sculpt-lod-bias" class="sculpt-select">
-              <option value="0">Original</option>
-              <option value="1">+1 finer level (½ spacing)</option>
-            </select>
-          </label>
-          <label class="sculpt-field">
-            <span class="sculpt-label">Baseline load distance (m)</span>
-            <input id="sculpt-lod-bias-distance" class="sculpt-select" type="number" min="0" step="0.1" value="0" />
-          </label>
-          <label class="sculpt-field">
-            <span class="sculpt-label">Extra finest level</span>
-            <select id="sculpt-lod-extra" class="sculpt-select">
-              <option value="off">Off</option>
-              <option value="always">Always</option>
-              <option value="idle">Only when idle</option>
-            </select>
-          </label>
-          <label class="sculpt-field">
-            <span class="sculpt-label">Extra load distance (m)</span>
-            <input id="sculpt-lod-extra-distance" class="sculpt-select" type="number" min="0" step="0.1" value="0" />
-          </label>
-          <p class="sculpt-lod-note">Camera-to-surface distance. 0 = unlimited.</p>
-          <label class="sculpt-field">
-            <span class="sculpt-label">Idle delay</span>
-            <select id="sculpt-lod-delay" class="sculpt-select">
-              <option value="150">150 ms</option>
-              <option value="400" selected>400 ms</option>
-              <option value="1000">1 s</option>
-            </select>
-          </label>
-          <button type="button" id="sculpt-lod-apply">Apply LOD settings</button>
-          <button type="button" id="sculpt-lod-view" aria-pressed="false">Show LOD colors</button>
-          <div id="sculpt-lod-status" role="status">Changing levels rebuilds the clipmap.</div>
-          <div id="sculpt-lod-stats"></div>
-        </div>
-      </details>
-      <div class="sculpt-hint">
-        <span><b>Drag</b> sculpt</span>
-        <span><b>Alt</b> invert brush</span>
-        <span><b>Shift-drag</b> orbit</span>
-        <span><b>Right-drag</b> pan</span>
-        <span><b>WASD</b> move</span>
-        <span><b>Scroll</b> zoom</span>
-      </div>
-
-      <!-- Mobile chrome (compact/touch viewports only, see sculpt.css). These
-           controls duplicate the panel above with their own IDs and are wired
-           to the same input state in Rust. -->
-      <div class="m-toolbar" role="group" aria-label="Sculpt tools">
-        <button id="sculpt-m-add" class="sculpt-op m-tool" type="button" title="Add clay" aria-label="Add" aria-pressed="true">
-          <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
-        </button>
-        <button id="sculpt-m-subtract" class="sculpt-op m-tool" type="button" title="Subtract clay" aria-label="Subtract" aria-pressed="false">
-          <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16"/></svg>
-        </button>
-        <button id="sculpt-m-grab" class="sculpt-op m-tool" type="button" title="Grab the surface" aria-label="Grab" aria-pressed="false">
-          <span class="sculpt-icon" aria-hidden="true">🤏</span>
-        </button>
-        <span class="m-toolbar-divider" aria-hidden="true"></span>
-        <button id="sculpt-m-undo" class="sculpt-op m-tool" type="button" title="Undo last edit" aria-label="Undo" disabled>
-          <span class="sculpt-icon" aria-hidden="true">↶</span>
-        </button>
-        <button id="sculpt-m-redo" class="sculpt-op m-tool" type="button" title="Redo last edit" aria-label="Redo" disabled>
-          <span class="sculpt-icon" aria-hidden="true">↷</span>
-        </button>
-      </div>
-
-      <label class="m-scene">
-        <span class="sculpt-label">Scene</span>
-        <select id="sculpt-m-scene" class="sculpt-select"></select>
-      </label>
-
-      <div class="m-foldouts" role="group" aria-label="Sculpt settings">
-        <button id="sculpt-m-fold-material" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-material">
-          <span id="sculpt-m-swatch" class="sculpt-swatch" aria-hidden="true"></span>
-          <span id="sculpt-m-subtitle" class="m-fold-label">Inherit surface</span>
-        </button>
-        <button id="sculpt-m-fold-size" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-size">
-          <span class="m-fold-icon" aria-hidden="true">🖌</span>
-          <span id="sculpt-m-size-label" class="m-fold-label">25 cm</span>
-        </button>
-        <button id="sculpt-m-fold-smooth" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-smooth">
-          <span class="m-fold-icon" aria-hidden="true">≈</span>
-          <span id="sculpt-m-smooth-label" class="m-fold-label">50%</span>
-        </button>
-        <button id="sculpt-m-fold-csg-strength" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-csg-strength">
-          <span class="m-fold-icon" aria-hidden="true">🪶</span>
-          <span id="sculpt-m-csg-strength-label" class="m-fold-label">50%</span>
-        </button>
-        <button id="sculpt-m-fold-strength" class="m-fold-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-strength">
-          <span class="m-fold-icon" aria-hidden="true">💪</span>
-          <span id="sculpt-m-strength-label" class="m-fold-label">100%</span>
-        </button>
-        <button id="sculpt-m-fold-symmetry" class="m-fold-button m-fold-icon-only symmetry-trigger" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-symmetry" aria-label="Symmetry off, settings" title="Symmetry off (M toggles)">
-          <svg class="symmetry-glyph" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M3 5v14h6zM21 5v14h-6z"/><path d="M12 3v3m0 3v3m0 3v3m0 3v1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-        </button>
-        <button id="sculpt-m-fold-more" class="m-fold-button m-fold-icon-only" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-more" aria-label="More settings">
-          <span class="m-fold-icon" aria-hidden="true">⋯</span>
-        </button>
-
-        <div id="sculpt-m-panel-material" class="m-panel">
-          <label class="sculpt-field sculpt-material-field">
-            <span class="sculpt-label">Material <span class="sculpt-note">for + Add dabs</span></span>
-            <select id="sculpt-m-material" class="sculpt-select">
-              <option value="0">Inherit surface</option>
-              <option value="1">Brushed metal</option>
-              <option value="2">Polished metal</option>
-              <option value="3">Copper</option>
-              <option value="4">Matte plastic</option>
-              <option value="5">Custom</option>
-            </select>
-          </label>
-          <label class="sculpt-color-field">
-            <span class="sculpt-label">Color</span>
-            <input id="sculpt-m-material-color" class="sculpt-color" type="color" value="#e4ddd0" aria-label="Custom material color" />
-          </label>
-          <label class="sculpt-range">
-            <span class="sculpt-label">Metal</span>
-            <input id="sculpt-m-material-metalness" type="range" min="0" max="100" step="1" value="0" />
-          </label>
-          <label class="sculpt-range">
-            <span class="sculpt-label">Rough</span>
-            <input id="sculpt-m-material-roughness" type="range" min="0" max="100" step="1" value="65" />
-          </label>
-        </div>
-
-        <div id="sculpt-m-panel-size" class="m-panel">
-          <label class="sculpt-range">
-            <span class="sculpt-label">Size</span>
-            <input id="sculpt-m-size" type="range" min="5" max="80" step="1" value="25" />
-          </label>
-        </div>
-
-        <div id="sculpt-m-panel-smooth" class="m-panel">
-          <label class="sculpt-range" data-csg-only>
-            <span class="sculpt-label">Smooth</span>
-            <input id="sculpt-m-smoothness" type="range" min="0" max="100" step="1" value="50" />
-          </label>
-        </div>
-
-        <div id="sculpt-m-panel-csg-strength" class="m-panel">
-          <label class="sculpt-range" data-csg-only>
-            <span class="sculpt-label">Strength</span>
-            <input id="sculpt-m-csg-strength" type="range" min="10" max="100" step="1" value="50" />
-          </label>
-        </div>
-
-        <div id="sculpt-m-panel-strength" class="m-panel">
-          <label class="sculpt-range" data-deformation-only>
-            <span class="sculpt-label">Strength</span>
-            <input id="sculpt-m-strength" type="range" min="10" max="100" step="1" value="100" />
-          </label>
-        </div>
-
-        <div id="sculpt-m-panel-symmetry" class="m-panel symmetry-settings" role="group" aria-label="Symmetry settings">
-          <div class="symmetry-row">
-            <button type="button" class="symmetry-toggle" id="sculpt-m-symmetry" aria-pressed="false" title="Toggle symmetry (M)">Symmetry</button>
-            <div class="symmetry-axes" role="group" aria-label="Reflection axes">
-              <button type="button" id="sculpt-m-symmetry-x" aria-pressed="true" title="Reflect across X">X</button>
-              <button type="button" id="sculpt-m-symmetry-y" aria-pressed="false" title="Reflect across Y">Y</button>
-              <button type="button" id="sculpt-m-symmetry-z" aria-pressed="false" title="Reflect across Z">Z</button>
-            </div>
+      <div class="sculpt-mobile">
+        <div class="sculpt-topbar">
+          <div class="sculpt-scene">
+            <span class="sculpt-brand"><span aria-hidden="true" class="sculpt-brand-mark"></span>SDF World</span>
+            <label class="sculpt-scene-field"><span class="sculpt-sr-only">Scene</span><select id="sculpt-m-scene" class="sculpt-select"></select></label>
           </div>
-          <div class="symmetry-options">
-            <span class="sculpt-label">Plane offsets (m)</span>
-            <div class="symmetry-offsets">
-              <label>X <input id="sculpt-m-symmetry-offset-x" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="X plane offset in metres" /></label>
-              <label>Y <input id="sculpt-m-symmetry-offset-y" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="Y plane offset in metres" /></label>
-              <label>Z <input id="sculpt-m-symmetry-offset-z" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="Z plane offset in metres" /></label>
+          <div class="sculpt-actions" role="group" aria-label="Edit history">
+            <button id="sculpt-m-undo" class="sculpt-history" type="button" title="Undo last edit (Z)" aria-label="Undo" disabled>
+              <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4 3 10l6 6M3 10h10a7 7 0 0 1 7 7v2"/></svg>
+              <span>Undo</span>
+            </button>
+            <button id="sculpt-m-redo" class="sculpt-history" type="button" title="Redo last edit (Shift+Z)" aria-label="Redo" disabled>
+              <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 4 6 6-6 6m6-6H11a7 7 0 0 0-7 7v2"/></svg>
+              <span>Redo</span>
+            </button>
+          </div>
+        </div>
+        <div class="sculpt-dock">
+          <div class="m-toolbar sculpt-tools" role="group" aria-label="Sculpt tools">
+            <button id="sculpt-m-add" class="sculpt-op" type="button" title="Add clay" aria-pressed="true">
+              <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>
+              <span>Add</span>
+            </button>
+            <button id="sculpt-m-subtract" class="sculpt-op" type="button" title="Subtract clay" aria-pressed="false">
+              <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16"/></svg>
+              <span>Subtract</span>
+            </button>
+            <button id="sculpt-m-grab" class="sculpt-op" type="button" title="Grab the surface" aria-pressed="false">
+              <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 13V5a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-5a1.5 1.5 0 0 1 3 0v6-3a1.5 1.5 0 0 1 3 0v6a8 8 0 0 1-15 4l-3-5a1.6 1.6 0 0 1 2.5-2l3.5 4"/></svg>
+              <span>Grab</span>
+            </button>
+            <button id="sculpt-m-fold-more" class="sculpt-op sculpt-more-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-more" aria-label="More settings" title="More settings">
+              <svg class="sculpt-glyph sculpt-more-glyph" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="12" cy="12" r="2.5"/><circle cx="19" cy="12" r="2.5"/></svg>
+            </button>
+          </div>
+          <div class="sculpt-settings" role="group" aria-label="Sculpt settings">
+            <div class="sculpt-control">
+              <button id="sculpt-m-fold-size" class="sculpt-setting" type="button" aria-label="Brush settings" title="Brush settings (drag to adjust size)" aria-expanded="false" aria-controls="sculpt-m-panel-brush">
+                <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6h6m4 0h10M2 12h13m4 0h3M2 18h3m4 0h13"/><circle cx="10" cy="6" r="2"/><circle cx="17" cy="12" r="2"/><circle cx="7" cy="18" r="2"/></svg>
+                <span class="sculpt-setting-label">Brush</span><svg class="sculpt-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="m2 4 4 4 4-4"/></svg>
+              </button>
+              <div id="sculpt-m-panel-brush" class="sculpt-popover" aria-label="Brush settings">
+                <div class="sculpt-popover-body">
+                  <h2 class="sculpt-popover-title">Brush</h2>
+                  <label class="sculpt-range">
+                    <span class="sculpt-label">Size</span>
+                    <input id="sculpt-m-size" type="range" min="5" max="80" step="1" value="25" />
+                    <output id="sculpt-m-size-label" for="sculpt-m-size">25 cm</output>
+                  </label>
+                  <label class="sculpt-range" data-csg-only>
+                    <span class="sculpt-label">Strength</span>
+                    <input id="sculpt-m-csg-strength" type="range" min="10" max="100" step="1" value="50" />
+                    <output id="sculpt-m-csg-strength-label" for="sculpt-m-csg-strength">50%</output>
+                  </label>
+                  <label class="sculpt-range" data-csg-only>
+                    <span class="sculpt-label">Smooth</span>
+                    <input id="sculpt-m-smoothness" type="range" min="0" max="100" step="1" value="50" />
+                    <output id="sculpt-m-smooth-label" for="sculpt-m-smoothness">50%</output>
+                  </label>
+                  <label class="sculpt-range" data-deformation-only>
+                    <span class="sculpt-label">Strength</span>
+                    <input id="sculpt-m-strength" type="range" min="10" max="100" step="1" value="100" />
+                    <output id="sculpt-m-strength-label" for="sculpt-m-strength">100%</output>
+                  </label>
+                </div>
+              </div>
             </div>
-            <div class="symmetry-row">
-              <label class="symmetry-guide"><input id="sculpt-m-symmetry-guides" type="checkbox" checked /> Show guides</label>
-              <button id="sculpt-m-symmetry-reset" type="button">Reset</button>
+            <div class="sculpt-control" data-csg-only data-add-only>
+              <button id="sculpt-m-fold-material" class="sculpt-setting" type="button" aria-label="Material settings" aria-describedby="sculpt-m-subtitle" title="Material settings" aria-expanded="false" aria-controls="sculpt-m-panel-material">
+                <span id="sculpt-m-swatch" class="sculpt-swatch" aria-hidden="true"></span><span class="sculpt-setting-label">Material</span><svg class="sculpt-chevron" viewBox="0 0 12 12" aria-hidden="true"><path d="m2 4 4 4 4-4"/></svg><span id="sculpt-m-subtitle" class="sculpt-sr-only">Inherit surface</span>
+              </button>
+              <div id="sculpt-m-panel-material" class="sculpt-popover" aria-label="Material settings">
+                <div class="sculpt-popover-body">
+                  <h2 class="sculpt-popover-title">Material</h2>
+                  <label class="sculpt-field sculpt-material-field" data-csg-only data-add-only>
+                    <span class="sculpt-label">Preset <span class="sculpt-note">for + Add dabs</span></span>
+                    <select id="sculpt-m-material" class="sculpt-select">
+                      <option value="0">Inherit surface</option>
+                      <option value="1">Brushed metal</option>
+                      <option value="2">Polished metal</option>
+                      <option value="3">Copper</option>
+                      <option value="4">Matte plastic</option>
+                      <option value="5">Custom</option>
+                    </select>
+                  </label>
+                  <label class="sculpt-color-field" data-csg-only data-add-only>
+                    <span class="sculpt-label">Color</span>
+                    <input id="sculpt-m-material-color" class="sculpt-color" type="color" value="#e4ddd0" aria-label="Custom material color" />
+                  </label>
+                  <label class="sculpt-range" data-csg-only data-add-only>
+                    <span class="sculpt-label">Metal</span>
+                    <input id="sculpt-m-material-metalness" type="range" min="0" max="100" step="1" value="0" />
+                  </label>
+                  <label class="sculpt-range" data-csg-only data-add-only>
+                    <span class="sculpt-label">Rough</span>
+                    <input id="sculpt-m-material-roughness" type="range" min="0" max="100" step="1" value="65" />
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div class="sculpt-control">
+              <button id="sculpt-m-fold-symmetry" class="sculpt-setting symmetry-trigger sculpt-icon-button" type="button" aria-expanded="false" aria-controls="sculpt-m-panel-symmetry" aria-label="Symmetry off, settings" title="Symmetry off (M toggles)">
+                <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v14l6-7zM21 5v14l-6-7zM12 2v3m0 3v3m0 3v3m0 3v2"/></svg>
+              </button>
+              <div id="sculpt-m-panel-symmetry" class="sculpt-popover symmetry-settings" role="group" aria-label="Symmetry settings">
+                <div class="sculpt-popover-body">
+                  <div class="sculpt-popover-heading">
+                    <h2 class="sculpt-popover-title">Symmetry</h2>
+                    <button class="sculpt-popover-close" type="button" aria-label="Close symmetry settings" title="Close symmetry settings">
+                      <svg class="sculpt-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+                    </button>
+                  </div>
+                  <div class="symmetry-row">
+                    <button type="button" class="symmetry-toggle" id="sculpt-m-symmetry" aria-pressed="false" title="Toggle symmetry (M)" aria-label="Enable symmetry"><span class="sculpt-toggle-knob" aria-hidden="true"></span></button>
+                    <div class="symmetry-axes" role="group" aria-label="Reflection axes">
+                      <button type="button" id="sculpt-m-symmetry-x" aria-pressed="true" title="Reflect across X">X</button>
+                      <button type="button" id="sculpt-m-symmetry-y" aria-pressed="false" title="Reflect across Y">Y</button>
+                      <button type="button" id="sculpt-m-symmetry-z" aria-pressed="false" title="Reflect across Z">Z</button>
+                    </div>
+                  </div>
+                  <div class="symmetry-options">
+                    <span class="sculpt-label">Plane offsets (m)</span>
+                    <div class="symmetry-offsets">
+                      <label>X <input id="sculpt-m-symmetry-offset-x" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="X plane offset in metres" /></label>
+                      <label>Y <input id="sculpt-m-symmetry-offset-y" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="Y plane offset in metres" /></label>
+                      <label>Z <input id="sculpt-m-symmetry-offset-z" type="number" step="0.01" value="0" min="-1000" max="1000" aria-label="Z plane offset in metres" /></label>
+                    </div>
+                    <div class="symmetry-row">
+                      <label class="symmetry-guide"><input id="sculpt-m-symmetry-guides" type="checkbox" checked /> Show guides</label>
+                      <button id="sculpt-m-symmetry-reset" class="symmetry-reset" type="button">Reset</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
-        <div id="sculpt-m-panel-more" class="m-panel">
+        <div class="sculpt-hint">
+          <svg class="sculpt-hint-icon" viewBox="0 0 24 28" aria-hidden="true"><path d="M7 16V5a1.7 1.7 0 0 1 3.4 0v9V3.5a1.7 1.7 0 0 1 3.4 0V14l.9-4.1a1.7 1.7 0 0 1 3.3.8l-.8 4.9 1.7-2.7a1.5 1.5 0 0 1 2.6 1.5l-2.5 7.4A7.3 7.3 0 0 1 5 23l-2.6-5a1.6 1.6 0 0 1 2.6-1.6L7 19"/></svg>
+          <span>Two fingers to orbit<span class="sculpt-hint-secondary">Pinch to zoom</span></span>
+        </div>
+      </div>
+      <div id="sculpt-m-panel-more" class="sculpt-popover sculpt-more" aria-label="More settings">
+        <div class="sculpt-popover-body">
+          <h2 class="sculpt-popover-title">More settings</h2>
           <label class="sculpt-field">
             <span class="sculpt-label">Output</span>
             <select id="sculpt-m-quality" class="sculpt-select"></select>
@@ -396,6 +404,13 @@
             <button id="sculpt-m-frame" type="button">Frame scene</button>
             <button id="sculpt-m-fullscreen" type="button">Fullscreen</button>
           </div>
+          <div class="desktop-gestures">
+            <span class="sculpt-label">Controls</span>
+            <div><b>Drag</b> sculpt</div>
+            <div><b>Shift-drag</b> orbit</div>
+            <div><b>Right-drag</b> pan</div>
+            <div><b>Scroll</b> zoom</div>
+          </div>
           <div class="m-gestures">
             <span class="sculpt-label">Gestures</span>
             <div><b>Drag</b> sculpt</div>
@@ -403,6 +418,47 @@
             <div><b>Pinch</b> zoom</div>
             <div><b>Three-finger drag</b> pan</div>
           </div>
+          <details class="sculpt-lod-panel" id="sculpt-lod-panel">
+            <summary>LOD streaming</summary>
+            <div class="sculpt-lod-controls">
+              <label class="sculpt-field">
+                <span class="sculpt-label">Baseline detail</span>
+                <select id="sculpt-lod-bias" class="sculpt-select">
+                  <option value="0">Original</option>
+                  <option value="1">+1 finer level (½ spacing)</option>
+                </select>
+              </label>
+              <label class="sculpt-field">
+                <span class="sculpt-label">Baseline load distance (m)</span>
+                <input id="sculpt-lod-bias-distance" class="sculpt-select" type="number" min="0" step="0.1" value="0" />
+              </label>
+              <label class="sculpt-field">
+                <span class="sculpt-label">Extra finest level</span>
+                <select id="sculpt-lod-extra" class="sculpt-select">
+                  <option value="off">Off</option>
+                  <option value="always">Always</option>
+                  <option value="idle">Only when idle</option>
+                </select>
+              </label>
+              <label class="sculpt-field">
+                <span class="sculpt-label">Extra load distance (m)</span>
+                <input id="sculpt-lod-extra-distance" class="sculpt-select" type="number" min="0" step="0.1" value="0" />
+              </label>
+              <p class="sculpt-lod-note">Camera-to-surface distance. 0 = unlimited.</p>
+              <label class="sculpt-field">
+                <span class="sculpt-label">Idle delay</span>
+                <select id="sculpt-lod-delay" class="sculpt-select">
+                  <option value="150">150 ms</option>
+                  <option value="400" selected>400 ms</option>
+                  <option value="1000">1 s</option>
+                </select>
+              </label>
+              <button type="button" id="sculpt-lod-apply">Apply LOD settings</button>
+              <button type="button" id="sculpt-lod-view" aria-pressed="false">Show LOD colors</button>
+              <div id="sculpt-lod-status" role="status">Changing levels rebuilds the clipmap.</div>
+              <div id="sculpt-lod-stats"></div>
+            </div>
+          </details>
         </div>
       </div>
     </section>
@@ -483,6 +539,7 @@
         });
       })();
     </script>
+    <script type="module" src="./sculpt_ui.js?v=2"></script>
     <script type="module">
       const overlay = document.getElementById('overlay');
       const overlayText = document.getElementById('overlay-text');

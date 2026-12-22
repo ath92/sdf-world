@@ -80,6 +80,41 @@ fn build_renderer(
 }
 
 #[test]
+fn gpu_axis_aligned_rays_on_brick_faces_hit_the_sphere() {
+    let ctx = context();
+    let scene = Node::sphere(1.0);
+    let list = EditList::from_node(&scene).unwrap();
+    let index = EditIndex::build(&list);
+    // Odd resolution puts both centerlines directly on the x=0 and y=0
+    // brick faces of the centered clipmap.
+    let size = 65;
+    let renderer = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::Ring,
+        1,
+        16.0,
+        Vec3::ZERO,
+        size,
+        size,
+    );
+    let camera = Camera::new(Vec3::Z * 4.0, Vec3::ZERO, Vec3::Y, 0.6);
+    renderer
+        .render(&camera, &settings(size, size), DebugView::Shaded)
+        .unwrap();
+    let frame = renderer.read_frame().unwrap();
+    let middle = (size / 2) as usize;
+    for i in middle - 15..=middle + 15 {
+        for (x, y) in [(middle, i), (i, middle)] {
+            let index = y * size as usize + x;
+            assert_eq!(frame.gbuffer.hit[index], 1, "missing surface at ({x}, {y})");
+        }
+    }
+}
+
+#[test]
 fn gpu_independent_sphere_actors_share_terrain_depth() {
     let ctx = context();
     // Keep the axis-aligned test ray off the terrain brick boundaries.

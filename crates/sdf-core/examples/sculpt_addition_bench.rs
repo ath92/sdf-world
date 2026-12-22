@@ -29,7 +29,8 @@ use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_cap
 use sdf_core::clipmap_stream::{ClipmapStream, PlanBudget, PlanTimings, StreamView};
 use sdf_core::edit::EditOp;
 use sdf_core::examples::{
-    SCULPT_FOCUS_BIAS, SCULPT_RADIUS, SCULPT_STREAM_BASE_EXTENT, SCULPT_STREAM_LEVELS,
+    SCULPT_FOCUS_BIAS, SCULPT_RADIUS, SCULPT_SCALE, SCULPT_STREAM_BASE_EXTENT,
+    SCULPT_STREAM_LEVELS,
 };
 use sdf_core::platform::{Clock, Instant, Platform};
 use sdf_core::revision::{EditSession, RevisionRef};
@@ -58,7 +59,8 @@ static BENCH: BenchPlatform = BenchPlatform;
 
 fn camera() -> Camera {
     Camera {
-        eye: Vec3::new(3.8, 2.2, 5.2),
+        // Off-axis view from the sculpt opening distance, scaled with the sphere.
+        eye: Vec3::new(3.8, 2.2, 5.2) * SCULPT_SCALE,
         target: Vec3::ZERO,
         up: Vec3::Y,
         fov_y: 57.0_f64.to_radians(),
