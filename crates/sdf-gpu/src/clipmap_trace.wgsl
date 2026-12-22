@@ -23,6 +23,7 @@ struct TraceParams {
     atlas_info: vec4<u32>,
     // 1 / Lipschitz scale factor, atlas normals, skip counter writes, record hit residency
     step_scale: vec4<f32>,
+    // xyz = world-space origin, w = first traversed clipmap level.
     focus: vec4<f32>,
     detail: vec4<f32>,
     // Latest brick publication, fade table offset and duration, moving level count.
@@ -786,7 +787,8 @@ fn trace_range_levels(
     var best = miss(0u);
     best.t = max_distance;
     var steps: u32 = 0u;
-    for (var level: u32 = 0u; level < level_count; level = level + 1u) {
+    let first_level = u32(params.focus.w);
+    for (var level = first_level; level < level_count; level = level + 1u) {
         let desc = levels[level];
         let bmin = desc.origin_extent.xyz;
         let bmax = bmin + vec3<f32>(desc.origin_extent.w);
@@ -806,7 +808,7 @@ fn trace_range_levels(
         var inner_enter = t_enter;
         var inner_exit = t_exit;
         var split = false;
-        if (level > 0u) {
+        if (level > first_level) {
             let finer = levels[level - 1u];
             let fmin = finer.origin_extent.xyz;
             let fmax = fmin + vec3<f32>(finer.origin_extent.w);
@@ -934,7 +936,7 @@ fn trace_with_floor(
         if (levels[level].cell.y > params.detail.y) { break; }
         fine_count++;
     }
-    if (fine_count == 0u) {
+    if (fine_count <= u32(params.focus.w)) {
         return trace_cached_pinned(ro, rd, lo, limit, counters);
     }
     let outer = levels[fine_count - 1u].origin_extent;
@@ -1599,7 +1601,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ((diagnostic_flags & 2u) != 0u && hit.hit
         && (!ENABLE_SPHERE_ACTORS || hit.level < ACTOR_LEVEL_BASE)
         && gid.x % 8u == 4u && gid.y % 8u == 4u) {
-        for (var level = 0u; level < min(2u, hit.level); level++) {
+        for (var level = u32(params.focus.w); level < min(2u, hit.level); level++) {
             let desc = levels[level];
             let cell = vec3<i32>(floor((hit.p - desc.origin_extent.xyz) / desc.cell.x));
             if (any(cell < vec3<i32>(0)) || any(cell >= vec3<i32>(64))) { continue; }

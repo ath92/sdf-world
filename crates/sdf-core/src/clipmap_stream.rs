@@ -1165,6 +1165,8 @@ pub struct ClipmapStream {
     /// the finest regional level. Deformation gestures set this so repeated
     /// previews leave L0 unresolved until release.
     hold_fine_regions: bool,
+    /// A distance gate disables and unloads this prefix of regional levels.
+    distance_held_levels: usize,
     edit_region_bounds: Option<Aabb>,
     camera_yielded_for_edit: bool,
     /// An edit deferred camera work; the next oversized combined request gives
@@ -1233,11 +1235,12 @@ impl ClipmapStream {
             let base = plan.slot_base[index];
             let mut count = 0usize;
             for (cell, &local) in level_plan.cells.iter().enumerate() {
-                if local == EMPTY_SLOT {
-                    continue;
+                if local >= UNRESOLVED_SLOT {
+                    cells[cell] = local;
+                } else {
+                    cells[cell] = base + local;
+                    count += 1;
                 }
-                cells[cell] = base + local;
-                count += 1;
             }
             levels.push(LevelState {
                 published_origin: origin_lattice(level),
@@ -1248,6 +1251,21 @@ impl ClipmapStream {
             });
         }
 
+        let missing_regions = levels
+            .iter()
+            .take(plan.clipmap.region_levels())
+            .map(|state| {
+                if state.published_cells.contains(&UNRESOLVED_SLOT) {
+                    missing_regions(&state.published_cells, state.published_origin, grid)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect::<Vec<_>>();
+        let next_region_level = missing_regions
+            .iter()
+            .rposition(|regions| !regions.is_empty())
+            .unwrap_or(0);
         Ok(Self {
             platform,
             published: plan.clipmap.clone(),
@@ -1276,9 +1294,9 @@ impl ClipmapStream {
             prefer_small_regional_recenters: false,
             latest_camera: false,
             camera_work_budget: false,
-            missing_regions: vec![Vec::new(); plan.clipmap.region_levels()],
+            missing_regions,
             prefer_regions: false,
-            next_region_level: 0,
+            next_region_level,
             prefer_outer_recenter: false,
             edit_headroom: 2048,
             combine_edit_limit: 4096,
@@ -1292,6 +1310,7 @@ impl ClipmapStream {
             progressive_edit_min_cells: None,
             progressive_deformation_min_cells: None,
             hold_fine_regions: false,
+            distance_held_levels: 0,
             edit_region_bounds: None,
             camera_yielded_for_edit: false,
             camera_deferred: false,
@@ -1417,7 +1436,7 @@ impl ClipmapStream {
     pub fn has_unresolved_regions_excluding_held(&self) -> bool {
         self.missing_regions
             .iter()
-            .skip(usize::from(self.hold_fine_regions))
+            .skip(self.held_region_levels())
             .any(|regions| !regions.is_empty())
     }
 
@@ -1814,10 +1833,12 @@ impl ClipmapStream {
     /// Whether this focus still needs a camera update, including after an
     /// edge-cap skip or while the outer origins of a split catch up.
     pub fn has_deferred_camera_work(&self, focus: Vec3) -> bool {
-        if self
-            .missing_regions
-            .iter()
-            .any(|regions| !regions.is_empty())
+        if self.needs_distance_unload()
+            || self
+                .missing_regions
+                .iter()
+                .skip(self.distance_held_levels)
+                .any(|regions| !regions.is_empty())
         {
             return true;
         }
@@ -1890,7 +1911,24 @@ impl ClipmapStream {
 
     /// Whether the finest regional level is currently held.
     pub fn holds_fine_regions(&self) -> bool {
-        self.hold_fine_regions
+        self.held_region_levels() > 0
+    }
+
+    /// Suspend a prefix of regional levels at a distance. Resident bricks are
+    /// retired by the next publication, and edits use the active parent maps.
+    pub fn set_distance_held_levels(&mut self, count: usize) {
+        self.distance_held_levels = count.min(self.region_levels());
+    }
+
+    fn held_region_levels(&self) -> usize {
+        self.distance_held_levels
+            .max(usize::from(self.hold_fine_regions))
+    }
+
+    fn needs_distance_unload(&self) -> bool {
+        self.levels[..self.distance_held_levels]
+            .iter()
+            .any(|level| level.published_count > 0)
     }
 
     /// Begin the oldest covered edit after a camera publication has freed
@@ -2008,7 +2046,7 @@ impl ClipmapStream {
         let delta = focus - current;
         let distance = delta.length();
         let threshold = if self.region_levels() > 0 {
-            self.recenter_threshold() * REGION_BRICKS as f64
+            self.published.levels()[self.distance_held_levels].brick_size() * REGION_BRICKS as f64
         } else {
             self.recenter_threshold()
         };
@@ -2074,6 +2112,7 @@ impl ClipmapStream {
             } else {
                 self.region_levels().min(2)
             };
+            let fine_levels = fine_levels.max(self.distance_held_levels + 1);
             let mixed = (fine_levels..near.config().levels as usize)
                 .find_map(|split| near.with_outer_levels(&self.published, split));
             return Some((mixed.unwrap_or(near), false));
@@ -2287,7 +2326,8 @@ impl ClipmapStream {
             .as_ref()
             .and_then(|update| update.regions.as_ref())
             .is_some_and(|batch| {
-                !self.published.levels()[batch.level].aabb().contains(focus)
+                batch.level < self.distance_held_levels
+                    || !self.published.levels()[batch.level].aabb().contains(focus)
                     || (!batch.edit_priority && !self.queued.is_empty())
                     || (batch.published_some
                         && (self
@@ -2295,6 +2335,7 @@ impl ClipmapStream {
                             .is_some()
                             || self.missing_regions[..batch.level]
                                 .iter()
+                                .skip(self.held_region_levels())
                                 .any(|regions| !regions.is_empty())))
             })
         {
@@ -2346,6 +2387,10 @@ impl ClipmapStream {
             camera.revision_number = self.revision_number();
             self.pending = Some(camera);
             return None;
+        }
+        // Publish an unload even when neither the camera nor the scene moved.
+        if self.needs_distance_unload() && self.queued.is_empty() {
+            return self.start_update(self.published.clone(), None, false);
         }
         if let Some(bounds) = self.edit_region_bounds {
             let fine_window = self.published.levels()[0].aabb();
@@ -2466,7 +2511,7 @@ impl ClipmapStream {
     }
 
     fn edit_regions(&self, bounds: Aabb) -> Option<Vec<CellBox>> {
-        if self.hold_fine_regions {
+        if self.holds_fine_regions() {
             return None;
         }
         let regions = self.missing_regions.first()?;
@@ -2502,13 +2547,13 @@ impl ClipmapStream {
     fn start_regions(&mut self, view: StreamView) -> Option<RecenterStats> {
         // Start with the coarsest level affected by the move. Then descend
         // toward L0 and cycle back to fill the remaining fallback regions.
-        let hold_fine = self.hold_fine_regions;
+        let held = self.held_region_levels();
         let mut candidates = (0..=self.next_region_level)
             .rev()
             .chain((self.next_region_level + 1..self.region_levels()).rev())
             .take(self.region_levels())
             .filter(|&index| !self.missing_regions[index].is_empty())
-            .filter(|&index| !hold_fine || index != 0);
+            .filter(|&index| index >= held);
         let first = candidates.next()?;
         let requested = |index: usize, region: &CellBox| {
             if self.front_region_requests.is_empty() {
@@ -2873,7 +2918,18 @@ impl ClipmapStream {
             let culls_inner = next.culls_inner(index);
             let finer_moved = culls_inner && deltas[index - 1] != [0, 0, 0];
 
-            if !moved && !finer_moved {
+            let distance_disabled = index < self.distance_held_levels;
+            let unload = distance_disabled
+                && (state.published_count > 0
+                    || (mutation
+                        .as_ref()
+                        .is_some_and(|mutation| mutation.scope != RevisionScope::Unchanged)
+                        && state
+                            .published_cells
+                            .iter()
+                            .any(|&slot| slot != UNRESOLVED_SLOT)));
+
+            if !moved && !finer_moved && !unload {
                 stats.reused += state.published_count as u64;
                 levels.push(PendingLevel {
                     origin,
@@ -2909,7 +2965,19 @@ impl ClipmapStream {
             } else {
                 EMPTY_SLOT
             };
-            let (mut cells, mut leaving) = remap_cells(&state.published_cells, delta, grid, absent);
+            let (mut cells, mut leaving) = if distance_disabled {
+                // Discard the whole disabled map. Its parent supplies the
+                // field until these cells are streamed against a later revision.
+                let leaving = state
+                    .published_cells
+                    .iter()
+                    .copied()
+                    .filter(|&slot| slot < UNRESOLVED_SLOT)
+                    .collect();
+                (vec![UNRESOLVED_SLOT; state.published_cells.len()], leaving)
+            } else {
+                remap_cells(&state.published_cells, delta, grid, absent)
+            };
             if let Some(unowned) = unowned.and_then(|bounds| clamp_box(bounds, grid)) {
                 for row in region_rows(unowned, grid) {
                     for slot in &mut cells[row] {
@@ -2922,7 +2990,11 @@ impl ClipmapStream {
             }
             debug_assert!(leaving.len() <= state.published_count);
             let mut reused = (state.published_count - leaving.len()) as u64;
-            if mutation.is_none() && partial_level && index < WORLD_PAGE_LEVELS {
+            if mutation.is_none()
+                && partial_level
+                && !distance_disabled
+                && index < WORLD_PAGE_LEVELS
+            {
                 if let Some(cache) = &self.world_pages {
                     let restored = cache.overlay(index, origin, grid, &mut cells);
                     stats.world_page_reuses += restored;
@@ -3205,7 +3277,7 @@ impl ClipmapStream {
             .collect();
         let mut dirty_total = 0u64;
 
-        for index in 0..levels.len() {
+        for index in self.distance_held_levels..levels.len() {
             let level = next
                 .level(index as u32)
                 .ok_or(ClipmapError::InvalidConfig("bad level index"))?;

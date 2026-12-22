@@ -393,6 +393,125 @@ fn regional_level_count_leaves_a_complete_fallback() {
 }
 
 #[test]
+fn distance_gated_levels_load_lazily_and_recover_edits_after_unloading() {
+    let scene = Node::sphere(1.0);
+    let config = ClipmapConfig {
+        base_extent: 4.0,
+        coverage: Coverage::RingRegions(2),
+        ..config(3)
+    };
+    let clipmap = Clipmap::new(config).unwrap();
+    let capacity = atlas_capacity(320);
+    let plan = ClipmapPlan::plan_with_deferred_levels(&scene, clipmap, capacity, 2).unwrap();
+    assert_eq!(plan.level_slots()[..2], [0, 0]);
+    let mut session = EditSession::new(scene).unwrap();
+    let initial = std::sync::Arc::new(sdf_core::SceneRevision::from_list(
+        0,
+        session.composed_list(),
+    ));
+    let mut stream = ClipmapStream::from_plan(&plan, capacity).unwrap();
+    stream.set_revision(initial.clone());
+    stream.seed_bounds().unwrap();
+    stream.set_distance_held_levels(2);
+    assert!(!stream.has_deferred_camera_work(Vec3::ZERO));
+    assert!(stream.maybe_recenter(Vec3::ZERO).is_none());
+    assert!(
+        stream
+            .published_cells(0)
+            .unwrap()
+            .iter()
+            .all(|&slot| slot == UNRESOLVED_SLOT)
+    );
+
+    // A stroke at a distance bakes only the original level.
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(0.7, 0.0, 0.0), Node::sphere(0.5)),
+    );
+    let revision = session.freeze();
+    assert!(stream.queue_revision(revision.clone()));
+    stream.maybe_recenter(Vec3::ZERO).unwrap();
+    let jobs = drain(
+        &mut stream,
+        &revision.scene,
+        &revision.list,
+        &revision.index,
+        8192,
+    );
+    assert!(!jobs.is_empty());
+    assert!(jobs.iter().all(|job| job.level == 2));
+    stream.publish().unwrap();
+    assert_eq!(stream.resident_count(0), 0);
+    assert_eq!(stream.resident_count(1), 0);
+
+    let settle = |stream: &mut ClipmapStream| {
+        for _ in 0..2000 {
+            if !stream.has_pending_update() && !stream.has_deferred_camera_work(Vec3::ZERO) {
+                return;
+            }
+            stream.update_camera(view(), Vec3::ZERO);
+            let jobs = stream
+                .plan_pending(
+                    &revision.scene,
+                    &revision.list,
+                    &revision.index,
+                    view(),
+                    8192,
+                )
+                .unwrap();
+            stream.acknowledge(&jobs).unwrap();
+            if stream.ready_to_publish() {
+                stream.publish().unwrap();
+            }
+            stream.tick();
+        }
+        panic!("distance gate did not settle");
+    };
+    stream.set_distance_held_levels(1);
+    settle(&mut stream);
+    assert_eq!(stream.resident_count(0), 0);
+    assert!(stream.resident_count(1) > 0);
+    stream.set_distance_held_levels(0);
+    settle(&mut stream);
+    let fresh = ClipmapPlan::plan(&revision.scene, stream.clipmap().clone(), capacity).unwrap();
+    for (level, expected) in fresh.levels.iter().enumerate() {
+        for (&actual, &expected) in stream
+            .published_cells(level)
+            .unwrap()
+            .iter()
+            .zip(&expected.cells)
+        {
+            assert_ne!(actual, UNRESOLVED_SLOT);
+            assert_eq!(actual == EMPTY_SLOT, expected == EMPTY_SLOT);
+        }
+    }
+    let resident = stream.atlas_in_use();
+    stream.set_distance_held_levels(2);
+    settle(&mut stream);
+    assert_eq!(stream.resident_count(0), 0);
+    assert_eq!(stream.resident_count(1), 0);
+    stream.tick();
+    stream.tick();
+    assert!(stream.atlas_in_use() < resident);
+    stream.validate_published().unwrap();
+
+    // Zooming out mid-refill cancels that fine-region batch without publishing
+    // its stale allocations or resuming held work.
+    stream.set_distance_held_levels(0);
+    stream.update_camera(view(), Vec3::ZERO).unwrap();
+    let jobs = stream
+        .plan_pending(&revision.scene, &revision.list, &revision.index, view(), 64)
+        .unwrap();
+    stream.acknowledge(&jobs).unwrap();
+    stream.set_distance_held_levels(2);
+    settle(&mut stream);
+    assert_eq!(stream.resident_count(0), 0);
+    assert_eq!(stream.resident_count(1), 0);
+    assert!(!stream.has_pending_update());
+    stream.validate_published().unwrap();
+}
+
+#[test]
 fn fixed_fallback_keeps_bricks_initially_hidden_by_a_moving_ring() {
     let scene = Node::sphere(3.0);
     let config = ClipmapConfig {

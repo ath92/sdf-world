@@ -323,6 +323,27 @@ impl Perf {
                 ("detailRemaining", step.detail_remaining as f64),
                 ("publishMs", step.publish_ms),
                 ("baked", step.baked as f64),
+                (
+                    "bakeRefs",
+                    step.bake_levels
+                        .iter()
+                        .map(|l| l.active_refs)
+                        .sum::<usize>() as f64,
+                ),
+                (
+                    "reusedRefs",
+                    step.bake_levels
+                        .iter()
+                        .map(|l| l.reused_refs)
+                        .sum::<usize>() as f64,
+                ),
+                (
+                    "partialBricks",
+                    step.bake_levels
+                        .iter()
+                        .map(|l| l.partial_bricks)
+                        .sum::<usize>() as f64,
+                ),
                 ("pending", step.pending as f64),
                 ("atlasInUse", step.atlas_in_use as f64),
                 ("cameraPending", f64::from(step.camera_pending)),

@@ -20,6 +20,7 @@ mod dab;
 mod edit_worker;
 mod gpu;
 mod input;
+mod lod;
 mod mesh_csg;
 mod perf;
 mod preview_pacing;
@@ -38,6 +39,7 @@ use camera::OrbitCamera;
 use edit_worker::BrowserEditWorker;
 use gpu::{Gpu, StreamFence};
 use input::{Input, SculptEvent};
+use lod::ExtraLod;
 use perf::Perf;
 use preview_pacing::{EDIT_PLAN_MS, FRAME_DELAY_MS, PreviewPacing};
 use scenes::SceneId;
@@ -46,8 +48,8 @@ use sdf_core::deform::{DEFORM_SPACING, MAX_GRAB_FRACTION, MAX_PINCH_STRENGTH};
 use sdf_core::examples::{
     CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME,
     CAKE_WORLD_STREAM_BASE_EXTENT, CAKE_WORLD_STREAM_LEVELS, SCULPT_EXAMPLE_SCALE,
-    SCULPT_FOCUS_BIAS, SCULPT_STREAM_BASE_EXTENT, SCULPT_STREAM_LEVELS, example_materials,
-    example_pose, example_walk_pose, three_uprights,
+    SCULPT_STREAM_BASE_EXTENT, SCULPT_STREAM_LEVELS, example_materials, example_pose,
+    example_walk_pose, three_uprights,
 };
 use sdf_core::player::{CutPipe, PlayerPhysics};
 use sdf_core::revision::{DeformationState, EditSession};
@@ -262,7 +264,7 @@ pub async fn start(edit_worker_url: Option<String>) -> Result<(), JsValue> {
         app.player = walking.then(PlayerPhysics::default);
         // Compact sculpt framing (first build and scene switches) happens
         // inside rebuild(), where the new scene's bounds are known.
-        if let Err(error) = app.rebuild() {
+        if let Err(error) = app.rebuild(false) {
             app.fail(&error);
             return Ok(());
         }
@@ -654,6 +656,15 @@ struct App {
     sculpt_deformation: Option<ActiveDeformation>,
     sculpt_volume_enabled: bool,
     adaptive_sculpt_edits: bool,
+    sculpt_edit_min_cells: Option<usize>,
+    lod: lod::Settings,
+    pending_lod: Option<lod::Settings>,
+    lod_last_activity: Instant,
+    lod_hold: bool,
+    lod_distance_hold: u32,
+    lod_surface_distance: Option<f64>,
+    deformation_hold: bool,
+    lod_focus_picker: SculptPicker,
     sculpt_volume: Option<SculptVolumePreview>,
     sculpt_volume_sequence: u64,
     /// Drop pointer samples while a deformation preview is in flight and,
@@ -740,6 +751,8 @@ impl App {
         hud.shadows.set_checked(shadows);
         hud.sculpt_m_shadows.set_checked(shadows);
 
+        let lod = lod::Settings::from_query();
+        hud.lod.sync(lod);
         wire_controls(&hud, &input);
 
         let now = Instant::now();
@@ -831,6 +844,15 @@ impl App {
             orbit_pivot: None,
             sculpt_deformation: None,
             adaptive_sculpt_edits: false,
+            sculpt_edit_min_cells: None,
+            lod,
+            pending_lod: None,
+            lod_last_activity: now,
+            lod_hold: false,
+            lod_distance_hold: 0,
+            lod_surface_distance: None,
+            deformation_hold: false,
+            lod_focus_picker: SculptPicker::default(),
             sculpt_volume_enabled: input::query_param("sculpt_preview").as_deref()
                 != Some("adaptive"),
             sculpt_volume: None,
@@ -954,6 +976,8 @@ impl App {
                 }
             }
             if self.pending_scene.is_some() || self.pending_quality.is_some() {
+                self.pending_lod = None;
+                self.hud.lod.sync(self.lod);
                 let label = self.pending_scene.unwrap_or(self.scene).label();
                 self.hud.set_overlay(
                     true,
@@ -969,6 +993,10 @@ impl App {
         if self.defer > 0 {
             self.defer -= 1;
             if self.defer == 0 {
+                if let Some(settings) = self.pending_lod.take() {
+                    self.rebuild_lod(settings, now);
+                    return true;
+                }
                 self.hud.set_overlay(
                     true,
                     &format!(
@@ -976,13 +1004,26 @@ impl App {
                         self.pending_scene.unwrap_or(self.scene).label()
                     ),
                 );
-                if let Err(error) = self.rebuild() {
+                if let Err(error) = self.rebuild(false) {
                     self.fail(&error);
                     return false;
                 }
             }
             return true;
         }
+
+        if let Some(settings) = frame.lod_request {
+            self.pending_lod = Some(settings);
+        }
+        // Set the hold before admitting any brush revisions in this frame.
+        let sculpt_input = frame.brush_held.is_some()
+            || !frame.sculpt_events.is_empty()
+            || frame.undo
+            || frame.redo;
+        if !sculpt_input && self.pending_lod.is_some() && self.apply_lod_request(now) {
+            return true;
+        }
+        self.update_idle_lod(now, sculpt_input);
 
         if let Some(index) = frame.edit_mode_request {
             if let Some(tool) = EditTool::from_index(index as usize) {
@@ -1319,6 +1360,14 @@ impl App {
             }
             moved = true;
         }
+        if frame.lod_level_toggle {
+            self.debug = if self.debug == DebugView::Level {
+                DebugView::Shaded
+            } else {
+                DebugView::Level
+            };
+            self.status = format!("debug view: {}", self.debug.label());
+        }
         if frame.cycle_debug {
             let views = DebugView::ALL;
             let index = views
@@ -1328,6 +1377,18 @@ impl App {
             self.debug = views[(index + 1) % views.len()];
             self.status = format!("debug view: {}", self.debug.label());
         }
+        let sculpt_busy = self.sculpt_stroke
+            || self.sculpt_deformation.is_some()
+            || !self.sculpt_events.is_empty()
+            || !self.sculpt_history_actions.is_empty()
+            || self
+                .renderer
+                .as_ref()
+                .and_then(ClipmapRenderer::stream)
+                .is_some_and(|stream| {
+                    stream.pending_revision().is_some() || stream.queued_revisions() > 0
+                });
+        self.update_idle_lod(now, moved || sculpt_input || sculpt_busy);
         // Drain pending work even after camera motion stops.
         let stream_working = self
             .renderer
@@ -1341,6 +1402,138 @@ impl App {
         let presented = self.present_scene(frame_started, output);
         self.update_sculpt_cursor();
         presented
+    }
+
+    /// Rebuild only once authored work has been published, so the new stream can
+    /// adopt the same revision and keep the handle-based undo/redo history.
+    fn apply_lod_request(&mut self, now: Instant) -> bool {
+        let requested = self.pending_lod.expect("checked request");
+        if !self.is_sculpt() || !self.streaming {
+            self.pending_lod = None;
+            self.hud
+                .lod
+                .status
+                .set_inner_text("LOD experiments require a streaming sculpt scene.");
+            self.hud.lod.sync(self.lod);
+            return false;
+        }
+        if self.lod.same_layout(requested) {
+            self.pending_lod = None;
+            self.lod = requested;
+            self.hud.lod.sync(requested);
+            self.lod_last_activity = now;
+            self.update_idle_lod(now, false);
+            self.hud.lod.status.set_inner_text("Settings applied.");
+            return false;
+        }
+        let editing = self.sculpt_stroke
+            || self.sculpt_deformation.is_some()
+            || self.sculpt_volume.is_some()
+            || !self.sculpt_events.is_empty()
+            || !self.sculpt_history_actions.is_empty()
+            || !self.pending_stamps.is_empty()
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.failed_reason().is_some())
+            || self
+                .renderer
+                .as_ref()
+                .and_then(ClipmapRenderer::stream)
+                .is_some_and(|stream| {
+                    stream.pending_revision().is_some() || stream.queued_revisions() > 0
+                });
+        if editing {
+            self.hud
+                .lod
+                .status
+                .set_inner_text("Waiting for the current edit to finish…");
+            return false;
+        }
+        self.hud.lod.status.set_inner_text("Rebuilding clipmap…");
+        self.hud.set_overlay(true, "Rebuilding sculpt LOD levels…");
+        self.defer = 1;
+        true
+    }
+
+    fn rebuild_lod(&mut self, requested: lod::Settings, now: Instant) {
+        let previous = self.lod;
+        self.lod = requested;
+        match self.rebuild(true) {
+            Ok(()) => {
+                self.hud.lod.sync(requested);
+                self.hud
+                    .lod
+                    .status
+                    .set_inner_text("Settings applied. Undo history retained.");
+            }
+            Err(error) => {
+                self.lod = previous;
+                self.hud.lod.sync(previous);
+                self.hud
+                    .lod
+                    .status
+                    .set_inner_text(&format!("LOD rebuild failed: {error}"));
+                self.update_idle_lod(now, false);
+                self.hud.set_overlay(false, "");
+            }
+        }
+    }
+
+    fn update_idle_lod(&mut self, now: Instant, active: bool) {
+        if active {
+            self.lod_last_activity = now;
+        }
+        let streaming_sculpt = self.is_sculpt() && self.streaming;
+        let experimental = streaming_sculpt && self.lod.extra_levels() > 0;
+        let hold = experimental
+            && self.lod.extra == ExtraLod::Idle
+            && now.saturating_duration_since(self.lod_last_activity) < self.lod.idle_delay;
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let distance_hold = if streaming_sculpt {
+            let ray = Ray::new(self.camera.eye(), self.camera.forward());
+            let hit = renderer
+                .published_revision()
+                .and_then(|revision| self.lod_focus_picker.trace(revision, ray));
+            self.lod_surface_distance = hit.map(|(distance, _)| distance);
+            let base_extent = if self.scene.is_sculpt_example() {
+                SCULPT_EXAMPLE_STREAM_BASE_EXTENT
+            } else {
+                SCULPT_STREAM_BASE_EXTENT
+            };
+            let focus =
+                self.camera
+                    .sculpt_focus(base_extent, self.lod_surface_distance, experimental);
+            renderer.set_stream_focus(Some(focus));
+            // A published edit can move the ray hit with a stationary camera.
+            // Wake the stream if the new focus needs a recenter.
+            if !self.lod_focus_picker.reused
+                && renderer
+                    .stream()
+                    .is_some_and(|stream| stream.has_deferred_camera_work(focus))
+            {
+                self.camera_work_pending = true;
+            }
+            self.lod
+                .distance_held_levels(self.lod_surface_distance, self.lod_distance_hold)
+        } else {
+            self.lod_surface_distance = None;
+            0
+        };
+        if hold == self.lod_hold && distance_hold == self.lod_distance_hold {
+            return;
+        }
+        self.lod_hold = hold;
+        self.lod_distance_hold = distance_hold;
+        renderer.set_skip_finest_levels(distance_hold.max(u32::from(hold)));
+        if let Some(stream) = renderer.stream_mut() {
+            stream.set_distance_held_levels(distance_hold as usize);
+            stream.set_hold_fine_regions(hold || self.deformation_hold);
+        }
+        // Schedule an unload or resume admission even with a stationary camera.
+        self.camera_work_pending = true;
     }
 
     /// Return to the ordinary viewer timer when the drag pauses.
@@ -1603,9 +1796,15 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        if self.adaptive_sculpt_edits {
-            let minimum = preview_pacing::sculpt_edit_min_cells(sculpt_edits);
-            renderer.set_progressive_edit_min_cells(Some(minimum));
+        if self.streaming && self.scene.is_sculpt() {
+            let minimum = if self.lod_hold {
+                Some(1)
+            } else if self.adaptive_sculpt_edits {
+                Some(preview_pacing::sculpt_edit_min_cells(sculpt_edits))
+            } else {
+                self.sculpt_edit_min_cells
+            };
+            renderer.set_progressive_edit_min_cells(minimum);
         }
         let started = Instant::now();
         if let (Some(worker), Some(stream)) = (&mut self.edit_worker, renderer.stream_mut()) {
@@ -2118,8 +2317,9 @@ impl App {
     }
 
     fn set_fine_region_hold(&mut self, hold: bool) {
+        self.deformation_hold = hold;
         if let Some(stream) = self.renderer.as_mut().and_then(ClipmapRenderer::stream_mut) {
-            stream.set_hold_fine_regions(hold);
+            stream.set_hold_fine_regions(hold || self.lod_hold);
         }
     }
 
@@ -3482,7 +3682,20 @@ impl App {
         };
     }
 
-    fn rebuild(&mut self) -> Result<(), String> {
+    fn rebuild(&mut self, preserve_history: bool) -> Result<(), String> {
+        let preserved_revision = if preserve_history {
+            let revision = self
+                .renderer
+                .as_ref()
+                .and_then(ClipmapRenderer::published_revision_ref)
+                .ok_or("missing sculpt revision for LOD rebuild")?;
+            if self.session.as_ref().map(EditSession::number) != Some(revision.number) {
+                return Err("sculpt session has unpublished edits".into());
+            }
+            Some(revision)
+        } else {
+            None
+        };
         let perf_start = self.perf.as_ref().map(Perf::now);
         self.input.borrow_mut().cancel_pointer();
         self.next_spray = None;
@@ -3496,8 +3709,10 @@ impl App {
         self.sculpt_events.clear();
         self.sculpt_history_actions.clear();
         self.input.borrow_mut().clear_sculpt_events();
-        self.sculpt_strokes.clear();
-        self.sculpt_redo.clear();
+        if !preserve_history {
+            self.sculpt_strokes.clear();
+            self.sculpt_redo.clear();
+        }
         self.last_brush_miss = None;
         let started = Instant::now();
         let scene = self.pending_scene.take().unwrap_or(self.scene);
@@ -3518,7 +3733,10 @@ impl App {
         // Keeping the same scene while changing the output size must not throw
         // away authored edits: rebuild from the composed list. Undo history is
         // dropped because the new renderer's revision 0 is the composed base.
-        if !scene_changed {
+        if let Some(revision) = &preserved_revision {
+            loaded.node = revision.scene.clone();
+            loaded.list = revision.list.clone();
+        } else if !scene_changed {
             if let Some(composed) = self.composed_edits() {
                 loaded.node = composed.to_node();
                 loaded.list = composed;
@@ -3560,23 +3778,44 @@ impl App {
         } else {
             self.camera.eye()
         };
-        // The sculpt workspace is a bounded object: bias the fine clipmap
-        // levels toward the surface in front of the camera so brush detail is
-        // sampled near the tool, not around the eye.
+        // Focus the sculpt clipmap toward the visible surface, capped at its
+        // depth so a close camera cannot push the finest window behind it.
         let sculpt_base_extent = if scene.is_sculpt_example() {
             SCULPT_EXAMPLE_STREAM_BASE_EXTENT
         } else {
             SCULPT_STREAM_BASE_EXTENT
         };
-        let sculpt_focus = sculpt.then(|| {
-            let (eye, target) = if scene_changed {
-                pose.map_or((self.camera.eye(), self.camera.target), |pose| {
-                    (pose.eye, pose.target)
-                })
+        let extra_levels = if sculpt && streaming {
+            self.lod.extra_levels()
+        } else {
+            0
+        };
+        let mut initial_surface_distance = None;
+        let sculpt_focus = (sculpt && streaming).then(|| {
+            let camera = if scene_changed {
+                let mut camera = OrbitCamera::default();
+                if let Some(pose) = pose {
+                    camera.look_from(pose.eye, pose.target);
+                } else {
+                    camera.frame(bounds);
+                }
+                if self.pose_name.is_none() && self.input.borrow().compact_controls() {
+                    camera.frame(bounds);
+                    camera.target.x = 0.0;
+                }
+                camera
             } else {
-                (self.camera.eye(), self.camera.target)
+                self.camera
             };
-            eye + (target - eye).normalize_or_zero() * (sculpt_base_extent * SCULPT_FOCUS_BIAS)
+            let hit = loaded
+                .node
+                .trace_deformed(&Ray::new(camera.eye(), camera.forward()));
+            initial_surface_distance = hit.map(|(distance, _)| distance);
+            camera.sculpt_focus(
+                sculpt_base_extent,
+                initial_surface_distance,
+                extra_levels > 0,
+            )
         });
         let (clipmap_config, focus) = match &world {
             Some(world) => (
@@ -3606,9 +3845,9 @@ impl App {
             ),
             None if sculpt && streaming => (
                 ClipmapConfig {
-                    base_extent: sculpt_base_extent,
-                    levels: SCULPT_STREAM_LEVELS,
-                    coverage: Coverage::RingRegions(1),
+                    base_extent: sculpt_base_extent / 2f64.powi(extra_levels as i32),
+                    levels: SCULPT_STREAM_LEVELS + extra_levels,
+                    coverage: Coverage::RingRegions(self.lod.region_levels()),
                     ..ClipmapConfig::default()
                 },
                 sculpt_focus.unwrap_or_else(|| bounds.center()),
@@ -3635,6 +3874,9 @@ impl App {
             fixture.atlas_side()
         } else if world.is_some() {
             WORLD_ATLAS_SIDE
+        } else if extra_levels > 0 {
+            // Reserve room for the added window and copy-on-write edits.
+            384
         } else if scene.is_sculpt_example() {
             SCULPT_EXAMPLE_ATLAS_SIDE
         } else if sculpt {
@@ -3648,6 +3890,12 @@ impl App {
         let capacity = atlas_capacity(atlas_side);
 
         let plan_started = Instant::now();
+        let deferred_levels = if extra_levels > 0 {
+            self.lod
+                .distance_held_levels(initial_surface_distance, extra_levels) as usize
+        } else {
+            0
+        };
         let mut levels = clipmap_config.levels;
         let plan = loop {
             let config = ClipmapConfig {
@@ -3656,9 +3904,14 @@ impl App {
             };
             let clipmap =
                 Clipmap::around(config, focus).map_err(|error| format!("clipmap: {error}"))?;
-            match ClipmapPlan::plan(&loaded.node, clipmap, capacity) {
+            match ClipmapPlan::plan_with_deferred_levels(
+                &loaded.node,
+                clipmap,
+                capacity,
+                deferred_levels,
+            ) {
                 Ok(plan) => break plan,
-                Err(_) if levels > 1 => levels -= 1,
+                Err(_) if levels > 1 && extra_levels == 0 => levels -= 1,
                 Err(error) => return Err(format!("clipmap plan: {error}")),
             }
         };
@@ -3720,16 +3973,24 @@ impl App {
         if !materials.is_empty() {
             renderer.set_materials(materials)?;
         }
+        if let Some(revision) = preserved_revision {
+            renderer.adopt_built_revision(revision)?;
+        }
         renderer.set_shadows(self.shadows);
         self.adaptive_sculpt_edits = false;
+        self.sculpt_edit_min_cells = None;
         if sculpt {
-            renderer.set_focus_bias(SCULPT_FOCUS_BIAS);
+            renderer.set_stream_focus(sculpt_focus);
             renderer.set_studio_background(true);
+            if input::query_param("perf_incremental").as_deref() != Some("0") {
+                renderer.enable_incremental_baking();
+            }
             if input::query_param("perf_progressive").as_deref() != Some("0") {
                 let edit_override = input::query_param("perf_progressive_cells")
                     .and_then(|value| value.parse::<usize>().ok())
                     .filter(|cells| *cells > 0);
                 self.adaptive_sculpt_edits = edit_override.is_none();
+                self.sculpt_edit_min_cells = edit_override;
                 let deformation_override = input::query_param("perf_progressive_deformation_cells")
                     .and_then(|value| value.parse::<usize>().ok())
                     .filter(|cells| *cells > 0)
@@ -3751,7 +4012,9 @@ impl App {
                 .as_ref()
                 .map_or(CAMERA_PLAN_MS, |perf| perf.camera_plan_ms),
         ));
+        renderer.set_skip_finest_levels(deferred_levels as u32);
         if let Some(stream) = renderer.stream_mut() {
+            stream.set_distance_held_levels(deferred_levels);
             stream.set_prefer_small_regional_recenters(stream.clipmap().region_levels() > 1);
             stream.set_prioritize_edit_regions(
                 input::query_param("perf_brush_region_priority").as_deref() != Some("0"),
@@ -3768,14 +4031,16 @@ impl App {
         // its authored base. Static compact builds have no live edit path.
         let previous_edits = self.edit_count();
         self.pending_stamps.clear();
-        self.session = if streaming {
-            Some(EditSession::from_edit_list(loaded.list.clone()))
-        } else {
-            if self.edit_tool != EditTool::CutPipe {
-                self.edit_tool = EditTool::Off;
-            }
-            None
-        };
+        if !preserve_history {
+            self.session = if streaming {
+                Some(EditSession::from_edit_list(loaded.list.clone()))
+            } else {
+                if self.edit_tool != EditTool::CutPipe {
+                    self.edit_tool = EditTool::Off;
+                }
+                None
+            };
+        }
         if !sculpt {
             if self.edit_tool.is_deformation() {
                 self.edit_tool = EditTool::SmoothCut;
@@ -3799,11 +4064,13 @@ impl App {
             .set_brush_enabled(!matches!(self.edit_tool, EditTool::Off | EditTool::CutPipe));
         // Rebuilding from the composed list keeps the geometry but folds the
         // authored suffix into the new base, so undo history cannot span it.
-        self.baked_edits = if scene_changed {
-            0
-        } else {
-            self.baked_edits + previous_edits
-        };
+        if !preserve_history {
+            self.baked_edits = if scene_changed {
+                0
+            } else {
+                self.baked_edits + previous_edits
+            };
+        }
 
         let stats = renderer.stats();
         let normal_label = if stats.normals == self.normals {
@@ -3837,7 +4104,7 @@ impl App {
         self.renderer = Some(renderer);
         self.scene_field = Some(loaded.node);
         self.streaming = streaming;
-        self.camera_work_pending = false;
+        self.camera_work_pending = extra_levels > 0;
         self.edit_worker = None;
         if let Some(worker_url) = self.edit_worker_url.as_deref().filter(|_| streaming) {
             let edit_workers = input::query_param("perf_edit_workers")
@@ -3934,7 +4201,13 @@ impl App {
             }
             self.pose_name = None;
         }
-        self.home = self.camera;
+        if !preserve_history {
+            self.home = self.camera;
+        }
+        self.lod_focus_picker = SculptPicker::default();
+        self.lod_hold = false;
+        self.lod_distance_hold = deferred_levels as u32;
+        self.update_idle_lod(Instant::now(), true);
         if let Some(demo) = &mut self.actors {
             demo.reset(Instant::now());
         }
@@ -3985,6 +4258,46 @@ impl App {
     }
 
     fn update_hud(&self) {
+        self.hud.lod.set_level_view(self.debug == DebugView::Level);
+        if let Some(stream) = self
+            .renderer
+            .as_ref()
+            .and_then(ClipmapRenderer::stream)
+            .filter(|_| self.is_sculpt())
+        {
+            let first = self.lod_distance_hold.max(u32::from(self.lod_hold));
+            if let Some(level) = stream.clipmap().level(first) {
+                let quality = if self.lod_distance_hold > 0 {
+                    "Distance gated"
+                } else if self.lod_hold {
+                    "Interactive"
+                } else {
+                    "Full detail"
+                };
+                let refill = if stream.has_unresolved_regions_excluding_held() {
+                    " · refining…"
+                } else {
+                    ""
+                };
+                let distance = self
+                    .lod_surface_distance
+                    .map_or_else(|| "—".into(), |distance| format!("{distance:.2} m"));
+                let residents = (0..stream.level_count())
+                    .map(|index| format!("L{index}: {}", stream.resident_count(index)))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                self.hud.lod.stats.set_inner_text(&format!(
+                    "{quality}{refill} · L{first}–L{}\nSurface distance {distance}\nFinest active spacing {:.2} mm\n{} / {} atlas bricks ({:.0}%)\n{residents}\n{:.0} fps · {:.1} ms stream",
+                    stream.level_count() - 1,
+                    level.brick_size() * 1000.0 / 7.0,
+                    stream.atlas_in_use(), stream.atlas_capacity(),
+                    100.0 * stream.atlas_in_use() as f64 / stream.atlas_capacity() as f64,
+                    1000.0 / self.frame_ms.max(0.1), self.stream_ms,
+                ));
+            }
+        } else {
+            self.hud.lod.stats.set_inner_text("Streaming disabled");
+        }
         let (width, height) = self.last_output.size;
         let edits = self.total_edits();
         let noun = if edits == 1 { "edit" } else { "edits" };
@@ -4251,6 +4564,7 @@ fn populate_quality_select(document: &Document, select: &HtmlSelectElement) -> R
 }
 
 fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
+    hud.lod.wire(input);
     hud.symmetry.wire(input);
     hud.symmetry_mobile.wire(input);
     wire_material_editor(&hud.material_editor, input);
@@ -4760,6 +5074,7 @@ impl MaterialEditorControls {
 }
 
 struct Hud {
+    lod: lod::Controls,
     symmetry: symmetry::Controls,
     symmetry_mobile: symmetry::Controls,
     symmetry_overlay: symmetry::Overlay,
@@ -4851,6 +5166,7 @@ struct Hud {
 impl Hud {
     fn new(document: &Document) -> Result<Self, JsValue> {
         Ok(Self {
+            lod: lod::Controls::new(document)?,
             symmetry: symmetry::Controls::new(document, "sculpt")?,
             symmetry_mobile: symmetry::Controls::new(document, "sculpt-m")?,
             symmetry_overlay: symmetry::Overlay::new(document)?,

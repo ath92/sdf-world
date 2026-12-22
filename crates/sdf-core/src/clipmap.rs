@@ -27,6 +27,7 @@ use crate::atlas::slots_for_atlas_side;
 use crate::brickmap::{
     BRICK_GRID, BrickPlan, BrickmapDomain, BrickmapError, CellPlanner, EMPTY_SLOT,
 };
+use crate::clipmap_stream::UNRESOLVED_SLOT;
 use crate::math::{Aabb, Vec3};
 use crate::scene::Node;
 
@@ -729,9 +730,25 @@ impl ClipmapPlan {
     /// atlas side). Exceeding it is an error, never a silent drop.
     pub fn plan(
         scene: &Node,
-        mut clipmap: Clipmap,
+        clipmap: Clipmap,
         atlas_capacity: usize,
     ) -> Result<Self, ClipmapError> {
+        Self::plan_with_deferred_levels(scene, clipmap, atlas_capacity, 0)
+    }
+
+    /// Plan only the initially active levels. Deferred regional levels start
+    /// unresolved and can be populated by the stream when higher detail is needed.
+    pub fn plan_with_deferred_levels(
+        scene: &Node,
+        mut clipmap: Clipmap,
+        atlas_capacity: usize,
+        deferred_levels: usize,
+    ) -> Result<Self, ClipmapError> {
+        if deferred_levels > clipmap.region_levels() {
+            return Err(ClipmapError::InvalidConfig(
+                "deferred levels require regional fallback coverage",
+            ));
+        }
         if clipmap.world_fallback().is_some()
             || matches!(clipmap.coverage(), Coverage::RingRegions(count) if count >= clipmap.config.levels)
         {
@@ -752,8 +769,18 @@ impl ClipmapPlan {
 
         for (index, level) in clipmap.levels.iter().enumerate() {
             let domain = level.domain()?;
-            planner.reseat(domain)?;
-            let plan = planner.plan_all()?;
+            let plan = if index < deferred_levels {
+                BrickPlan {
+                    domain,
+                    cells: vec![UNRESOLVED_SLOT; domain.capacity()],
+                    brick_cells: Vec::new(),
+                    candidate_count: 0,
+                    tape_budget_exceeded: false,
+                }
+            } else {
+                planner.reseat(domain)?;
+                planner.plan_all()?
+            };
             let plan = if clipmap.culls_inner(index) {
                 let inner = clipmap.levels[index - 1].aabb();
                 restrict_to_shell(plan, &inner)

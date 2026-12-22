@@ -30,7 +30,7 @@ struct BrickMeta {
 };
 
 @group(0) @binding(0) var<uniform> params: BakeParams;
-@group(0) @binding(3) var<storage, read> brick_cells: array<u32>;
+@group(0) @binding(3) var<storage, read_write> brick_cells: array<u32>;
 @group(0) @binding(4) var<storage, read_write> brick_meta: array<BrickMeta>;
 @group(0) @binding(5) var<storage, read_write> atlas: array<u32>;
 // Optional per-corner normals, written alongside the R8 field. RGB is the
@@ -94,23 +94,41 @@ fn fold_stencil(current: f32, incoming: f32, acc: f32, d: f32, op: u32, k: f32) 
     return mix(current, incoming, weight);
 }
 
+// A mapped sphere record packs k, center.xyz, radius. Keep the tape's
+// arithmetic order so exact samples survive a change of representation.
+fn mapped_distance(point: vec3<f32>, info: PrunedTapeInfo, opk: u32) -> f32 {
+    if ((opk & 128u) != 0u) {
+        let start = opk >> 8u;
+        let delta = point - deform_vector(start + 1u);
+        // The tape rounds each square into its own f32 register. Clamp
+        // its nonnegative bit pattern to +infinity before summing so
+        // the compiler cannot contract the multiply and add into an FMA.
+        let sq = bitcast<vec3<f32>>(min(bitcast<vec3<u32>>(delta * delta), vec3<u32>(0x7f800000u)));
+        let xy = bitcast<f32>(min(bitcast<u32>(sq.x + sq.y), 0x7f800000u));
+        let xyz = bitcast<f32>(min(bitcast<u32>(xy + sq.z), 0x7f800000u));
+        let length = bitcast<f32>(min(bitcast<u32>(sqrt(xyz)), 0x7f800000u));
+        return length - pruned_consts[start + 4u];
+    }
+    return eval_edit_tape(point, info);
+}
+
 // One brick's active list from the streaming job/ref buffers. References have
 // the same two-word `[edit id, op | k_index << 8]` shape as the full build and
 // live in the tail of `pruned_instrs`, past the baked edit tapes.
-fn eval_job_fold(p: vec3<f32>, first: u32, count: u32, info_base: u32, track_stencil: bool) -> f32 {
-    var acc = 1e30;
+fn eval_job_fold(p: vec3<f32>, first: u32, count: u32, info_base: u32, track_stencil: bool, initial: f32) -> f32 {
+    var acc = initial;
     var mapped = DeformPoint(0u, p);
     var mapped_stencil = 1.0;
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let base = (first + i) * 2u;
         let id = pruned_instrs[base];
         let opk = pruned_instrs[base + 1u];
-        let op = opk & 0xFFu;
+        let op = opk & 0x7Fu;
         let k = pruned_consts[opk >> 8u];
         let info = pruned_info[info_base + id];
         let field_changed = (info.registers >> 8u) != mapped.field;
         mapped = map_deform_point(p, info.registers, mapped);
-        let d = eval_edit_tape(mapped.point, info);
+        let d = mapped_distance(mapped.point, info, opk);
         if (track_stencil) {
             if (field_changed) {
                 mapped_stencil = deformation_stencil(p, mapped);
@@ -184,8 +202,8 @@ fn fold_material_sample(
     );
 }
 
-fn eval_job_fold_material(p: vec3<f32>, first: u32, count: u32, info_base: u32, track_stencil: bool) -> MaterialSample {
-    var sample = MaterialSample(1e30, empty_material());
+fn eval_job_fold_material(p: vec3<f32>, first: u32, count: u32, info_base: u32, track_stencil: bool, initial: MaterialSample) -> MaterialSample {
+    var sample = initial;
     var mapped = DeformPoint(0u, p);
     var mapped_stencil = 1.0;
     for (var i: u32 = 0u; i < count; i = i + 1u) {
@@ -194,9 +212,9 @@ fn eval_job_fold_material(p: vec3<f32>, first: u32, count: u32, info_base: u32, 
         let field_changed = (info.registers >> 8u) != mapped.field;
         mapped = map_deform_point(p, info.registers, mapped);
         let opk = pruned_instrs[base + 1u];
-        let op = opk & 255u;
+        let op = opk & 127u;
         let k = pruned_consts[opk >> 8u];
-        let d = eval_edit_tape(mapped.point, info);
+        let d = mapped_distance(mapped.point, info, opk);
         if (track_stencil) {
             if (field_changed) {
                 mapped_stencil = deformation_stencil(p, mapped);
@@ -223,18 +241,56 @@ fn eval_brick_tape(p: vec3<f32>, slot: u32, track_stencil: bool) -> f32 {
     }
     if (params.bake_info.x == 1u) {
         let range = pruned_info[slot];
-        return eval_job_fold(p, range.instr_offset, range.instr_count, params.grid_info.y, track_stencil);
+        return eval_job_fold(p, range.instr_offset, range.instr_count, params.grid_info.y, track_stencil, 1e30);
     }
     return eval_pruned_tape(p, slot);
 }
 
-fn eval_brick_material(p: vec3<f32>, slot: u32, first: u32, count: u32, track_stencil: bool) -> MaterialSample {
+// Mode 3 optionally supplies two sample addresses and a dirty box.
+// PARTIAL_FOLD jobs have the complete active list for changed coordinates.
+// Every invocation owns its sample addresses for the whole dispatch.
+const RESUME_FOLD: u32 = 0x80000000u;
+const PARTIAL_FOLD: u32 = 0x40000000u;
+const CACHE_ADDRESS: u32 = 0x3fffffffu;
+// Match incremental.rs. The optional tail holds three additional layers
+// per face, raw interior radii and the width actually baked last time.
+const CACHE_STENCILS: u32 = 1152u;
+const CACHE_WIDTH: u32 = CACHE_STENCILS + 512u;
+
+fn outside_dirty(point: vec3<f32>, low: vec3<f32>, high: vec3<f32>) -> bool {
+    return any(point < low) || any(point > high);
+}
+
+fn eval_brick_material(p: vec3<f32>, slot: u32, first: u32, count: u32, track_stencil: bool, cache: u32, index: u32) -> MaterialSample {
+    var sample = MaterialSample(1e30, empty_material());
     if (params.bake_info.x == 3u) {
-        return eval_job_fold_material(p, first, count, params.bake_info.w, track_stencil);
+        let base = (cache & CACHE_ADDRESS) + 896u + index * 8u;
+        if ((cache & RESUME_FOLD) != 0u) {
+            sample.distance = bitcast<f32>(brick_cells[base]);
+            sample.material = MaterialState(
+                bitcast<f32>(brick_cells[base + 1u]),
+                bitcast<vec3<f32>>(vec3<u32>(brick_cells[base + 2u], brick_cells[base + 3u], brick_cells[base + 4u])),
+                bitcast<f32>(brick_cells[base + 5u]),
+                bitcast<f32>(brick_cells[base + 6u]),
+                bitcast<f32>(brick_cells[base + 7u]),
+            );
+        }
+        sample = eval_job_fold_material(p, first, count, params.bake_info.w, track_stencil, sample);
+        if (cache != 0u) {
+            brick_cells[base] = bitcast<u32>(sample.distance);
+            brick_cells[base + 1u] = bitcast<u32>(sample.material.coverage);
+            brick_cells[base + 2u] = bitcast<u32>(sample.material.albedo.x);
+            brick_cells[base + 3u] = bitcast<u32>(sample.material.albedo.y);
+            brick_cells[base + 4u] = bitcast<u32>(sample.material.albedo.z);
+            brick_cells[base + 5u] = bitcast<u32>(sample.material.metalness);
+            brick_cells[base + 6u] = bitcast<u32>(sample.material.roughness);
+            brick_cells[base + 7u] = bitcast<u32>(sample.material.opacity);
+        }
+        return sample;
     }
     if (params.bake_info.x == 1u) {
         let range = pruned_info[slot];
-        return eval_job_fold_material(p, range.instr_offset, range.instr_count, params.grid_info.y, track_stencil);
+        return eval_job_fold_material(p, range.instr_offset, range.instr_count, params.grid_info.y, track_stencil, sample);
     }
     return MaterialSample(eval_brick_tape(p, slot, track_stencil), empty_material());
 }
@@ -321,14 +377,25 @@ fn main(
     var cell: u32 = 0u;
     var ref_first: u32 = 0u;
     var ref_count: u32 = 0u;
+    var cache: u32 = 0u;
+    var extra = 0u;
+    var dirty_min = vec3<f32>(0.0);
+    var dirty_max = vec3<f32>(0.0);
     if (params.bake_info.x == 3u) {
         // Streaming: one workgroup per dirty brick, with its slot, window cell,
         // and private active-list range.
         if (job_index >= params.bake_info.z) {
             return;
         }
-        // Four words per job in the level's `brick_cells` buffer.
-        let job_base = job_index * 4u;
+        let job_base = job_index * (4u + params.bake_info.y);
+        if (params.bake_info.y != 0u) {
+            cache = brick_cells[job_base + 4u];
+            extra = brick_cells[job_base + 5u];
+            if ((cache & PARTIAL_FOLD) != 0u) {
+                dirty_min = bitcast<vec3<f32>>(vec3<u32>(brick_cells[job_base + 6u], brick_cells[job_base + 7u], brick_cells[job_base + 8u]));
+                dirty_max = bitcast<vec3<f32>>(vec3<u32>(brick_cells[job_base + 9u], brick_cells[job_base + 10u], brick_cells[job_base + 11u]));
+            }
+        }
         slot = brick_cells[job_base];
         cell = brick_cells[job_base + 1u];
         ref_first = brick_cells[job_base + 2u];
@@ -347,27 +414,65 @@ fn main(
     let frame = brick_frame(cell);
     asset_sample_spacing = frame.h;
     let material_samples = params.normal_info.z;
+    // The halo reduction contains a barrier. Derive its condition entirely
+    // from uniforms, since the cell in brick_frame comes from writable storage.
+    let spacing = (params.grid_extent.x / f32(params.grid_info.x)) / 7.0;
     let adaptive = params.normal_info.x == 1u &&
-        NORMAL_STENCIL_SPACING_FRACTION * bitcast<f32>(params.normal_info.w) > frame.h;
+        NORMAL_STENCIL_SPACING_FRACTION * bitcast<f32>(params.normal_info.w) > spacing;
     var halo = select(0u, 1u, params.normal_info.x == 1u);
     var rounds = 4u + 3u * halo;
     var max_radius = 1.0;
+    var previous_halo = 1u;
+    let partial = (cache & PARTIAL_FOLD) != 0u;
+    let base = cache & CACHE_ADDRESS;
     for (var j: u32 = 0u; j < rounds; j = j + 1u) {
         let corner = sample_coord(lid, j, halo);
         let point = frame.min + vec3<f32>(corner) * frame.h;
         let index = sample_index(corner, halo);
         let track_stencil = adaptive && j < 4u;
         stencil_radius = 1.0;
+        let stencil_address = extra + CACHE_STENCILS + index;
+        // A wider stencil can request previously unbaked layers even
+        // outside the displacement box. Always evaluate those from source.
+        let layer = select(0u, (index - 512u) / 64u % max(halo, 1u) + 1u, j >= 4u);
+        let keep = partial && layer <= previous_halo && outside_dirty(point, dirty_min, dirty_max);
+        let resume = keep || (cache & RESUME_FOLD) != 0u;
+        let count = select(ref_count, 0u, keep);
+        if (track_stencil && resume) {
+            // The new tail is zero on promotion from a one-layer cache.
+            let saved = bitcast<f32>(brick_cells[stencil_address]);
+            stencil_radius = select(saved, 1.0, saved == 0.0);
+        }
         if (material_samples == 8u && j < 4u) {
-            let sample = eval_brick_material(point, slot, ref_first, ref_count, track_stencil);
+            let tag = base | select(0u, RESUME_FOLD, resume);
+            let sample = eval_brick_material(point, slot, ref_first, count, track_stencil, tag, index);
             samples[index] = sample.distance;
             write_material_sample(slot, vec3<u32>(corner), sample.material);
         } else if (params.bake_info.x == 3u) {
-            samples[index] = eval_job_fold(point, ref_first, ref_count, params.bake_info.w, track_stencil);
+            var address = base + index;
+            if (j >= 4u && halo > 1u) {
+                // Keep layer one in the original compact allocation.
+                let face = (index - 512u) / (64u * halo);
+                let uv = index % 64u;
+                address = select(extra + (face * 3u + layer - 2u) * 64u + uv,
+                    base + 512u + face * 64u + uv, layer == 1u);
+            }
+            var initial = 1e30;
+            if (resume) {
+                initial = bitcast<f32>(brick_cells[address]);
+            }
+            let distance = eval_job_fold(point, ref_first, count, params.bake_info.w, track_stencil, initial);
+            if (cache != 0u && !keep) {
+                brick_cells[address] = bitcast<u32>(distance);
+            }
+            samples[index] = distance;
         } else {
             samples[index] = eval_brick_tape(point, slot, track_stencil);
         }
         if (track_stencil) {
+            if (cache != 0u) {
+                brick_cells[stencil_address] = bitcast<u32>(stencil_radius);
+            }
             let radius = clamp(stencil_radius, 1.0, f32(NORMAL_STENCIL_MAX_H));
             stencils[index] = radius;
             max_radius = max(max_radius, radius);
@@ -383,9 +488,17 @@ fn main(
                 for (var i = 512u; i < 640u; i++) {
                     radius = max(radius, samples[i]);
                 }
-                shared_halo = u32(ceil(radius));
+                let width = u32(ceil(radius));
+                var old_width = 1u;
+                if (extra != 0u) {
+                    old_width = max(1u, brick_cells[extra + CACHE_WIDTH]);
+                    brick_cells[extra + CACHE_WIDTH] = width;
+                }
+                shared_halo = width | (old_width << 8u);
             }
-            halo = workgroupUniformLoad(&shared_halo);
+            let widths = workgroupUniformLoad(&shared_halo);
+            halo = widths & 255u;
+            previous_halo = widths >> 8u;
             rounds = 4u + 3u * halo;
         }
     }
@@ -393,7 +506,9 @@ fn main(
     if (material_samples == 4u && lid.x == 0u) {
         let corner = reduced_material_corner(lid);
         let point = frame.min + vec3<f32>(corner) * (7.0 / 3.0) * frame.h;
-        let sample = eval_brick_material(point, slot, ref_first, ref_count, false);
+        let keep = partial && outside_dirty(point, dirty_min, dirty_max);
+        let tag = base | select(cache & RESUME_FOLD, RESUME_FOLD, keep);
+        let sample = eval_brick_material(point, slot, ref_first, select(ref_count, 0u, keep), false, tag, lid.y + lid.z * 8u);
         write_material_sample(slot, corner, sample.material);
     }
 }

@@ -151,6 +151,8 @@ pub struct Input {
     pub landing_request: Option<usize>,
     next_landing: bool,
     pub quality_request: Option<usize>,
+    pub lod_request: Option<crate::lod::Settings>,
+    pub lod_level_toggle: bool,
     pub shadows_request: Option<bool>,
     pub reset_camera: bool,
     pub frame_scene: bool,
@@ -606,6 +608,8 @@ impl Input {
             landing_request: self.landing_request.take(),
             next_landing: std::mem::take(&mut self.next_landing),
             quality_request: self.quality_request.take(),
+            lod_request: self.lod_request.take(),
+            lod_level_toggle: std::mem::take(&mut self.lod_level_toggle),
             shadows_request: self.shadows_request.take(),
             reset_camera: std::mem::take(&mut self.reset_camera),
             frame_scene: std::mem::take(&mut self.frame_scene),
@@ -692,6 +696,8 @@ pub struct FrameInput {
     pub landing_request: Option<usize>,
     pub next_landing: bool,
     pub quality_request: Option<usize>,
+    pub lod_request: Option<crate::lod::Settings>,
+    pub lod_level_toggle: bool,
     pub shadows_request: Option<bool>,
     pub reset_camera: bool,
     pub frame_scene: bool,
@@ -954,7 +960,10 @@ pub fn install(
                     if key
                         .target()
                         .and_then(|target| target.dyn_into::<Element>().ok())
-                        .is_some_and(|element| element.id().contains("-symmetry-offset-"))
+                        .is_some_and(|element| {
+                            let id = element.id();
+                            id.contains("-symmetry-offset-") || matches!(id.as_str(), "sculpt-lod-bias-distance" | "sculpt-lod-extra-distance")
+                        })
                     {
                         return;
                     }

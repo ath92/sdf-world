@@ -812,3 +812,69 @@
   .symmetry-settings button { min-height: 40px; }
   .symmetry-offsets input { min-height: 36px; }
 }
+
+/* Collapsible experiment settings, available on desktop and touch. */
+.sculpt-lod-panel {
+  position: absolute;
+  top: max(20px, env(safe-area-inset-top));
+  right: max(20px, env(safe-area-inset-right));
+  width: max-content;
+  max-width: min(260px, calc(100vw - 32px));
+  max-height: calc(100dvh - 100px);
+  overflow: auto;
+  padding: 10px 14px;
+  border: 1px solid var(--sculpt-line);
+  border-radius: 12px;
+  background: rgba(25, 22, 20, 0.94);
+  font-size: 13px;
+  pointer-events: auto;
+}
+.sculpt-lod-panel[open] { width: 260px; }
+.sculpt-lod-panel summary { cursor: pointer; }
+.sculpt-lod-controls { margin-top: 16px; }
+.sculpt-lod-controls button {
+  width: 100%;
+  padding: 8px;
+  border: 1px solid var(--sculpt-line);
+  border-radius: 8px;
+  background: rgba(255, 235, 215, 0.08);
+  color: var(--sculpt-ink);
+  cursor: pointer;
+}
+#sculpt-lod-view {
+  margin-top: 6px;
+}
+#sculpt-lod-view[aria-pressed="true"] {
+  border-color: var(--sculpt-accent);
+  color: var(--sculpt-accent);
+}
+#sculpt-lod-status, #sculpt-lod-stats {
+  margin-top: 10px;
+  color: var(--sculpt-muted);
+  font: 11px/1.5 var(--mono);
+  white-space: pre-line;
+}
+@media (max-width: 720px), (any-pointer: coarse) {
+  .sculpt-lod-panel {
+    top: calc(70px + env(safe-area-inset-top));
+    left: max(10px, env(safe-area-inset-left));
+    right: auto;
+    z-index: 1;
+    max-height: calc(100dvh - 160px);
+  }
+  .sculpt-lod-panel[open] { width: 240px; }
+}
+
+.sculpt-lod-note {
+  color: var(--sculpt-muted);
+  font-size: 11px;
+  line-height: 1.4;
+  margin: -5px 0 14px;
+}
+.sculpt-lod-controls input[type="number"] {
+  width: 100%;
+  background-image: none;
+  padding-right: 10px;
+  user-select: text;
+  -webkit-user-select: text;
+}

@@ -12,6 +12,8 @@
 //! `t` (a distance) and the field value is all the caller needs; no hit point is
 //! consumed in world coordinates yet.
 
+mod incremental;
+
 use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -236,6 +238,7 @@ struct ClipTraceParams {
     atlas_info: [u32; 4],
     /// `[step scale, 0, 0, 0]`.
     step_scale: [f32; 4],
+    /// World-space origin, followed by the first traversed clipmap level.
     focus: [f32; 4],
     detail: [f32; 4],
     /// Latest brick publication, fade table offset and duration, moving level count.
@@ -709,7 +712,12 @@ pub struct PrimaryHit {
 pub struct LevelBakeStats {
     pub level: u32,
     pub bricks: usize,
+    /// References actually evaluated by the shader.
     pub active_refs: usize,
+    /// References skipped by resuming an exact cached fold.
+    pub reused_refs: usize,
+    /// Bricks that only replay references at changed deformation samples.
+    pub partial_bricks: usize,
     pub chunks: usize,
     /// Bricks copied from a coincident-lattice slot instead of baked.
     pub copied: usize,
@@ -859,6 +867,10 @@ pub struct ClipmapRenderer {
     /// Forward focus bias as a fraction of level 0's extent. `0` centres the
     /// stack on the eye.
     focus_bias: f64,
+    /// Optional world-space focus supplied by a bounded sculpt workspace.
+    stream_focus: Option<Vec3>,
+    /// Start traversal at the parent while the finest regional level is held.
+    skip_finest_levels: u32,
     /// Render the backdrop as a neutral studio sweep instead of daylight sky.
     studio_background: bool,
     /// Soft CPU planning slice; preparation, bake, and publication are separate.
@@ -878,6 +890,8 @@ pub struct ClipmapRenderer {
     stream: Option<ClipmapStream>,
     /// Revision-bound corpus and bind groups; `None` for the static build.
     stream_bake: Option<StreamBake>,
+    incremental_enabled: bool,
+    incremental: Option<incremental::Cache>,
     /// Compiled edit tapes reused across revisions.
     corpus_cache: CorpusCache,
     /// GPU brick classifier, present when [`ClassifyMode`] is not `Off`.
@@ -1033,7 +1047,7 @@ impl ClipmapRenderer {
                 uniform_entry(0),
                 storage_entry(1, true),
                 storage_entry(2, true),
-                storage_entry(3, true),
+                storage_entry(3, false),
                 storage_entry(4, false),
                 storage_entry(5, false),
                 storage_entry(10, true),
@@ -1208,9 +1222,11 @@ impl ClipmapRenderer {
         for (level_index, level_plan) in plan.levels.iter().enumerate() {
             let base = level_index * cells_per_level;
             for (cell, &local_slot) in level_plan.cells.iter().enumerate() {
-                if local_slot != EMPTY_SLOT {
-                    map_words[base + cell] = plan.slot_base[level_index] + local_slot;
-                }
+                map_words[base + cell] = if local_slot >= UNRESOLVED_SLOT {
+                    local_slot
+                } else {
+                    plan.slot_base[level_index] + local_slot
+                };
             }
         }
         queue.write_texture(
@@ -1734,6 +1750,8 @@ impl ClipmapRenderer {
             info_slots: bake.slots,
             stream: None,
             stream_bake: None,
+            incremental_enabled: false,
+            incremental: None,
             corpus_cache: CorpusCache::default(),
             classifier,
             pending_classification: None,
@@ -1762,6 +1780,8 @@ impl ClipmapRenderer {
             stream_update_started: None,
             timers: GpuTimers::new(device, queue).map(Mutex::new),
             focus_bias: 0.0,
+            stream_focus: None,
+            skip_finest_levels: 0,
             studio_background: false,
             stream_plan_budget_ms: 2.0,
             stream_edit_cells: EDIT_PLAN_CELLS,
@@ -2160,6 +2180,22 @@ impl ClipmapRenderer {
     /// gaze direction. Keep it small: rotating the camera moves the focus too.
     pub fn set_focus_bias(&mut self, bias: f64) {
         self.focus_bias = bias.clamp(0.0, 0.75);
+    }
+
+    /// Override the camera-relative focus with a point on the visible sculpture.
+    pub fn set_stream_focus(&mut self, focus: Option<Vec3>) {
+        self.stream_focus = focus;
+    }
+
+    /// Temporarily trace from L1. Only a regional stack has full parent
+    /// coverage inside L0; ring-only stacks cannot safely skip their finest map.
+    pub fn set_skip_finest_level(&mut self, skip: bool) {
+        self.set_skip_finest_levels(u32::from(skip));
+    }
+
+    /// Skip a prefix of regional maps with valid complete parent coverage.
+    pub fn set_skip_finest_levels(&mut self, count: u32) {
+        self.skip_finest_levels = count.min(self.plan.clipmap.region_levels() as u32);
     }
 
     /// Coarse-first publication for large local edits in regionized scenes.
@@ -2635,6 +2671,12 @@ impl ClipmapRenderer {
             .or_else(|| self.revision.clone())
     }
 
+    /// Cache unquantized samples from the next streamed revision onward.
+    /// The initial scene, classifier and detail-patch bakes stay unchanged.
+    pub fn enable_incremental_baking(&mut self) {
+        self.incremental_enabled = true;
+    }
+
     /// Pack a revision's edit corpus and rebind the bake pipelines.
     ///
     /// Only the instruction/constant/info buffers and the bake bind groups are
@@ -2650,6 +2692,7 @@ impl ClipmapRenderer {
             .list
             .validate_materials()
             .map_err(|error| format!("scene materials: {error}"))?;
+        let had_materials = self.material_enabled;
         if self.material_samples != 0
             && revision.list.has_explicit_materials()
             && !self.material_enabled
@@ -2659,7 +2702,11 @@ impl ClipmapRenderer {
         self.material_palette
             .write(&self.queue, revision.list.materials())
             .map_err(|error| format!("material palette: {error}"))?;
-        let corpus = EditCorpus::pack_cached(&revision.list, &mut self.corpus_cache)?;
+        let mut corpus = EditCorpus::pack_cached(&revision.list, &mut self.corpus_cache)?;
+        let mut opk = corpus.opk.clone();
+        if self.incremental_enabled && revision.list.has_deformation() {
+            incremental::mapped_spheres(&revision.list, &mut opk, &mut corpus.consts);
+        }
         let capacity_words = corpus.instrs.len() + STREAM_REFS;
         let bytes = (capacity_words * size_of::<u32>()) as u64;
         let max_binding = u64::from(self.device.limits().max_storage_buffer_binding_size);
@@ -2709,15 +2756,55 @@ impl ClipmapRenderer {
         self.queue
             .write_buffer(&info, 0, bytemuck::cast_slice(&corpus.info));
 
+        let deformation_spacing = max_sampled_deformation_spacing(&revision.list);
+        if self.incremental_enabled {
+            let adaptive = self.normal_atlas_enabled && deformation_spacing > 0.0;
+            if self
+                .incremental
+                .as_ref()
+                .is_none_or(|c| c.adaptive != adaptive)
+            {
+                let mut cache =
+                    incremental::Cache::new(&self.device, self.material_samples, adaptive);
+                if let Some(old) = self.incremental.take() {
+                    self.stats.persistent_bytes -= old.buffer.size();
+                    if adaptive {
+                        cache.promote(&self.queue, &self.device, old);
+                    }
+                }
+                self.stats.persistent_bytes += cache.buffer.size();
+                self.incremental = Some(cache);
+            }
+            let cache = self.incremental.as_mut().expect("cache initialized");
+            if let Some(old) = self.stream_bake.as_ref().filter(|old| {
+                had_materials == self.material_enabled
+                    && (old.deformation_spacing == deformation_spacing
+                        || old.deformation_spacing == 0.0)
+            }) {
+                cache.advance(&old.revision_identity.list, &revision.list);
+            } else {
+                cache.clear();
+            }
+            cache.mapped_end = corpus
+                .info
+                .iter()
+                .rposition(|info| crate::deform::field_address(info.registers) != 0)
+                .map_or(0, |index| index as u32 + 1);
+        }
+
         let mut bind_groups = Vec::with_capacity(self.bake_params.len());
         for level in 0..self.bake_params.len() {
-            bind_groups.push(self.create_bake_bind_group(
-                &instrs,
-                &consts,
-                &info,
-                &self.bake_params[level],
-                &self._cells[level],
-            ));
+            bind_groups.push(
+                self.create_bake_bind_group(
+                    &instrs,
+                    &consts,
+                    &info,
+                    &self.bake_params[level],
+                    self.incremental
+                        .as_ref()
+                        .map_or(&self._cells[level], |cache| &cache.buffer),
+                ),
+            );
         }
         let detail_bind_group = self.create_bake_bind_group(
             &instrs,
@@ -2741,9 +2828,9 @@ impl ClipmapRenderer {
             detail_bind_group,
             ref_base_words: corpus.instrs.len(),
             info_slots: 0,
-            opk: corpus.opk.clone(),
+            opk,
             corpus,
-            deformation_spacing: max_sampled_deformation_spacing(&revision.list),
+            deformation_spacing,
             revision: revision.number,
             revision_identity: revision.clone(),
         });
@@ -3187,7 +3274,9 @@ impl ClipmapRenderer {
             .map_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT, |level| {
                 level.extent()
             });
-        let focus = eye + forward.normalize_or_zero() * (self.focus_bias * base_extent);
+        let focus = self
+            .stream_focus
+            .unwrap_or_else(|| eye + forward.normalize_or_zero() * (self.focus_bias * base_extent));
         let view = StreamView::new(eye, forward, fov_y, self.presentation_aspect);
         // Diagnostic switch for the experiment in docs/phase8-implementation-plan.md:
         // the following stream_step calls update_camera anyway, so skipping it
@@ -3298,7 +3387,9 @@ impl ClipmapRenderer {
         let base_extent = level0.map_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT, |level| {
             level.extent()
         });
-        let mut focus = eye + forward * (self.focus_bias * base_extent);
+        let mut focus = self
+            .stream_focus
+            .unwrap_or_else(|| eye + forward * (self.focus_bias * base_extent));
         if between_frames.is_none() && interactive && self.render_first_streaming {
             self.collect_page_feedback(eye, forward, base_extent);
             let now = Instant::now();
@@ -3660,6 +3751,10 @@ impl ClipmapRenderer {
             }
         }
         if let Some(reason) = &failed {
+            // A packing error can leave reservations without a submitted bake.
+            if let Some(cache) = &mut self.incremental {
+                cache.clear();
+            }
             // Abandon the staged transaction and keep the current publication.
             self.pending_detail = None;
             self.detail_cursor = 0;
@@ -4050,6 +4145,8 @@ impl ClipmapRenderer {
                 level,
                 bricks,
                 active_refs: 0,
+                reused_refs: 0,
+                partial_bricks: 0,
                 chunks: 1,
                 copied: 0,
                 host_submit_us: started.elapsed().as_micros() as u64,
@@ -4407,6 +4504,8 @@ impl ClipmapRenderer {
         let level_started = Instant::now();
         let mut level_bricks = 0usize;
         let mut level_refs = 0usize;
+        let mut reused_refs = 0usize;
+        let mut partial_bricks = 0usize;
         let mut level_chunks = 0usize;
         self.bake_cells_repurposed |= !level_jobs.is_empty();
         // A brick whose world AABB another level baked against the same revision
@@ -4451,11 +4550,27 @@ impl ClipmapRenderer {
         for chunk in compute_jobs.chunks(STREAM_JOBS) {
             level_chunks += 1;
             level_bricks += chunk.len();
-            let mut job_words: Vec<u32> = Vec::with_capacity(chunk.len() * 4);
+            let extra = if self.incremental.is_some() {
+                incremental::EXTRA_WORDS
+            } else {
+                0
+            };
+            let mut job_words: Vec<u32> = Vec::with_capacity(chunk.len() * (4 + extra));
+            if let Some(cache) = &mut self.incremental {
+                cache.begin_dispatch();
+            }
             let mut refs: Vec<u32> = Vec::new();
             for job in chunk {
                 let first = (ref_base + refs.len() / 2) as u32;
-                for &id in &job.active {
+                let cached = self
+                    .incremental
+                    .as_mut()
+                    .map(|cache| cache.prepare(origin, extent, grid, job))
+                    .unwrap_or_default();
+                let prefix = cached.prefix;
+                partial_bricks += usize::from(cached.partial());
+                reused_refs += prefix;
+                for &id in &job.active[prefix..] {
                     let opk = opk_table
                         .get(id as usize)
                         .copied()
@@ -4466,7 +4581,10 @@ impl ClipmapRenderer {
                 job_words.push(job.slot);
                 job_words.push(job.cell);
                 job_words.push(first);
-                job_words.push(job.active.len() as u32);
+                job_words.push((job.active.len() - prefix) as u32);
+                if self.incremental.is_some() {
+                    job_words.extend_from_slice(&cached.words);
+                }
             }
             if refs.len() > STREAM_REFS {
                 return Err(format!(
@@ -4476,7 +4594,9 @@ impl ClipmapRenderer {
             }
             level_refs += refs.len() / 2;
             self.queue.write_buffer(
-                &self._cells[level_index as usize],
+                self.incremental
+                    .as_ref()
+                    .map_or(&self._cells[level_index as usize], |cache| &cache.buffer),
                 0,
                 bytemuck::cast_slice(&job_words),
             );
@@ -4490,9 +4610,8 @@ impl ClipmapRenderer {
                 grid_min: [origin.x as f32, origin.y as f32, origin.z as f32, 1.0],
                 grid_extent: [extent as f32, extent as f32, extent as f32, 0.0],
                 grid_info: [grid, info_slots as u32, 0, self.atlas_side],
-                // 3 = streaming jobs; [first, end) is the job range and
-                // `.w` is the edit-info offset in the info buffer.
-                bake_info: [3, 0, chunk.len() as u32, info_slots as u32],
+                // Mode 3 uses .y for the optional cache job payload length.
+                bake_info: [3, extra as u32, chunk.len() as u32, info_slots as u32],
                 normal_info: self.normal_bake_info(),
             };
             self.queue.write_buffer(
@@ -4553,6 +4672,8 @@ impl ClipmapRenderer {
             level: level_index,
             bricks: level_bricks,
             active_refs: level_refs,
+            reused_refs,
+            partial_bricks,
             chunks: level_chunks,
             copied,
             host_submit_us: level_started.elapsed().as_micros() as u64,
@@ -5686,7 +5807,7 @@ impl ClipmapRenderer {
         }
         let plan = self.plan.levels.get(level as usize)?;
         let local = *plan.cells.get(cell)?;
-        if local == EMPTY_SLOT {
+        if local >= UNRESOLVED_SLOT {
             return None;
         }
         Some(self.plan.slot_base[level as usize] + local)
@@ -6438,7 +6559,12 @@ impl ClipmapRenderer {
                 (u32::from(options.record_primary_hits)
                     | (u32::from(feedback_origins.is_some()) << 1)) as f32,
             ],
-            focus: [focus.x as f32, focus.y as f32, focus.z as f32, 0.0],
+            focus: [
+                focus.x as f32,
+                focus.y as f32,
+                focus.z as f32,
+                self.skip_finest_levels as f32,
+            ],
             detail: [
                 self.detail_brick as f32,
                 (self.detail_brick / 7.0) as f32,

@@ -159,10 +159,33 @@ fn primitive_interval(primitive: &Primitive, domain: &Aabb, centre: Vec3) -> Int
     }
 }
 
+/// Consecutive sculpt operands often share the same inverse map. Map a
+/// query box once for the group, just as the bake shader maps each point.
+#[derive(Default)]
+pub(crate) struct MappedBounds {
+    last: Option<(std::sync::Arc<crate::DeformField>, Aabb, Aabb)>,
+}
+
+impl MappedBounds {
+    pub fn interval(&mut self, node: &Node, domain: &Aabb) -> Interval {
+        let Node::Deform { field, child } = node else {
+            return node.interval(domain);
+        };
+        if let Some((prev, bounds, mapped)) = &self.last {
+            if std::sync::Arc::ptr_eq(prev, field) && bounds == domain {
+                return child.interval(mapped);
+            }
+        }
+        let mapped = field.source_bounds(domain);
+        self.last = Some((field.clone(), *domain, mapped));
+        child.interval(&mapped)
+    }
+}
+
 impl Node {
     /// Sculpt dabs are spheres with at most a translation. Their exact range
     /// needs neither an eight-corner inverse transform nor an interval tape.
-    pub(crate) fn translated_sphere(&self) -> Option<(Vec3, f64)> {
+    pub fn translated_sphere(&self) -> Option<(Vec3, f64)> {
         let (centre, node) = match self {
             Self::Transform { transform, child }
                 if transform.rotation == Quat::IDENTITY && transform.scale == Vec3::ONE =>

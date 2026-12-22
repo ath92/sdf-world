@@ -6,6 +6,10 @@
 //   node scripts/sculpt_addition_bench.mjs --url http://127.0.0.1:8090/ \
 //     --out /tmp/sculpt_addition_bench.json
 //
+// For repeated Grab on dense clay, pass --modes grab-full,grab --adds 192 --grabs 12.
+// For sustained held Add on a dense patch, pass --modes circle-full,circle --size 25.
+// Add --grabs 6 to either circle or parity workload to deform the brush path first.
+// For deterministic browser image and history checks, pass --modes parity-full,parity.
 // For sustained CSG latency, pass --modes history --history-edits 320 --size 40.
 // Add --symmetry X or --symmetry XYZ to reflect the entire workload.
 // Repeat 20 additions and 20 subtractions on the same grid, waiting for first
@@ -45,7 +49,10 @@ const width = Number(args.get('width') ?? 1280);
 const height = Number(args.get('height') ?? 720);
 const adds = Number(args.get('adds') ?? 20);
 const grabs = Number(args.get('grabs') ?? 18);
+const priorGrabs = args.has('grabs') ? grabs : 0;
+if (!Number.isInteger(grabs) || grabs < 0) throw Error('--grabs must be a nonnegative integer');
 const historyEdits = Number(args.get('history-edits') ?? 320);
+const circleSize = Number(args.get('size') ?? 25);
 const historySize = Number(args.get('size') ?? 40);
 const editMs = args.get('edit-ms');
 const settleMs = Number(args.get('settle-ms') ?? 0);
@@ -58,6 +65,12 @@ const modeNames = (args.get('modes') ?? 'baseline,baseline-serial,deformed')
   .map((name) => name.trim())
   .filter(Boolean);
 const knownModes = {
+  'grab-full': { worker:true, grab:true, incremental:false },
+  grab: { worker:true, grab:true, incremental:true },
+  'parity-full': { worker: true, parity: true, incremental: false },
+  parity: { worker: true, parity: true, incremental: true },
+  'circle-full': { worker: true, circle: true, incremental: false },
+  circle: { worker: true, circle: true, incremental: true },
   history: { worker: true, grabs: 0, history: true },
   baseline: { worker: true, grabs: 0 },
   'baseline-serial': { worker: false, grabs: 0 },
@@ -73,7 +86,7 @@ if (modeNames.includes('history') &&
   throw new Error('--history-edits must be a positive multiple of 40');
 }
 
-if (modeNames.includes('history') &&
+if (modeNames.some(name => knownModes[name].history || knownModes[name].circle) &&
     (!Number.isInteger(historySize) || historySize < 5 || historySize > 80)) {
   throw new Error('--size must be a whole number of centimetres from 5 to 80');
 }
@@ -120,6 +133,7 @@ function modeUrl(mode) {
   url.searchParams.set('scene', 'sculpt');
   url.searchParams.set('perf', '1');
   url.searchParams.set('perf_plan_breakdown', '1');
+  if (mode.circle || mode.parity || mode.grab) url.searchParams.set('perf_incremental', mode.incremental ? '1' : '0');
   if (!mode.worker) url.searchParams.set('perf_edit_worker', '0');
   if (editMs) url.searchParams.set('perf_edit_ms', editMs);
   return url.href;
@@ -171,6 +185,257 @@ async function connect() {
   return { socket, send, consoleLines, exceptions };
 }
 
+// Deform the actual 65 px brush path. Wait for each committed revision,
+// including its fine refill, before starting the next gesture.
+async function deformPath({ center, mouse, button, set, waitFor, evaluate, idleExpr }) {
+  await button('grab');
+  await set('size', 30);
+  await sleep(120);
+  for (let i = 0; i < priorGrabs; i++) {
+    const angle = 2 * Math.PI * i / priorGrabs;
+    const x = center + Math.round(65 * Math.cos(angle));
+    const y = height / 2 + Math.round(65 * Math.sin(angle));
+    const dx = i % 2 ? -32 : 32;
+    await evaluate('window.__sdfPerf.clear()');
+    await mouse('mouseMoved', x, y);
+    await mouse('mousePressed', x, y, true);
+    await mouse('mouseMoved', x + dx / 2, y + 4, true);
+    await mouse('mouseMoved', x + dx, y + 8, true);
+    await mouse('mouseReleased', x + dx, y + 8);
+    if (!await waitFor(`window.__sdfStrokes === ${i + 1} && window.__sdfEdits === 0 &&
+        window.__sdfPerf.snapshot().some(s => s.kind === 'edit-to-submit') && ${idleExpr}`, 30000)) {
+      throw Error(`Grab ${i + 1} did not settle on the brush path`);
+    }
+  }
+  await button('add');
+  await sleep(200);
+  return evaluate("window.__sdfPerf.snapshot().filter(s => s.kind === 'present-submit').at(-1).revision");
+}
+
+// One continuous press, two revolutions per window. The pointer travels
+// between patches without lifting, so both sample the same press surface.
+async function circleStroke({ mouse, evaluate, waitFor, set, idleExpr, status, startRevision }) {
+  const point = (center, k) => [
+    width / 2 + center + 65 * Math.cos(Math.PI * k / 24),
+    height / 2 + 65 * Math.sin(Math.PI * k / 24),
+  ];
+  await set('size', circleSize);
+  await sleep(600);
+  await mouse('mouseMoved', ...point(-180, 0));
+  await sleep(200);
+  await evaluate('window.__sdfPerf.clear()');
+  await mouse('mousePressed', ...point(-180, 0), true);
+  const windows = [];
+  let previous = 0;
+  for (const [phase, center, count] of [['local', -180, 10], ['fresh', 180, 2], ['return', -180, 2]]) {
+    for (let i = 0; i < count; i++) {
+      for (let k = 1; k <= 96; k++) {
+        await mouse('mouseMoved', ...point(center, k), true);
+        await sleep(18);
+      }
+      // Do not clear the pending edit timings across window boundaries.
+      const { samples, end } = await evaluate(`(() => {
+        const all = window.__sdfPerf.snapshot();
+        if (all.length === 4096 && all[0].end > ${previous}) throw Error('perf ring overflow');
+        return { samples: all.filter(s => s.end > ${previous}), end: performance.now() };
+      })()`);
+      previous = end;
+      const ofKind = kind => samples.filter(s => s.kind === kind);
+      const frames = ofKind('present-submit');
+      const gaps = frames.slice(1).map((s, j) => s.end - frames[j].end);
+      const stamps = ofKind('stamp-to-submit').map(s => s.ms);
+      const streams = ofKind('stream');
+      if (!gaps.length || !stamps.length || streams.some(s => s.failed)) {
+        throw new Error(`Incomplete circle window ${phase} ${i}`);
+      }
+      const bakeRefs = sum(streams.map(s => s.bakeRefs));
+      const reusedRefs = sum(streams.map(s => s.reusedRefs));
+      windows.push({
+        phase, index: i, revision: frames.at(-1).revision, dabs: frames.at(-1).revision - startRevision,
+        fps: round(1000 * gaps.length / sum(gaps)),
+        p95GapMs: round(p95(gaps)), skippedFrames: ofKind('frame-backpressure').length,
+        stamps: stamps.length, medianStampMs: round(median(stamps)), p95StampMs: round(p95(stamps)),
+        bakeRefs, reusedRefs, reusePercent: round(100 * reusedRefs / (bakeRefs + reusedRefs)),
+      });
+    }
+  }
+  await mouse('mouseReleased', ...point(-180, 0));
+  if (!await waitFor(idleExpr, 30000)) throw new Error('Circle refinement did not settle');
+  await sleep(300);
+  const finalState = await evaluate(status);
+  if (finalState.error || finalState.edits < windows.at(-1).dabs ||
+      finalState.edits + priorGrabs !== finalState.strokes) {
+    throw new Error(`Circle history mismatch: ${JSON.stringify(finalState)}`);
+  }
+  return { priorGrabs, startRevision, windows, finalState };
+}
+
+// Fixed positions and one submitted revision per move. The timed stroke can
+// sample different pointer positions under load, so compare pixels separately.
+const referenceImages = new Map();
+async function checkParity({ name, send, button, set, mouse, evaluate, waitFor, status, startRevision }) {
+  const x = width / 2, y = height / 2;
+  const point = k => [x + 65 * Math.cos(Math.PI * k / 12), y + 65 * Math.sin(Math.PI * k / 12)];
+  const captures = [];
+  let revision = startRevision;
+  let reused = false;
+  const submitted = async () => {
+    revision++;
+    if (!await waitFor(`window.__sdfPerf.snapshot().some(s =>
+      s.kind === 'present-submit' && s.revision === ${revision})`, 10000)) {
+      throw Error(`Missing revision ${revision}: ${JSON.stringify(await evaluate(status))}`);
+    }
+  };
+  const capture = async tag => {
+    await sleep(250);
+    const { data } = await send('Page.captureScreenshot', {
+      format: 'png', clip: { x: x - 240, y: y - 220, width: 480, height: 440, scale: 1 },
+    });
+    if (imagePrefix) {
+      const path = imagePrefix.replace(/(\.png)?$/i, `-${name}-${tag}.png`);
+      writeFileSync(path, Buffer.from(data, 'base64'));
+    }
+    if (referenceImages.has(tag) && referenceImages.get(tag) !== data) {
+      throw Error(`Rendered patch differs between bake modes at ${tag}`);
+    }
+    referenceImages.set(tag, data);
+    captures.push(data);
+    return data;
+  };
+  await evaluate(`for (const id of ['hud', 'sculpt-ui', 'brush-cursor', 'symmetry-overlay', 'shortcuts', 'overlay']) {
+    document.getElementById(id)?.style.setProperty('visibility', 'hidden', 'important');
+  }`);
+  if (priorGrabs) {
+    const deformed = await capture('grab');
+    await button('undo');
+    await submitted();
+    const before = await capture('undo-grab');
+    await button('redo');
+    await submitted();
+    const restored = await capture('redo-grab');
+    if (before === deformed || restored !== deformed) throw Error('Grab history pixel mismatch');
+  }
+  await evaluate('window.__sdfPerf.clear()');
+  for (const [tool, material, size, count] of [
+    ['add', 0, 25, 192], ['add', 3, 20, 24], ['add', 4, 15, 12], ['subtract', 0, 20, 12],
+  ]) {
+    await button(tool);
+    if (tool === 'add') await set('material', material);
+    await set('size', size);
+    await sleep(120);
+    await mouse('mouseMoved', ...point(0));
+    await mouse('mousePressed', ...point(0), true);
+    await submitted();
+    for (let k = 1; k < count; k++) {
+      await mouse('mouseMoved', ...point(k), true);
+      await submitted();
+    }
+    await mouse('mouseReleased', ...point(count - 1));
+    await capture(`rev${revision}`);
+    reused ||= await evaluate("window.__sdfPerf.snapshot().some(s => s.reusedRefs > 0)");
+  }
+  for (const action of ['undo', 'redo']) {
+    for (let i = 0; i < 12; i++) {
+      await button(action);
+      await submitted();
+    }
+    await capture(action);
+  }
+  const finalState = await evaluate(status);
+  if (captures.at(-4) === captures.at(-3) || captures.at(-4) !== captures.at(-2) || captures.at(-3) !== captures.at(-1) ||
+      finalState.error || finalState.edits !== 240 || finalState.strokes !== 240 + priorGrabs ||
+      reused !== knownModes[name].incremental) {
+    throw Error(`History or cache mismatch: ${JSON.stringify({ finalState, reused })}`);
+  }
+  return { priorGrabs, finalState, reused, captures: captures.length };
+}
+
+// Prime a reproducible dense patch and then measure the deformation itself.
+// Each pointer move in the setup must publish exactly one new Add dab.
+async function grabCircle({name, mouse, button, set, waitFor, evaluate, idleExpr, send, status}) {
+  if (!Number.isInteger(adds) || adds < 1 || grabs < 2) throw Error('Use --adds >= 1 and --grabs >= 2');
+  const point = k => [
+    width / 2 + 65 * Math.cos(Math.PI * k / 12),
+    height / 2 + 65 * Math.sin(Math.PI * k / 12),
+  ];
+  await set('size', 25);
+  await sleep(200);
+  await mouse('mouseMoved', ...point(0));
+  await mouse('mousePressed', ...point(0), true);
+  for (let i = 0; i < adds; i++) {
+    if (i) await mouse('mouseMoved', ...point(i), true);
+    if (!await waitFor(`window.__sdfPerf.snapshot().some(s => s.kind === 'present-submit' && s.revision === ${i+1})`)) {
+      throw Error(`Setup missed Add ${i+1}`);
+    }
+  }
+  await mouse('mouseReleased', ...point(adds-1));
+  if (!await waitFor(idleExpr)) throw Error('Setup did not settle');
+  await button('grab');
+  await set('size', 30);
+  await evaluate(`window.addEventListener('pointerup', e => { window.lastRelease = e.timeStamp; });
+    for (const id of ['hud', 'sculpt-ui', 'brush-cursor', 'symmetry-overlay', 'shortcuts', 'overlay']) {
+      document.getElementById(id)?.style.setProperty('visibility', 'hidden', 'important');
+    }`);
+  await sleep(300);
+  const measures = [];
+  const capture = async tag => {
+    await sleep(150);
+    const { data } = await send('Page.captureScreenshot', { format:'png',
+      clip: { x: width / 2 - 240, y: height / 2 - 220, width: 480, height: 440, scale: 1 } });
+    if (imagePrefix) writeFileSync(imagePrefix.replace(/(\.png)?$/i, `-${name}-${tag}.png`), Buffer.from(data, 'base64'));
+    if (referenceImages.has(tag) && referenceImages.get(tag) !== data) throw Error(`Grab mismatch at ${tag}`);
+    referenceImages.set(tag, data);
+    return data;
+  };
+  const settle = async n => {
+    if (!await waitFor(`window.__sdfStrokes === ${adds+n} && window.__sdfEdits === ${adds} &&
+        window.__sdfPerf.snapshot().some(s => s.kind === 'edit-to-submit') && ${idleExpr}`, 30000)) {
+      throw Error(`Grab ${n} did not settle: ${JSON.stringify(await evaluate(status))}`);
+    }
+  };
+  await capture('setup');
+  for (let i = 0; i < grabs; i++) {
+    const [x,y] = point(i % 3 - 1);
+    const dx = i % 2 ? -32 : 32;
+    await mouse('mouseMoved', x, y);
+    await sleep(80);
+    await evaluate('window.__sdfPerf.clear(); window.lastRelease = null');
+    await mouse('mousePressed', x, y, true);
+    await mouse('mouseMoved', x + dx / 2, y + 4, true);
+    await sleep(50);
+    await mouse('mouseMoved', x + dx, y + 8, true);
+    await mouse('mouseReleased', x + dx, y + 8);
+    await settle(i+1);
+    await capture(`grab-${i+1}`);
+    const {samples, release} = await evaluate('({ samples:window.__sdfPerf.snapshot(), release:window.lastRelease })');
+    const streams = samples.filter(s => s.kind === 'stream');
+    const submit = samples.filter(s => s.kind === 'edit-to-submit').at(-1);
+    const gpu = samples.filter(s => s.kind === 'gpu-stream-bake');
+    if (!release || submit.end < release || streams.some(s => s.failed)) throw Error('Invalid Grab submission');
+    measures.push({ grab:i+1, releaseMs:round(submit.end-release), editMs:round(submit.ms),
+      planMs:round(sum(streams.map(s => s.planMs))), gpuMs:gpu.length ? round(sum(gpu.map(s => s.gpuMs))) : null,
+      bricks:sum(streams.map(s => s.baked)), partialBricks:sum(streams.map(s => s.partialBricks)),
+      reusedRefs:sum(streams.map(s => s.reusedRefs)), bakeRefs:sum(streams.map(s => s.bakeRefs)) });
+  }
+  for (const action of ['undo', 'redo']) {
+    await evaluate('window.__sdfPerf.clear()');
+    await button(action);
+    const n = action === 'undo' ? grabs-1 : grabs;
+    await settle(n);
+    if (await capture(action) !== referenceImages.get(`grab-${n}`)) throw Error(`Grab ${action} mismatch`);
+  }
+  const finalState = await evaluate(status);
+  if (finalState.error || measures.some(m => m.partialBricks > 0) !== knownModes[name].incremental ||
+      referenceImages.get(`grab-${grabs}`) === referenceImages.get(`grab-${grabs-1}`)) {
+    throw Error(`Invalid history or missing partial reuse: ${JSON.stringify(measures)}`);
+  }
+  return { finalState, measures, summary: {
+    medianReleaseMs:round(median(measures.map(m => m.releaseMs))), p95ReleaseMs:round(p95(measures.map(m => m.releaseMs))),
+    medianGpuMs:round(median(measures.map(m => m.gpuMs))), medianPlanMs:round(median(measures.map(m => m.planMs))),
+    partialBricks:sum(measures.map(m => m.partialBricks)), bricks:sum(measures.map(m => m.bricks)),
+  } };
+}
+
 async function runMode(name, mode) {
   const url = modeUrl(mode);
   let screenshotPath = null;
@@ -190,7 +455,7 @@ async function runMode(name, mode) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
       if (await evaluate(expression)) return true;
-      await sleep(mode.history ? 8 : 50);
+      await sleep(mode.history || mode.parity || mode.grab ? 8 : 50);
     }
     return false;
   };
@@ -220,7 +485,7 @@ async function runMode(name, mode) {
     const samples = window.__sdfPerf.snapshot();
     const stream = samples.filter(sample => sample.kind === 'stream').at(-1);
     return !!stream && stream.queuedRevisions === 0 && stream.pending === 0 &&
-      ${mode.history ? 'stream.cameraPending === 0 && stream.detailRemaining === 0' : 'true'};
+      ${mode.history || mode.circle || mode.parity || mode.grab ? 'stream.cameraPending === 0 && stream.detailRemaining === 0' : 'true'};
   })()`;
   const status = `({
     strokes: window.__sdfStrokes,
@@ -248,6 +513,11 @@ async function runMode(name, mode) {
     if (!(await waitFor('!document.getElementById("sculpt-ui").hidden && window.__sdfFrames > 2'))) {
       throw new Error('Sculpt workspace did not open');
     }
+    const verifyBrowser = () => {
+      const error = consoleLines.find(line => /validation error|uncaptured error|GPUDevice|^error:/i.test(line));
+      if (error || exceptions.length) throw Error(error || exceptions[0]);
+    };
+    verifyBrowser();
     if (symmetry) {
       await evaluate(`(() => {
         const axes = ${JSON.stringify(symmetry)};
@@ -264,12 +534,33 @@ async function runMode(name, mode) {
         throw new Error('Symmetry did not activate');
       }
     }
-    // Build the shared base: 20 smooth additions on the front of the sphere.
+    // Use the same Add settings before starting each workload.
     await button('add');
     await set('size', 15);
     await set('smoothness', 50);
     await set('strength', 100);
     await sleep(100);
+    if (mode.grab) {
+      const result = await grabCircle({name, mouse, button, set, waitFor, evaluate, idleExpr, send, status});
+      verifyBrowser();
+      return {name, query:url, ...result};
+    }
+    const startRevision = priorGrabs && (mode.circle || mode.parity)
+      ? await deformPath({ center: width / 2 - (mode.circle ? 180 : 0), mouse, button, set, waitFor, evaluate, idleExpr })
+      : 0;
+    if (mode.circle) {
+      const result = await circleStroke({ mouse, evaluate, waitFor, set, idleExpr, status, startRevision });
+      verifyBrowser();
+      if (result.windows.some(w => w.reusedRefs > 0) !== mode.incremental) {
+        throw Error('Unexpected incremental bake activity');
+      }
+      return { name, query: url, sizeCm: circleSize, ...result };
+    }
+    if (mode.parity) {
+      const result = await checkParity({ name, send, button, set, mouse, evaluate, waitFor, status, startRevision });
+      verifyBrowser();
+      return { name, query: url, ...result };
+    }
     let expectedStrokes = 0;
     let expectedEdits = 0;
     const initialAdds = mode.history ? 0 : adds;
@@ -420,10 +711,7 @@ async function runMode(name, mode) {
     }
     const finalState = await evaluate(status);
     if (finalState.error) throw new Error(`viewer error: ${finalState.error}`);
-    const relevantErrors = consoleLines.filter((line) =>
-      /validation error|uncaptured error|GPUDevice|^error:/i.test(line),
-    );
-    if (relevantErrors.length) throw new Error(`browser errors: ${relevantErrors.join(' | ')}`);
+    verifyBrowser();
     if (imagePrefix) {
       await evaluate(`(() => {
         for (const id of ['hud', 'sculpt-ui', 'shortcuts', 'overlay', 'brush-cursor', 'symmetry-overlay', 'landings']) {
@@ -518,7 +806,7 @@ async function runMode(name, mode) {
       finalState,
       screenshot: screenshotPath,
       exceptions,
-      consoleErrors: relevantErrors,
+      consoleErrors: [],
     };
     if (mode.history) {
       console.error(
@@ -546,7 +834,7 @@ async function runMode(name, mode) {
 
 const report = {
   settings: {
-    ...(modeNames.some((name) => name !== 'history') && { adds, grabs }),
+    ...(modeNames.some(name => !knownModes[name].history && !knownModes[name].circle && !knownModes[name].parity) && { adds, grabs }),
     ...(modeNames.includes('history') && { historyEdits, historySize }),
     width,
     height,

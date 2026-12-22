@@ -547,6 +547,108 @@ fn gpu_ring_and_full_nested_render_the_same_surface() {
 }
 
 #[test]
+fn gpu_regional_clipmap_can_skip_the_finest_level() {
+    let ctx = context();
+    let scene = compact_scene();
+    let list = EditList::from_node(&scene).unwrap();
+    let index = EditIndex::build(&list);
+    let camera = Camera {
+        eye: Vec3::new(0.11, 0.17, 3.0),
+        target: Vec3::new(0.11, 0.17, 0.0),
+        ..Camera::default()
+    };
+    let size = 65;
+    let settings = settings(size, size);
+    let mut renderer = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::RingRegions(1),
+        2,
+        4.0,
+        Vec3::ZERO,
+        size,
+        size,
+    );
+    renderer
+        .render(&camera, &settings, DebugView::Level)
+        .unwrap();
+    let fine = renderer.read_frame().unwrap();
+    renderer.set_skip_finest_level(true);
+    renderer
+        .render(&camera, &settings, DebugView::Level)
+        .unwrap();
+    let coarse = renderer.read_frame().unwrap();
+    let centre = (size * size / 2) as usize;
+    assert_eq!(fine.gbuffer.hit[centre], 1);
+    assert_eq!(
+        coarse.gbuffer.hit[centre], 1,
+        "parent must cover the skipped fine cube"
+    );
+    assert!((fine.gbuffer.depth[centre] - coarse.gbuffer.depth[centre]).abs() < 0.02);
+    let rgb = centre * 3..centre * 3 + 3;
+    assert_ne!(
+        fine.image.pixels[rgb.clone()],
+        coarse.image.pixels[rgb.clone()]
+    );
+    renderer.set_skip_finest_level(false);
+    renderer
+        .render(&camera, &settings, DebugView::Level)
+        .unwrap();
+    let restored = renderer.read_frame().unwrap();
+    assert_eq!(fine.image.pixels[rgb.clone()], restored.image.pixels[rgb]);
+}
+
+#[test]
+fn gpu_deferred_fine_levels_have_parent_coverage() {
+    let ctx = context();
+    let scene = compact_scene();
+    let list = EditList::from_node(&scene).unwrap();
+    let index = EditIndex::build(&list);
+    let config = clipmap_config(3, Coverage::RingRegions(2), 4.0);
+    let clipmap = Clipmap::new(config).unwrap();
+    let plan =
+        ClipmapPlan::plan_with_deferred_levels(&scene, clipmap, atlas_capacity(256), 2).unwrap();
+    let size = 65;
+    let settings = settings(size, size);
+    let mut renderer = ClipmapRenderer::new(
+        ctx.device(),
+        ctx.queue(),
+        &list,
+        &index,
+        plan,
+        ClipmapRenderConfig {
+            width: size,
+            height: size,
+            atlas_side: 256,
+            step_scale: 1.0,
+            normals: sdf_gpu::ClipmapNormalSource::default(),
+        },
+    )
+    .unwrap();
+    renderer.build().unwrap();
+    let camera = Camera {
+        eye: Vec3::new(0.11, 0.17, 3.0),
+        target: Vec3::new(0.11, 0.17, 0.0),
+        ..Camera::default()
+    };
+    renderer
+        .render(&camera, &settings, DebugView::Level)
+        .unwrap();
+    let fallback = renderer.read_frame().unwrap();
+    renderer.set_skip_finest_levels(2);
+    renderer
+        .render(&camera, &settings, DebugView::Level)
+        .unwrap();
+    let skipped = renderer.read_frame().unwrap();
+    let centre = (size * size / 2) as usize;
+    assert_eq!(fallback.gbuffer.hit[centre], 1);
+    assert_eq!(skipped.gbuffer.hit[centre], 1);
+    assert!((fallback.gbuffer.depth[centre] - skipped.gbuffer.depth[centre]).abs() < 0.02);
+}
+
+#[test]
 fn gpu_coarse_levels_render_geometry_beyond_the_fine_cube() {
     let ctx = context();
     let ground = Node::translate(

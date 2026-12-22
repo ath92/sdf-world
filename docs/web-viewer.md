@@ -106,6 +106,44 @@ panel at the top right. Portrait viewports fill the screen with a portrait
 projection at the selected render height. Rotating the screen keeps the camera,
 edits, and undo history.
 
+## Sculpt LOD experiments
+
+Open **LOD streaming** in the sculpt workspace to compare geometry detail on
+an existing sculpture. **Baseline detail** adds a finer level (half the
+original level-0 sample spacing). **Extra finest level** adds another level
+with half the resulting spacing, either always enabled or only while idle.
+The smaller fine windows follow the centre of the visible surface; outer
+windows retain the original coverage. The original LOD uses its ordinary
+forward focus offset at overview distances and caps the offset at the visible
+surface during close zooms, keeping the finest window over the surface. The
+finest sample spacing applies within its window. Use **Show LOD colors** (or `?debug=level`)
+to inspect actual coverage across the sculpture.
+
+Click **Apply LOD settings**. Changes to the stack rebuild the atlas from the
+published revision, preserving the camera, edits and undo/redo history. Switching
+between Always and Only when idle uses the same allocated stack and applies live.
+The experiment reserves a 384³ atlas (subject to adapter limits). The panel
+reports active level range, sample spacing, atlas occupancy and frame pacing.
+
+**Baseline load distance** and **Extra load distance** independently control
+when their added levels are needed, in world metres from the camera to the
+surface under the centre of the view. A value of 0 permits any distance.
+For Clay Sphere, try 2 m for the baseline and 0.8 m for the extra level.
+A gated level starts unresolved if the view is too far away, and its resident
+bricks are retired when zooming out. The stream avoids planning and baking
+those levels, including edits made at a distance. Returning within range
+streams them back in against the latest sculpture. If the baseline limit is
+exceeded, the extra level also stays disabled. A 15% exit hysteresis prevents
+repeated unloading near a threshold. Distance limits combine with the idle
+mode and apply live. The allocated atlas is retained for reuse when zooming in.
+The panel displays surface distance and resident bricks per level.
+
+In idle mode the renderer uses the complete parent coverage during camera
+motion, brush gestures and pending authored revisions. It holds admission of
+new finest-level region refills and favours coarse-first local edits. When the
+selected cooldown expires, the finest level resumes drawing and streaming;
+remaining unresolved regions fall back to their parents until refined.
+
 ## URL parameters
 
 Useful for sharing a view and for captures:
@@ -118,6 +156,11 @@ Useful for sharing a view and for captures:
 &normals=atlas|field  normal reconstruction (default: atlas)
 &shadows=0|1
 &stream=0|1        disable/enable camera-following updates
+&lod_bias=0|1      add one finer sculpt clipmap level (default 0)
+&lod_extra=off|always|idle  optional additional finest sculpt level (default off)
+&lod_bias_distance=0      baseline load distance in metres (0 = unlimited)
+&lod_extra_distance=0     extra level load distance in metres (0 = unlimited)
+&lod_idle_ms=150|400|1000   interaction cooldown for idle detail (default 400)
 &autopilot=8       fly forward at N m/s (demo/profiling)
 &stream_budget=512 camera planner work units per streaming step
 &perf_edit_cells=N override dirty cells one interactive edit may plan per step (default: 8192)
@@ -127,6 +170,7 @@ Useful for sharing a view and for captures:
 &perf_brush_region_priority=0  compare with ordinary fine-region ordering
 &perf_camera_probe=1   sample near-view fine coverage with perf=1
 &perf_camera_regions=1 compare Large World with only L0 streamed by region
+&perf_incremental=0    replay full active lists during sculpt bakes for comparison
 &perf_edit_worker=0    disable the default edit-planning worker for comparison
 &perf_edit_workers=N   override the edit-planner pool size (default: Sculpt adapts to CPU count)
 &perf_edit_priority=1 try publishing edits on resident coverage before camera moves
@@ -321,6 +365,28 @@ then use workers as the cost of checking each cell grows. The addition
 benchmark below reproduces both paths.
 
 ![Grab selected after a deformation sequence that moved the copper material on Clay Sphere](../artifacts/sculpt_deform_clay.png)
+
+Sculpt reuses the unquantized GPU results of previous Add and Subtract
+operations. Each cached brick stores f32 distances for its 8³ interior and
+six normal-stencil faces. Baked material mode also retains the unencoded
+material blend and distance at each material sample. The usual quantization
+and normal generation run after applying new operands. With default hit
+materials, the cache uses 14.16 MiB of GPU storage for 4,096 bricks before
+Grab. Once a sampled deformation is present, atlas normals can require up to
+four layers on each face. The cache then holds 2,441 bricks, including the
+unrounded normal stencil radius at each interior sample. The GPU buffer is
+capped at 24 MiB across all modes, with fewer slots for baked materials.
+Wasm also tracks the ordered active edit IDs for each cached brick.
+
+Reuse requires matching level, grid origin, cell and ordered edit prefix.
+Changing an existing Grab field, changing the maximum deformation spacing
+or undoing an edit invalidates the cache. Evicted bricks and bricks that
+gain a mapped operand replay their complete active lists. Subsequent Add
+and Subtract dabs can only narrow the normal stencil, so they can reuse
+the deformed samples at the original grid resolution. Undo and redo retain
+the original individual dab history.
+With `perf=1`, stream samples report the numbers of edit references sent
+to the shader (`bakeRefs`) and skipped through reuse (`reusedRefs`).
 
 Sculpt publishes expensive Add and Subtract edits coarse-first. The more
 edits a brick has to revisit, the sooner this helps. The fine-cell threshold
@@ -1180,6 +1246,86 @@ node scripts/sculpt_addition_bench.mjs \
   --out /tmp/sdf-sculpt-field-workers.json \
   --out-image /tmp/sdf-sculpt-field-workers.png
 ```
+
+Use `--modes circle-full,circle` to compare full and incremental GPU baking.
+The benchmark holds Add down for 20 revolutions on a 65-pixel-radius circle,
+moves to fresh clay for four revolutions and returns for four more. It reports
+canvas submissions per second, p95 submission gaps, skipped frames, dab latency
+and reuse per two revolutions. Input sampling depends on frame pacing, so check
+the final edit counts too. Add `--grabs 6` to apply six alternating 30 cm
+Grabs along the first circle before timing. Each Grab settles fully before
+the next gesture. The reported dab count excludes those Grabs.
+
+For exact image checks, `--modes parity-full,parity` waits for each submitted
+revision before moving to the next position. It compares the central 480×440
+patch across both bake paths after smooth Add, copper, plastic and Subtract,
+then checks that 12 undos and 12 redos restore the expected patches.
+With `--grabs 6` it also compares the deformed patch before brushing,
+after undoing the last Grab and after redoing it.
+Use the default viewport and symmetry off for this test.
+
+```bash
+node scripts/sculpt_addition_bench.mjs \
+  --url 'http://127.0.0.1:8080/?quality=720&perf_gpu=1' \
+  --modes circle-full,circle --size 25 --out /tmp/sdf-circles.json
+node scripts/sculpt_addition_bench.mjs \
+  --url 'http://127.0.0.1:8080/?quality=720' \
+  --modes parity-full,parity --out-image /tmp/sdf-parity.png
+```
+
+One paired run in headless Chrome 159 on Apple M4 Pro, 1280×720, default
+LOD, 25 cm Add at 50% smoothness and 100% strength, finished with 673 dabs
+in each mode. FPS measures canvas submissions. Latency runs from the sampled
+dab to the submission containing it. Each row represents two revolutions.
+
+| Stroke window | FPS full / incremental | Median latency full / incremental | p95 frame gap full / incremental | Reused references |
+|---|---:|---:|---:|---:|
+| First 48 dabs | 58.0 / 58.0 | 17.9 / 17.9 ms | 20.0 / 20.0 ms | 89.9% |
+| Ending at 288 | 30.8 / 57.7 | 33.3 / 17.8 ms | 56.9 / 19.7 ms | 99.1% |
+| Ending at 480 | 16.8 / 57.7 | 64.0 / 19.1 ms | 90.6 / 19.9 ms | 99.5% |
+| First on fresh clay | 54.2 / 58.1 | 19.7 / 18.0 ms | 20.9 / 20.2 ms | 92.0% |
+| Last on return | 13.6 / 53.0 | 93.4 / 21.4 ms | 126.2 / 20.1 ms | 99.0% |
+
+These timings include worker planning, which still checks the edit history.
+The cache only removes repeated sample evaluation and reference uploads.
+The deterministic check produced identical images at all six checkpoints.
+
+### Repeated Add after Grab
+
+The same browser, hardware, viewport and brush settings with six Grabs
+gave 673 Add dabs in each mode. The table shows the run with incremental
+baking first. Each row covers two revolutions, so intermediate dab counts
+can differ by one between modes.
+
+| Stroke window | FPS full / incremental | Median latency full / incremental | p95 frame gap full / incremental | Reused references |
+|---|---:|---:|---:|---:|
+| First 48 dabs | 57.6 / 57.9 | 18.2 / 18.2 ms | 21.6 / 21.2 ms | 89.3% |
+| Ending at 288 | 19.6 / 57.8 | 54.3 / 18.0 ms | 88.3 / 20.9 ms | 99.0% |
+| Ending at 480–481 | 12.2 / 57.2 | 84.1 / 19.4 ms | 125.8 / 20.9 ms | 99.4% |
+| First on fresh clay | 53.0 / 57.5 | 19.8 / 18.0 ms | 21.6 / 21.7 ms | 89.4% |
+| First on return | 11.8 / 48.2 | 91.5 / 20.9 ms | 142.0 / 39.1 ms | 94.6% |
+| Last on return | 10.8 / 57.0 | 108.2 / 19.7 ms | 157.6 / 20.8 ms | 99.5% |
+
+The first window back on the deformed patch had lower reuse and longer
+frame gaps than the second. An earlier full-first run also finished at
+11.5 / 57.4 FPS with 673 dabs each.
+
+The deterministic replay produced byte-identical PNGs between bake paths
+at all nine checkpoints with default hit materials and again with
+`&sculpt_material=baked`. Each replay finished with six Grabs and 240
+brush dabs. The patches also matched their earlier states after Grab redo
+and after undoing and redoing the 12 Subtract dabs.
+
+```bash
+node scripts/sculpt_addition_bench.mjs \
+  --url 'http://127.0.0.1:8080/?quality=720&perf_gpu=1' \
+  --modes circle,circle-full --size 25 --grabs 6 --out /tmp/sdf-grab-circles.json
+node scripts/sculpt_addition_bench.mjs \
+  --url 'http://127.0.0.1:8080/?quality=720' \
+  --modes parity-full,parity --grabs 6 --out-image /tmp/sdf-grab-parity.png
+```
+
+### Growing edit history
 
 Use `--modes history` to measure latency as the sculpture accumulates edits.
 Each cycle adds 20 smooth spheres and subtracts 20 on the same grid. The

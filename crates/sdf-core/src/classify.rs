@@ -150,11 +150,16 @@ pub fn classify_box(
     let mut result = BoxFold::empty();
     let edits = list.edits();
     let mut acc = result.occ_acc;
+    let mut mapped = crate::bounds::MappedBounds::default();
     for &id in occ_refs {
         let edit = &edits[id as usize];
-        let Some(interval) =
-            undominated_interval(edit, acc, occ_box, list.has_distance_bound(id as usize))
-        else {
+        let Some(interval) = undominated_interval(
+            edit,
+            acc,
+            occ_box,
+            list.has_distance_bound(id as usize),
+            &mut mapped,
+        ) else {
             continue;
         };
         result.occ_ids.push(id);
@@ -176,6 +181,7 @@ pub fn classify_box(
             active_acc,
             act_box,
             list.has_distance_bound(id as usize),
+            &mut mapped,
         ) else {
             continue;
         };

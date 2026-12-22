@@ -29,6 +29,7 @@
 //! away) are what the tests enforce. The margin is the same `PRUNE_MARGIN_H`
 //! window the pruned-tape path uses, so both paths cover the same geometry.
 
+use crate::bounds::MappedBounds;
 use crate::brickmap::{BRICK_SAMPLES, BrickmapDomain, EMPTY_SLOT};
 use crate::edit::{Edit, EditId, EditList, EditOp};
 use crate::interval::Interval;
@@ -286,10 +287,15 @@ pub fn dominance_active_edits_prefix(
     // sound but needlessly wide, and it would make the GPU classifier's
     // `+inf` seed disagree with the CPU policy.
     let mut acc = Interval::new(f64::INFINITY, f64::INFINITY);
+    let mut mapped = MappedBounds::default();
     for (index, edit) in edits.iter().take(end).enumerate() {
-        let Some(interval) =
-            undominated_interval(edit, acc, &brick, list.has_distance_bound(index))
-        else {
+        let Some(interval) = undominated_interval(
+            edit,
+            acc,
+            &brick,
+            list.has_distance_bound(index),
+            &mut mapped,
+        ) else {
             continue;
         };
         out.push(index as EditId);
@@ -310,9 +316,15 @@ pub fn extend_dominance(
     out: &mut Vec<EditId>,
 ) -> Interval {
     let edits = list.edits();
+    let mut mapped = MappedBounds::default();
     for (index, edit) in edits.iter().enumerate().skip(start) {
-        let Some(interval) = undominated_interval(edit, acc, brick, list.has_distance_bound(index))
-        else {
+        let Some(interval) = undominated_interval(
+            edit,
+            acc,
+            brick,
+            list.has_distance_bound(index),
+            &mut mapped,
+        ) else {
             continue;
         };
         out.push(index as EditId);
@@ -327,13 +339,14 @@ pub(crate) fn undominated_interval(
     acc: Interval,
     brick: &Aabb,
     has_distance_bound: bool,
+    mapped: &mut MappedBounds,
 ) -> Option<Interval> {
     let blend = edit.op.blend();
     let lower_limit = match edit.op {
         EditOp::Union | EditOp::SmoothUnion { .. } => acc.hi + blend,
         EditOp::Subtract | EditOp::SmoothSubtract { .. } => blend - acc.lo,
         EditOp::Intersect | EditOp::SmoothIntersect { .. } => {
-            let interval = edit.node.interval(brick);
+            let interval = mapped.interval(&edit.node, brick);
             return (interval.hi > acc.lo - blend).then_some(interval);
         }
     };
@@ -342,7 +355,7 @@ pub(crate) fn undominated_interval(
     if distance > 0.0 && distance >= lower_limit && has_distance_bound {
         return None;
     }
-    let interval = edit.node.interval(brick);
+    let interval = mapped.interval(&edit.node, brick);
     (interval.lo < lower_limit).then_some(interval)
 }
 
@@ -376,9 +389,10 @@ pub fn active_interval(list: &EditList, active: &[EditId], bounds: &Aabb) -> Int
     // (a terrain-only brick used to seed as `[-inf, +inf]`), which makes every
     // published brick bound useless to the edit-reuse proof.
     let mut acc = Interval::new(f64::INFINITY, f64::INFINITY);
+    let mut mapped = MappedBounds::default();
     for &id in active {
         let edit = &edits[id as usize];
-        acc = fold_interval(acc, edit.op, edit.node.interval(bounds));
+        acc = fold_interval(acc, edit.op, mapped.interval(&edit.node, bounds));
     }
     acc
 }

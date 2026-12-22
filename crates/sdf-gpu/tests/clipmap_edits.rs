@@ -1359,3 +1359,199 @@ fn gpu_classifier_shadow_agrees_with_the_cpu_plan() {
     );
     renderer.validate_stream().expect("valid shadowed stream");
 }
+
+#[test]
+fn gpu_incremental_bake_preserves_surface_materials_and_history() {
+    use sdf_core::Material;
+    use sdf_gpu::{ClipmapMaterialSampling, ClipmapNormalSource};
+
+    let ctx = context();
+    let base = Node::sphere(1.0);
+    let list = EditList::from_node(&base).unwrap();
+    let eye = Vec3::new(0.0, 0.0, 3.0);
+    let cam = camera(eye, Vec3::ZERO);
+    let (width, height) = (128, 96);
+    for (sampling, deformed) in [
+        (ClipmapMaterialSampling::Reduced, false),
+        (ClipmapMaterialSampling::Geometry, false),
+        (ClipmapMaterialSampling::Reduced, true),
+        (ClipmapMaterialSampling::Geometry, true),
+    ] {
+        let atlas_side = if deformed { 192 } else { 128 };
+        let make = || {
+            let clipmap = Clipmap::around(config(1, 8.0), eye).unwrap();
+            let plan = ClipmapPlan::plan(&base, clipmap, atlas_capacity(atlas_side)).unwrap();
+            ClipmapRenderer::new_baked_list(
+                ctx.device(),
+                ctx.queue(),
+                &list,
+                plan,
+                ClipmapRenderConfig {
+                    atlas_side,
+                    normals: ClipmapNormalSource::Atlas,
+                    ..render_config(width, height, 1.0)
+                },
+                Some(&sdf_platform_native::NATIVE),
+                sampling,
+            )
+            .unwrap()
+        };
+        let mut full = make();
+        let mut cached = make();
+        cached.enable_incremental_baking();
+        let mut session = EditSession::new(base.clone()).unwrap();
+        let copper = session
+            .add_material(Material::new([184, 115, 51], 0.9, 0.3))
+            .unwrap();
+        let paint = session
+            .add_material(Material::new([30, 65, 220], 0.1, 0.7))
+            .unwrap();
+        let sphere = |x, z| Node::translate(Vec3::new(x, 0.0, z), Node::sphere(0.24));
+        let add = EditOp::SmoothUnion { k: 0.12 };
+        let cut = EditOp::SmoothSubtract { k: 0.08 };
+        if deformed {
+            // Prime the narrow cache with colored clay. The first sampled
+            // warp must preserve those entries and grow up to four layers.
+            session.add_with_material(add, sphere(0.0, 1.0), Some(copper));
+            let revision = session.freeze();
+            publish(&mut full, &revision, eye, Vec3::ZERO, 8192);
+            publish(&mut cached, &revision, eye, Vec3::ZERO, 8192);
+            let mut partial = 0;
+            for dx in [0.09, -0.07, 0.06] {
+                let warp =
+                    sdf_core::Warp::grab(Vec3::new(0.0, 0.0, 1.0), 0.35, Vec3::new(dx, 0.03, 0.0))
+                        .unwrap();
+                let before = session.deformation().with_lattice_scale(6);
+                let committed = before.appended(warp).consolidated();
+                let mut states = vec![before.preview(warp), committed.clone()];
+                if dx < 0.0 {
+                    states.extend([before, committed]); // undo and redo the second Grab
+                }
+                for state in states {
+                    assert!(session.set_deformation(state));
+                    let revision = session.freeze();
+                    publish(&mut full, &revision, eye, Vec3::ZERO, 8192);
+                    let step = publish(&mut cached, &revision, eye, Vec3::ZERO, 8192);
+                    partial += step
+                        .bake_levels
+                        .iter()
+                        .map(|l| l.partial_bricks)
+                        .sum::<usize>();
+                    for renderer in [&mut full, &mut cached] {
+                        renderer
+                            .render(&cam, &settings(width, height), DebugView::Shaded)
+                            .unwrap();
+                    }
+                    let a = full.read_frame().unwrap();
+                    let b = cached.read_frame().unwrap();
+                    if a.gbuffer != b.gbuffer {
+                        let x=&a.gbuffer;
+                        let y=&b.gbuffer;
+                        eprintln!("hits changed {} depths changed {} normals changed {} pixels changed {} max diff {}",
+                        x.hit.iter().zip(&y.hit).filter(|(a,b)|a!=b).count(),
+                        x.depth.iter().zip(&y.depth).filter(|(a,b)|a!=b).count(),
+                        x.normal.iter().zip(&y.normal).filter(|(a,b)|a!=b).count(),
+                        a.image.pixels.iter().zip(&b.image.pixels).filter(|(a,b)|a!=b).count(),
+                        x.depth.iter().zip(&y.depth).map(|(a,b)|(a-b).abs()).fold(0.0f32,f32::max));
+                    }
+                    assert!(
+                        a.gbuffer == b.gbuffer,
+                        "surface mismatch on Grab {}",
+                        revision.number
+                    );
+                    assert!(
+                        a.image.pixels == b.image.pixels,
+                        "shading mismatch on Grab {}",
+                        revision.number
+                    );
+                }
+            }
+            assert!(partial > 0, "Grabs never reused an unchanged sample region");
+        }
+        let mut snapshots = Vec::new();
+        for n in 0..8 {
+            match n {
+                0 => {
+                    session.add(add, sphere(-0.15, 1.0));
+                }
+                1 => {
+                    session.add_with_material(add, sphere(-0.08, 1.05), Some(copper));
+                }
+                2 => {
+                    session.add_with_material(add, sphere(0.08, 1.05), Some(paint));
+                }
+                3 | 5 => {
+                    session.add(cut, sphere(0.0, 1.32));
+                }
+                4 | 6 => assert!(session.undo()),
+                _ => {
+                    session.add(EditOp::Union, sphere(0.12, 1.19));
+                }
+            }
+            let revision = session.freeze();
+            publish(&mut full, &revision, eye, Vec3::ZERO, 8192);
+            let step = publish(&mut cached, &revision, eye, Vec3::ZERO, 8192);
+            let reused: usize = step.bake_levels.iter().map(|l| l.reused_refs).sum();
+            if matches!(n, 2 | 3 | 5 | 7) || (deformed && n <= 1) {
+                assert!(reused > 0, "no cache hit on edit {n}");
+            } else {
+                assert_eq!(reused, 0, "stale prefix at edit {n}");
+            }
+            for renderer in [&mut full, &mut cached] {
+                renderer
+                    .render(&cam, &settings(width, height), DebugView::Shaded)
+                    .unwrap();
+            }
+            let a = full.read_frame().unwrap();
+            let b = cached.read_frame().unwrap();
+            assert!(a.gbuffer == b.gbuffer, "surface mismatch on edit {n}");
+            assert!(
+                a.image.pixels == b.image.pixels,
+                "shading mismatch on edit {n}"
+            );
+            if n == 4 || n == 6 {
+                assert!(b.image.pixels == snapshots[2]);
+            }
+            if n == 5 {
+                assert!(b.image.pixels == snapshots[3]);
+            }
+            if n == 3 {
+                assert!(b.image.pixels != snapshots[2]);
+            }
+            snapshots.push(b.image.pixels);
+
+            // Sample dirty cells around the brush, including the halo-derived normals.
+            let cells = &step.published.as_ref().unwrap().dirty_cells;
+            let mut checked = 0;
+            for &(level, [x, y, z]) in cells {
+                let Some(slot) = full.slot_of(level, (x, y, z)) else {
+                    continue;
+                };
+                let other = cached.slot_of(level, (x, y, z)).unwrap();
+                assert_eq!(
+                    full.read_brick(slot).unwrap(),
+                    cached.read_brick(other).unwrap()
+                );
+                assert_eq!(
+                    full.read_sample_bounds(slot).unwrap(),
+                    cached.read_sample_bounds(other).unwrap()
+                );
+                assert_eq!(
+                    full.read_brick_normals(slot).unwrap(),
+                    cached.read_brick_normals(other).unwrap()
+                );
+                if n > 0 {
+                    assert_eq!(
+                        full.read_material_brick(slot).unwrap(),
+                        cached.read_material_brick(other).unwrap()
+                    );
+                }
+                checked += 1;
+                if checked == 3 {
+                    break;
+                }
+            }
+            assert!(checked > 0, "no resident dirty cells on edit {n}");
+        }
+    }
+}

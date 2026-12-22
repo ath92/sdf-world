@@ -7,7 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏺</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=22" />
-    <link rel="stylesheet" href="./sculpt.css?v=11" />
+    <link rel="stylesheet" href="./sculpt.css?v=13" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -201,6 +201,47 @@
           </div>
         </div>
       </div>
+      <details class="sculpt-lod-panel" id="sculpt-lod-panel">
+        <summary>LOD streaming</summary>
+        <div class="sculpt-lod-controls">
+          <label class="sculpt-field">
+            <span class="sculpt-label">Baseline detail</span>
+            <select id="sculpt-lod-bias" class="sculpt-select">
+              <option value="0">Original</option>
+              <option value="1">+1 finer level (½ spacing)</option>
+            </select>
+          </label>
+          <label class="sculpt-field">
+            <span class="sculpt-label">Baseline load distance (m)</span>
+            <input id="sculpt-lod-bias-distance" class="sculpt-select" type="number" min="0" step="0.1" value="0" />
+          </label>
+          <label class="sculpt-field">
+            <span class="sculpt-label">Extra finest level</span>
+            <select id="sculpt-lod-extra" class="sculpt-select">
+              <option value="off">Off</option>
+              <option value="always">Always</option>
+              <option value="idle">Only when idle</option>
+            </select>
+          </label>
+          <label class="sculpt-field">
+            <span class="sculpt-label">Extra load distance (m)</span>
+            <input id="sculpt-lod-extra-distance" class="sculpt-select" type="number" min="0" step="0.1" value="0" />
+          </label>
+          <p class="sculpt-lod-note">Camera-to-surface distance. 0 = unlimited.</p>
+          <label class="sculpt-field">
+            <span class="sculpt-label">Idle delay</span>
+            <select id="sculpt-lod-delay" class="sculpt-select">
+              <option value="150">150 ms</option>
+              <option value="400" selected>400 ms</option>
+              <option value="1000">1 s</option>
+            </select>
+          </label>
+          <button type="button" id="sculpt-lod-apply">Apply LOD settings</button>
+          <button type="button" id="sculpt-lod-view" aria-pressed="false">Show LOD colors</button>
+          <div id="sculpt-lod-status" role="status">Changing levels rebuilds the clipmap.</div>
+          <div id="sculpt-lod-stats"></div>
+        </div>
+      </details>
       <div class="sculpt-hint">
         <span><b>Drag</b> sculpt</span>
         <span><b>Alt</b> invert brush</span>

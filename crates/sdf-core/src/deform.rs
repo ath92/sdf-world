@@ -939,6 +939,29 @@ impl DeformField {
             for (key, brick) in &self.lattice.bricks {
                 match other.lattice.bricks.get(key) {
                     Some(next) if Arc::ptr_eq(&brick.samples, &next.samples) => {}
+                    Some(next) if self.spacing() == other.spacing() => {
+                        // Only changed lattice vertices and their trilinear
+                        // neighborhoods can affect the inverse map. A small
+                        // Grab may share a brick with a much older deformation.
+                        let mut changed = Aabb::empty();
+                        for (i, (a, b)) in brick.samples.iter().zip(next.samples.iter()).enumerate()
+                        {
+                            if a != b {
+                                let n = DEFORM_BRICK_SIZE;
+                                let p = sample_position(
+                                    *key,
+                                    i % n,
+                                    i / n % n,
+                                    i / (n * n),
+                                    self.spacing(),
+                                );
+                                changed = changed.union(&Aabb::new(p, p));
+                            }
+                        }
+                        if !changed.is_empty() {
+                            regions.push(changed.expand(self.spacing()));
+                        }
+                    }
                     Some(next) => regions.push(brick.support.union(&next.support)),
                     None => regions.push(brick.support),
                 }

@@ -220,7 +220,7 @@ impl BrickmapDomain {
 #[derive(Clone, Debug)]
 pub struct BrickPlan {
     pub domain: BrickmapDomain,
-    /// cell index -> slot, or EMPTY_SLOT.
+    /// Cell index -> slot, EMPTY_SLOT, or UNRESOLVED_SLOT for a deferred clipmap level.
     pub cells: Vec<u32>,
     /// slot -> cell index.
     pub brick_cells: Vec<u32>,
@@ -1660,6 +1660,7 @@ struct Planner {
     /// Leaf bodies (a primitive or a repeat subtree, with ancestor transforms).
     leaves: Vec<Node>,
     has_deformation: bool,
+    mapped_bounds: crate::bounds::MappedBounds,
     /// Leaf identity: exact tape bytes -> leaf index.
     leaf_keys: HashMap<Vec<u8>, u32>,
     tapes: Vec<Tape>,
@@ -1689,6 +1690,7 @@ impl Planner {
             keys: HashMap::new(),
             leaves: Vec::new(),
             has_deformation: false,
+            mapped_bounds: Default::default(),
             leaf_keys: HashMap::new(),
             tapes: Vec::new(),
             memo: Vec::new(),
@@ -1978,7 +1980,7 @@ impl Planner {
                 return Ok(interval);
             }
             if matches!(node, Node::Deform { .. }) {
-                return Ok(node.interval(domain));
+                return Ok(self.mapped_bounds.interval(node, domain));
             }
         }
         let tape_index = self.tape_of(index)?;
