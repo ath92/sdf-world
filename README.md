@@ -2,7 +2,7 @@
 
 # SDF World
 
-**A web-first application for exploring and editing large signed-distance-field worlds.**
+**A web-first 3D sculpting application powered by signed distance fields.**
 
 Rust · Wasm · WebGPU · wgpu · WGSL
 
@@ -13,31 +13,31 @@ Rust · Wasm · WebGPU · wgpu · WGSL
 
 </div>
 
-[![Cake World](artifacts/cake_world.png)](https://www.tomhutman.nl/sdf-world/?scene=cake_world)
+[![Terracotta Portrait in the sculpt workspace](artifacts/sculpt_portrait.png)](https://www.tomhutman.nl/sdf-world/?scene=sculpt_portrait)
 
-*Cake World: a cut-open 94 m layer cake with four sponge houses, built from CSG shells and world-space material regions.*
+*Terracotta Portrait, one of four editable sculptures in the browser workspace.*
 
-The browser viewer (`sdf-web`) is the primary product target. Prioritize browser responsiveness, frame pacing, startup, and memory when making performance decisions, and validate them in a WebGPU browser. The native Rust viewer (`sdf-app`) remains useful for development, profiling, and renderer verification.
+The browser sculpting workspace (`sdf-web`) is the primary product target. Start with a clay sphere or an authored sculpture, then add, carve, grab, mirror, and color the surface using a mouse or touch. Development prioritizes responsive brushes, surface quality, low-latency previews, and a smooth sculpting experience as edits accumulate. The native Rust viewer (`sdf-app`) supports development, profiling, and renderer verification.
 
-SDF World renders large, mutable CSG worlds. A world is an ordered list of signed-distance-field edits; the GPU bakes it into 8³ R8 distance bricks, stores them in one shared atlas, and streams a multi-level clipmap around the camera. Pixels come from the interpolated field, not from evaluating the full CSG tree per ray.
+SDF World represents sculptures using ordered signed-distance-field edits and sparse deformation fields. The GPU bakes the geometry into 8³ R8 distance bricks, stores them in one shared atlas, and streams a multi-level clipmap focused on the visible surface. Pixels come from the interpolated distance field, with material evaluation at the hit.
 
-That keeps kilometre-scale flight cheap and makes the world editable: stamp or cut a sphere, and only the bricks the sphere can touch are rebaked and published. For world scenes, the native app and the browser viewer run the same field-only clipmap path.
+Edits rebake and publish affected bricks incrementally. Grab provides a live GPU preview while dragging and commits the deformation on release. The existing large-world scenes exercise the same renderer's streaming, capacity, and edit behavior as benchmarks and demonstrations.
 
-> **Status** — Active research prototype. The current browser performance baseline is 720p on the reference Apple Silicon machine. See [Status and limitations](#status-and-limitations).
+> **Status** — Active sculpting prototype. Browser performance measurements use the reference Apple Silicon machine. See [Status and limitations](#status-and-limitations) and the [sculpting roadmap](PLAN.md#current-product-direction-browser-sculpting).
 
 ## Highlights
 
-- **Field-only rendering.** 8³ brick samples over 7³ cells, quantized to R8, trilinearly reconstructed at the hit. The browser blends baked per-corner normals by default.
-- **Multi-level clipmap LOD.** Nine nested 64³ pointer grids, 16 m base extent, doubling per level to a ~2 km draw distance, drawing from one shared R8 atlas (512³ for the 2 km world; 768³ when native fine-detail patches are resident). Ring ownership drops bricks covered by finer levels.
-- **Camera-following streaming.** A whole-brick recenter plans and bakes only the entering edge band, then publishes the new stack atomically. The old stack stays on screen until every new brick is ready.
-- **Editable world.** An ordered edit list plus an AABB tree produce per-brick active lists. Sphere add/cut and smooth union/subtract bake only the affected bricks; a moving cut-pipe lets you carve as you walk.
-- **Per-edit materials.** Albedo, metalness, and roughness can be attached to edits, with presets or a custom material edited from color and metalness/roughness controls. Smooth unions blend materials with the same geometric weight as the surface, and hard unions keep a crisp material edge. Scenes without explicit materials keep the clay/paint path; opacity remains a separate, deferred renderer feature.
-- **Native and browser.** `sdf-app` uses winit + egui. `sdf-web` runs the same clipmap renderer through wasm + WebGPU, with a browser edit-planning worker and between-frame streaming.
-- **Built-in test worlds.** Two generated benchmark worlds, a playable cake world, 24 deterministic golden scenes, and periodic-Menger stress cases.
+- **Add and Subtract.** Build or carve clay with adjustable brush size, strength, and smoothness. Undo and redo individual dabs.
+- **Grab.** Pull existing geometry and its materials with a live GPU volume preview and one undoable deformation per gesture.
+- **Mirror symmetry.** Combine X, Y, and Z reflection planes with adjustable offsets, mirrored brush cursors, and optional guides.
+- **Materials.** Apply metal or clay-like finishes with editable color, metalness, and roughness. Smooth unions blend materials along with the geometry.
+- **Desktop and touch sculpting.** A brush shelf, ring cursor, orbit and pan controls, and a compact mobile toolbar.
+- **Incremental field rendering.** GPU-baked distance bricks, fine detail near the visible surface, a shared atlas, and browser edit-planning workers support interactive updates.
+- **Four sculpting scenes.** Clay Sphere, Terracotta Portrait, Pip the Rover, and Snow Cone Cottage.
 
-![Browser viewer on the 2 km world](artifacts/web_large_world.png)
+[![Default Clay Sphere workspace](artifacts/sculpt.png)](https://www.tomhutman.nl/sdf-world/)
 
-*The browser build on `large_world_2km`: nine levels, ~100k bricks, ~38 % of a 512³ atlas, with live sphere editing and sun shadows.*
+*The default Clay Sphere workspace, ready for the first brush stroke.*
 
 ## Quick start
 
@@ -51,13 +51,15 @@ cargo install wasm-bindgen-cli --version 0.2.100
 ./scripts/build_web.sh --serve
 ```
 
-Then open <http://127.0.0.1:8080/>. The browser opens `cake_world` with walking on desktop and drag and pinch navigation on touch devices. Useful URL parameters:
+Then open <http://127.0.0.1:8080/>. The browser opens the `sculpt` Clay Sphere workspace, ready to sculpt immediately. Choose another sculpture from the Scene picker or open a scene using a URL parameter.
 
 ```text
-?scene=large_world&quality=720&pose=hero_eye
-?scene=fbm_world&debug=normal&shadows=0
-?scene=cake_world&autopilot=8&perf=1
 ?scene=sculpt
+?scene=sculpt_portrait
+?scene=sculpt_rover
+?scene=sculpt_snow_cone
+?scene=sculpt&quality=720&perf=1
+?scene=cake_world
 ```
 
 The page must be served over HTTP(S); `file://` will not load the wasm module. The hosted demo is at <https://www.tomhutman.nl/sdf-world/>.
@@ -102,6 +104,25 @@ Backends are `cpu` (f64 reference), `gpu` (tape teacher), `dense` (grid), and `b
 
 ## Controls
 
+### Sculpt workspace
+
+| Action | Desktop | Touch |
+|---|---|---|
+| Sculpt | Drag on the sculpture | One-finger drag on the sculpture |
+| Orbit | Shift+drag or drag off the sculpture | Two-finger drag or drag off the sculpture |
+| Pan | Right drag | Three-finger drag |
+| Zoom | Wheel | Pinch |
+| Add / Subtract / Grab | Brush buttons | Brush buttons |
+| Temporarily invert Add / Subtract | Hold `Alt` | — |
+| Undo / redo | `Z` / `Shift+Z` or buttons | Buttons |
+| Mirror symmetry | `M` or Symmetry settings | Symmetry settings |
+| Adjust brush | Size, Strength, Smooth, and Material controls | Toolbar foldouts |
+| Reset / frame camera | `R` / `G` | More settings |
+
+The Scene picker offers four starting sculptures. See the [full sculpt controls and brush behavior](docs/web-viewer.md#sculpt).
+
+### World and native viewer controls
+
 | Action | Native (`sdf-app`) | Browser |
 |---|---|---|
 | Orbit / look | Left drag | Left drag |
@@ -125,18 +146,21 @@ Backends are `cpu` (f64 reference), `gpu` (tape teacher), `dense` (grid), and `b
 
 The native viewer also has `M` for exact/lossy comparison on the single-cascade brickmap backend, `B` for a full clipmap rebuild, and `N` for the animation demo. The browser keeps its full control reference in [`docs/web-viewer.md`](docs/web-viewer.md#controls).
 
-On touch devices, drag with one finger to look around, pinch with two fingers to move along the camera axis, and tap to use the selected Brush or Shoot action.
+In browser world scenes on touch devices, drag with one finger to look around, pinch with two fingers to move along the camera axis, and tap to use the selected Brush or Shoot action.
 
 ## Scenes
 
 | Scene | What it is |
 |---|---|
+| `sculpt` | Default browser workspace. A matte Clay Sphere for Add/Subtract and Grab, with configurable symmetry, materials, and undo/redo. |
+| `sculpt_portrait` | Terracotta Portrait, an authored head with facial details. |
+| `sculpt_rover` | Pip the Rover, an authored robot sculpture. |
+| `sculpt_snow_cone` | Snow Cone Cottage, an authored cottage sculpture. |
+| `materials` | Material showcase: brushed metal and matte plastic smooth-unioned into clay, a hard-union polished sphere, and two explicit materials blended together. |
+| `cake_world` | A 94 m cut-open layer cake with four houses, biscuit paths, candy, and shell materials that continue through cut surfaces. |
 | `large_world_2km` | Generated 2 × 2 km world: ground, hills, caves, ~400 structures with door and window cutouts, railings, bridges, and scatter rocks. 1,503 edits, nine clipmap levels, ~2 km draw. |
 | `fbm_world_500m` | A 500 m island whose terrain is one 10-octave `FbmTerrain` primitive, using Inigo Quilez's fBMSDF construction. 387 edits, eight levels from a 16 m base, plus native fine-detail patches. |
-| `cake_world` | A 94 m cut-open layer cake with four houses, biscuit paths, candy, and shell materials that continue through cut surfaces. Browser default, with a walk-on-the-frosting spawn. |
-| `sculpt` | A ZBrush-inspired clay workspace: one large matte clay sphere, per-dab Add/Subtract sphere brushes, a Grab deformation brush, one equal icon row for Add/Subtract/Grab, a shelf for size, strength, smoothness, and materials, undo/redo (one entry per dab or deformation gesture), configurable X/Y/Z mirror symmetry with live GPU Grab previews, and a ring cursor. |
 | `three_uprights` | A walkable stone atrium inspired by Escher’s *Relativity*, with three gravity directions and a staircase shared by two of them. |
-| `materials` | Material showcase: brushed metal and matte plastic smooth-unioned into clay, a hard-union polished sphere, and two explicit materials blended together. |
 | `golden:*` | 24 deterministic CSG scenes (Menger sponges, trefoil knot, thin shell, orb cluster, ...) used by CPU/GPU parity and performance tests. |
 | `example:*` | Extra stress scenes and demos, including periodic-repeat Menger sponges (`menger_mod2`, `menger_mod3`) and the clay sculpt workspace (`sculpt`). |
 | presets | `sphere`, `box`, `torus`, `csg`, and `smooth`, available in both viewers and the CLI. |
@@ -146,7 +170,7 @@ On touch devices, drag with one finger to look around, pinch with two fingers to
 ## How it works
 
 ```text
-ordered SDF edits
+ordered SDF edits + sparse deformation fields
         │
         ├── edit BVH + per-brick active lists
         │
@@ -172,7 +196,7 @@ The **exact brickmap**, **dense grid**, and **GPU teacher** backends are retaine
 | [`crates/sdf-core`](crates/sdf-core) | Portable core: scene graph, primitives, CSG, ordered edits, tape compiler, f64 CPU tracer, brick planning/bake, clipmap and streaming logic. |
 | [`crates/sdf-gpu`](crates/sdf-gpu) | wgpu/WGSL renderers: tape teacher, dense grid, brickmap, multi-level clipmap trace/bake, materials, shadows, cut pipe. |
 | [`crates/sdf-app`](crates/sdf-app) | Native winit + egui viewer: scene/backend/resolution pickers, camera, editing, HUD, snapshots. |
-| [`crates/sdf-web`](crates/sdf-web) | Browser shell: wasm-bindgen, WebGPU, DOM HUD, browser edit-planning worker. |
+| [`crates/sdf-web`](crates/sdf-web) | Browser sculpt workspace: wasm-bindgen, WebGPU, desktop and touch brush controls, history, symmetry, browser edit-planning workers. |
 | [`crates/sdf-cli`](crates/sdf-cli) | Headless CPU/GPU/dense/brickmap renderer and scene listing. |
 | [`crates/sdf-harness`](crates/sdf-harness) | Image and G-buffer metrics, deterministic baselines. |
 | `crates/sdf-platform-{native,web}` | Clock/platform services behind the wasm portability boundary. |
@@ -192,7 +216,28 @@ bash ci/metal_verify.sh
 cargo test --workspace
 ```
 
-Measurement examples live in `sdf-gpu`. The committed numbers were captured on the reference M4 Pro; Apple Silicon frame times vary with power state, so compare runs captured under the same conditions.
+### Browser sculpting verification
+
+Run the browser smoke test and sculpting benchmarks against a local release build using the [Chrome/WebGPU setup](docs/web-viewer.md#verification).
+
+```bash
+# Default workspace startup
+node scripts/web_smoke.mjs --out /tmp/sdf-sculpt.png
+
+# Add/Subtract, Grab, and undo/redo
+node scripts/web_smoke.mjs --url 'http://127.0.0.1:8080/?perf=1' \
+  --sculpt-deform --out /tmp/sdf-sculpt-deform.png
+
+# Edit latency over a growing sculpt history
+node scripts/sculpt_addition_bench.mjs --url 'http://127.0.0.1:8080/' \
+  --modes history --history-edits 320 --out /tmp/sdf-sculpt-history.json
+```
+
+Use the [Grab preview benchmark](docs/web-viewer.md#measuring-grab-previews) to measure preview cadence, commit latency, and fine-detail refill. Evaluate startup time, responsiveness, frame pacing, edit history, and memory on desktop and touch workloads in the browser.
+
+### Renderer benchmarks
+
+Native measurement examples live in `sdf-gpu`. The committed numbers were captured on the reference M4 Pro; Apple Silicon frame times vary with power state, so compare runs captured under the same conditions. The world workloads exercise renderer capacity and streaming.
 
 ```bash
 # Plan, bake, and render every committed pose of the 2 km world at 1080p
@@ -207,8 +252,6 @@ cargo run --release -p sdf-gpu --example clipmap_flythrough -- \
 python3 scripts/phase8_gate.py --quick
 ```
 
-The browser has a DevTools-driven smoke test. See [`docs/web-viewer.md`](docs/web-viewer.md#verification) for the Chrome/WebGPU launch setup.
-
 ## Repository layout
 
 ```text
@@ -219,16 +262,16 @@ docs/            Design, implementation, and performance notes
 harness/         Performance JSON and deterministic baselines
 scripts/         Web build, visual review, smoke test, Phase 8 gate
 ci/              CPU smoke gate and Metal verification
-PLAN.md          Target architecture, milestones, and decisions
+PLAN.md          Sculpting roadmap and historical renderer design
 PERF.md          Performance log and negative results
 WEB_PORTABILITY.md  Web-portability contract and decision log
 ```
 
 ## Status and limitations
 
-- **Performance** — On the reference M4 Pro, the browser build sustains about 57 fps static and 45–49 fps flying on the 2 km world at 720p, with a ~5 s first build. For native reference, a camera-only walk in the same world at 720p runs at ~8 ms p50 and 11 ms p95. See the [browser measurements](docs/web-viewer.md#measured).
+- **Performance** — On 2026-12-20, headless Chrome/WebGPU on the reference M4 Pro at 720p measured about 55–57 submitted Grab previews/s on Clay Sphere and Terracotta Portrait (including mirrored strokes). Clay Sphere's 40-dab CSG workload saw median input-to-submit times of 35.9–37.9 ms across symmetry configurations. See the [sculpt measurements](docs/web-viewer.md#symmetry-measurements). Older [world benchmarks](docs/web-viewer.md#measured) provide renderer reference data.
 - **Lossy by design:** the product hit path has no exact per-pixel tape refinement. The teacher, dense grid, and exact brickmap are retained as oracles for bake and parity tests, not as the product image-quality gate.
-- **Browser constraints:** scene generation and initial clipmap planning are synchronous on the main thread. The comfortable tier is 720p.
+- **Browser constraints:** scene generation and initial clipmap planning are synchronous on the main thread. Large Grab pulls can exceed the available brick slots, and deformation commits and fine-detail refinement can take longer than the live preview.
 - **Editing scope:** general editing brushes are spheres with flat or smooth union/subtract; the sculpt workspace uses the same per-dab sphere edits for Add/Subtract plus a Grab deformation brush (undo is per dab or per deformation gesture), and the cut pipe is a fixed capsule cutter. Proof-seeded additions in deformed scenes can use the browser edit-worker pool; revisions that change a deformation map still take the geometric serial path. There are no box or curve brushes, mesh import, or rigid-body physics/collision meshes yet.
 - **Verification scope:** Metal is the verified GPU backend. Vulkan/DX12 compile through wgpu but are not performance targets. CPU-only CI covers correctness and wasm compilation, not rendering parity.
 
@@ -236,7 +279,9 @@ WEB_PORTABILITY.md  Web-portability contract and decision log
 
 | Topic | Document |
 |---|---|
-| Target architecture, milestones, open decisions | [`PLAN.md`](PLAN.md) |
+| Sculpting roadmap, renderer architecture, and historical milestones | [`PLAN.md`](PLAN.md) |
+| Sculpting workspace, brush behavior, controls and benchmarks | [`docs/web-viewer.md#sculpt`](docs/web-viewer.md#sculpt) |
+| Sculpting deformation design and implementation | [`docs/sculpt-deformation-plan.md`](docs/sculpt-deformation-plan.md) |
 | Performance log, measurements, rejected ideas | [`PERF.md`](PERF.md) |
 | Multi-level clipmap design | [`docs/clipmap.md`](docs/clipmap.md) |
 | Camera-following streaming and recentering | [`docs/clipmap-streaming.md`](docs/clipmap-streaming.md) |

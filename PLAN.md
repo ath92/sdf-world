@@ -1,8 +1,33 @@
-# Fast dynamic-SDF game renderer — plan v2
+# SDF World — product direction and renderer plan
 
-**Status:** new direction, 2026-11-16
+**Current direction (2026-12-22):** web-first interactive 3D sculpting. The existing field-only renderer and incremental edit infrastructure support the sculpting product.
 
-**Product priority** — SDF World is web-first. Use browser/Wasm/WebGPU workloads to set performance priorities and validate product gains. See the [browser viewer notes](docs/web-viewer.md) for browser measurements and the [README](README.md) for the project direction.
+## Current product direction: browser sculpting
+
+The default experience is Clay Sphere (`?scene=sculpt`) in `sdf-web`, with an authored sculpture picker. The priority is making it feel natural to build, carve, reshape, and color a sculpture on both desktop and touch devices.
+
+### Priorities
+
+- **Brush experience:** responsive Add/Subtract and Grab, accurate picking and brush cursors, predictable strength and falloff, reliable undo/redo, and mirrored strokes.
+- **Surface and materials:** stable silhouettes and normals while orbiting or editing, consistent material blending and deformation, and finer detail where the user is working.
+- **Sustained interaction:** maintain responsive previews as CSG edits and deformations accumulate. Reduce commit latency, refinement time, and memory pressure, including broad and mirrored strokes.
+- **Browser experience:** improve startup, input responsiveness, frame pacing, desktop and touch navigation, and the usability of the sculpt controls. Use the same WebGPU path across browser capabilities.
+
+### Performance and verification
+
+Use the browser release build on representative desktop and touch workloads. Measure time to first usable frame, input-to-submit and where available GPU completion, changed-preview cadence, release-to-commit latency, time to visible fine detail, frame interval percentiles, and memory. Include Clay Sphere and authored sculptures with short and long edit histories, repeated Grab gestures, and symmetry. The [browser sculpting benchmarks](docs/web-viewer.md#measuring-grab-previews) and [verification scripts](docs/web-viewer.md#verification) provide the current workload definitions and reference measurements.
+
+The native Metal viewer, headless reference renderers, and parity tests support renderer development and correctness. Large World, fBM World, and Cake World serve as renderer and streaming stress cases. Validate product performance claims on sculpting workloads in the browser.
+
+### Architecture
+
+Continue using the ordered SDF edit representation, field-only clipmap geometry, shared brick atlas, and incremental publication. Sculpt adds sparse inverse deformation fields, GPU volume previews, hit-point material evaluation, and browser edit-planning workers. See the [sculpt deformation plan](docs/sculpt-deformation-plan.md), [materials plan](docs/materials-plan.md), and [web-portability contract](WEB_PORTABILITY.md).
+
+---
+
+## Historical renderer plan (2026-11-16)
+
+The numbered sections below preserve the original game-world renderer design, implementation milestones, and reference targets. Use the current product direction above to prioritize new work. The original targets describe the world-scale renderer benchmark program.
 
 **Native reference target for this plan** — 60 fps at 1080p on Apple Silicon/Metal, with a ~2 km draw distance over a 2 × 2 km world and runtime SDF edits.
 

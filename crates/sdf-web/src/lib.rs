@@ -1,4 +1,4 @@
-//! Browser viewer for the field-only SDF clipmap.
+//! Browser sculpting workspace and viewer for the field-only SDF clipmap.
 //!
 //! The native `sdf-app` shell owns winit and egui. This crate is the same
 //! renderer without a window system: WebGPU through `wgpu`, a DOM HUD, and a
@@ -6,7 +6,7 @@
 //! product clipmap path; the teacher/brickmap debug backends stay native.
 //!
 //! Query parameters (also handy for captures):
-//!   `scene=large_world|fbm_world|mesh_csg|cake_world_mesh|csg|golden:menger|example:...`
+//!   `scene=sculpt|sculpt_portrait|sculpt_rover|sculpt_snow_cone|cake_world|large_world|fbm_world|mesh_csg|cake_world_mesh|csg|golden:menger|example:...` (default: `sculpt`)
 //!   `quality=540|720|900|1080`
 //!   `pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave`
 //!   `debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow|bricks`

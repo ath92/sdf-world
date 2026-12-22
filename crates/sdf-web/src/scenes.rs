@@ -216,7 +216,7 @@ impl SceneId {
 }
 
 pub fn default_scene() -> SceneId {
-    SceneId::Example(CAKE_WORLD_NAME)
+    SceneId::Example(SCULPT_NAME)
 }
 
 pub fn load(id: SceneId) -> Result<LoadedScene, String> {

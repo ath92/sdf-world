@@ -1,11 +1,12 @@
-# Browser viewer: wasm + WebGPU
+# Browser sculpting workspace: Wasm + WebGPU
 
-`crates/sdf-web` is the browser shell for the field-only clipmap. It is the
-product renderer without a window system: WebGPU through `wgpu`, a DOM HUD, and
-a timer-driven frame loop. The native `sdf-app` keeps winit/egui and the debug
-backends; this shell deliberately has one backend, the clipmap.
+`crates/sdf-web` is the primary product shell for interactive SDF sculpting.
+It uses WebGPU through `wgpu`, desktop and touch sculpt controls, and a
+timer-driven frame loop. The field-only clipmap provides geometry for both the
+sculpt workspace and the world demos. The native `sdf-app` keeps winit/egui
+and the debug backends for renderer development and verification.
 
-![Browser clipmap viewer on the 2 km world](../artifacts/web_large_world.png)
+![Default Clay Sphere workspace](../artifacts/sculpt.png)
 
 ## Run it
 
@@ -25,14 +26,22 @@ python3 -m http.server 8080 --directory web
 ```
 
 Open <http://127.0.0.1:8080/>. The page must be served over HTTP(S); `file://`
-will not load the wasm module. The viewer loads `cake_world` by default. Click
-**Start** over the rendered scene to begin. With desktop controls,
-**Start** captures the pointer and begins in walking mode by default. The brush
-starts in **Smooth subtract** mode with a **0.5 m** radius and **80%** smoothness.
+will not load the wasm module. The viewer loads `sculpt` (Clay Sphere) by
+default and opens directly with the Add brush selected, without a Start click
+or pointer capture. Choose another sculpture from the Scene picker. See
+[Sculpt](#sculpt) for desktop and touch controls and brush behavior.
+
+Open `?scene=cake_world` or another world scene to use the world viewer. In
+Cake World, click **Start** to begin; on desktop it captures the pointer and
+starts walking. The world brush starts in **Smooth subtract** mode with a
+**0.5 m** radius and **80%** smoothness.
 
 `--dev` builds an unoptimized wasm binary (fast to compile, much slower to run).
 
 ## Controls
+
+The [sculpt controls](#sculpt) are used in all four sculpting scenes. The
+controls below apply to the world viewer and renderer demos.
 
 Touch-capable devices and viewports up to **720 CSS pixels** wide start with
 walking disabled. Drag with one finger to swivel the view in place. Spread
@@ -102,7 +111,7 @@ edits, and undo history.
 Useful for sharing a view and for captures:
 
 ```
-?scene=cake_world|cake_world_mesh|sculpt|three_uprights|mesh_csg|materials|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
+?scene=sculpt|sculpt_portrait|sculpt_rover|sculpt_snow_cone|cake_world|cake_world_mesh|three_uprights|mesh_csg|materials|large_world|fbm_world|csg|golden:menger|example:...   default: sculpt
 &quality=540|720|900|1080                                     default: 720
 &pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave         world camera pose
 &debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow|bricks
@@ -173,8 +182,8 @@ the material-atlas size.
 
 ![Sculpt workspace with the custom material editor and a custom metal stroke](../artifacts/sculpt_material_editor.png)
 
-Open `?scene=sculpt` (aliases: `clay`, `zbrush`) for a ZBrush-inspired clay
-workspace. It opens directly without a Start click or pointer capture. The
+The browser opens the clay workspace by default (`?scene=sculpt`; aliases:
+`clay`, `zbrush`). It opens directly without a Start click or pointer capture. The
 scene starts as one large matte clay sphere with a streaming clipmap focused
 on the visible surface, a neutral studio sweep instead of the daylight sky,
 and the game HUD is replaced by a brush shelf. Use its **Scene** picker to start
@@ -211,7 +220,7 @@ shading work as the number of colored edits grows. Append
 | Material select | Material for new **+ Add** dabs: Inherit surface · Brushed metal · Polished metal · Copper · Matte plastic · Custom |
 | Color / Metal / Rough | Edit the active material's albedo, metalness, and roughness; changes fork the preset/inherit values into Custom |
 | Size slider / `[` `]` | Brush radius, 5–80 cm (for Grab the readout shows the effective radius; the authored examples scale it) |
-| Strength slider | Scale Grab, 10–100% |
+| Strength slider | Control Add/Subtract dab depth or Grab displacement, 10–100% |
 | Smooth slider | Blend width as a percentage of the radius |
 | Symmetry / `M` | Enable or disable mirrored sculpting |
 | X / Y / Z (Symmetry) | Select one or more reflection planes |
@@ -247,7 +256,7 @@ entry. The sculpt header's swatch and subtitle preview the selected material.
 The ring cursor shows the projected brush radius at the surface under the
 pointer, dims off the sculpture, and turns warm when the brush is subtracting.
 On touch devices, one finger follows the same sculpt-or-orbit rule, while two
-fingers orbit and pinch-zoom around the sculpture. The shelf's Undo and Redo
+fingers orbit and pinch-zoom around the sculpture and three fingers pan. The shelf's Undo and Redo
 buttons mirror `Z` and `Shift+Z`.
 
 The sculpt workspace opens facing along the negative Z axis, centered on the
@@ -1024,6 +1033,10 @@ resolution. Timestamp samples can be sparse when the GPU is backed up.
 
 ## Measured
 
+These world and preset measurements are renderer reference data. For product
+sculpting performance, see [Grab preview measurements](#measuring-grab-previews)
+and the [sculpting benchmarks](#verification).
+
 Apple M4 Pro, Chrome 158 (headless `--headless=new` with WebGPU), Metal WebGPU
 adapter, 720p output, HUD frame interval. These captures used field normals.
 
@@ -1127,9 +1140,7 @@ viewer's `window.__sdfReady` bridge, reads the HUD, and writes a screenshot:
 
 python3 -m http.server 8080 --directory web &
 
-node scripts/web_smoke.mjs \
-  --url "http://127.0.0.1:8080/?scene=large_world&quality=720&pose=hero_eye" \
-  --fly --out artifacts/web_large_world.png
+node scripts/web_smoke.mjs --out /tmp/sdf-sculpt.png
 ```
 
 The same script can exercise the Sculpt deformation brush in the browser. It
@@ -1141,7 +1152,7 @@ undo individually.
 
 ```bash
 node scripts/web_smoke.mjs \
-  --url "http://127.0.0.1:8080/?scene=sculpt&perf=1" \
+  --url "http://127.0.0.1:8080/?perf=1" \
   --sculpt-deform --width 1280 --height 720 --warps 12 \
   --perf-out /tmp/sdf-sculpt-deform.json --out artifacts/sculpt_deform.png
 ```
@@ -1199,17 +1210,22 @@ render. The viewer exposes `__sdfReady`, `__sdfBuildMs`, `__sdfScene`, `__sdfErr
 `__sdfPointerLocked`, and throttled `__sdfFrames`/`__sdfCamera`/`__sdfTiming`
 values for probes.
 
-The harness intercepts the Start button's `requestPointerLock` call and
-simulates pointer capture and release for headless Chrome. It also checks that
-**H** shows and hides the UI. Run it without a scene override to test the
-default world and brush settings. Use `--fly` to keep gravity from changing a
-camera pose for a capture.
+Run the harness without a scene override to test the default Clay Sphere
+startup, including the selected Add brush and the absence of a Start overlay
+or pointer capture. Use `--touch` to verify startup in an emulated portrait
+viewport. For brush gesture and symmetry checks, use `--sculpt-deform` or
+`--sculpt-symmetry` with `?perf=1`.
 
-Use the default world with `--touch` to check one-finger swivel, right-drag
-pan, pinching, and both tap actions in an emulated portrait viewport.
+For explicit world scenes the harness intercepts the Start button's
+`requestPointerLock` call, simulates pointer capture and release, and checks
+that **H** shows and hides the UI. Use `--fly` to keep gravity from changing a
+camera pose for a capture. Use `?scene=cake_world` with `--touch` to check the
+world's one-finger swivel, right-drag pan, pinch, and tap actions.
 
 ```bash
 node scripts/web_smoke.mjs --url "http://127.0.0.1:8080/?quality=540" \
+  --touch --out /tmp/sdf-sculpt-touch.png
+node scripts/web_smoke.mjs --url "http://127.0.0.1:8080/?scene=cake_world&quality=540" \
   --touch --out /tmp/sdf-touch.png
 ```
 
@@ -1296,10 +1312,11 @@ and per-stamp undo reached a later submission.
 
 ## Next steps
 
-- Move scene generation and clipmap planning off the main thread (worker pool or
-  a chunked async planner) to remove the multi-second first-build freeze.
-- Bound the coarse origin updates that still delay near coverage during sprints
-  and reversals. Track time to visible fine coverage as well as frame pacing.
-- Adaptive output resolution from measured frame time.
-- Reduce worker planning time for broad strokes and queue waits during
-  simultaneous camera motion.
+- Reduce startup and scene-switch latency in the sculpt workspace, including
+  main-thread scene generation and initial clipmap planning.
+- Reduce broad and mirrored stroke commit latency and time to visible fine
+  detail, including Grab and Add/Subtract over deformed surfaces.
+- Keep brush previews, picking, material blending, and frame pacing responsive
+  over long edit histories and while orbiting sculptures.
+- Measure atlas and preview memory, desktop and touch input responsiveness, and
+  output quality in representative browser sculpting sessions.

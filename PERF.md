@@ -1,5 +1,7 @@
 # Performance log — `perf/scale-and-throughput`
 
+Current product performance priorities are browser sculpting workloads. See the [sculpting roadmap](PLAN.md#current-product-direction-browser-sculpting) and [browser benchmark notes](docs/web-viewer.md#measuring-grab-previews). This log preserves the renderer's historical measurements and experiments.
+
 Working notes for the performance pass on the brickmap renderer and the tape
 interpreter. Measurements are 1280×720 on the reference Apple M4 Pro (Metal).
 Baselines are checked in under `harness/perf/`.

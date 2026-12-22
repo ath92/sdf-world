@@ -2,6 +2,7 @@
 // Headless-browser smoke test for the web clipmap viewer.
 //
 // Usage:
+//   node scripts/web_smoke.mjs --out /tmp/sdf-sculpt.png
 //   node scripts/web_smoke.mjs --url http://127.0.0.1:8080/?scene=csg \
 //     --fly --out artifacts/web_csg.png [--timeout 180] [--port 9222]
 //
@@ -296,9 +297,10 @@ const probe = `
     stats: text('hud-stats'),
     stream: text('hud-stream'),
     status: text('hud-status'),
+    sculpt: document.getElementById('view').hasAttribute('data-sculpt-mode'),
     editMode: document.getElementById('edit-mode').value,
-    brush: text('brush-value'),
-    smoothness: text('smooth-value'),
+    brush: Number(document.getElementById('brush').value).toFixed(2) + ' m',
+    smoothness: document.getElementById('smoothness').value + '%',
     uiHidden: document.getElementById('viewer-ui').hidden,
     startVisible: !document.getElementById('start').hidden,
     overlay: document.getElementById('overlay').style.display,
@@ -362,6 +364,22 @@ async function pressKey(code, key) {
   await send('Input.dispatchKeyEvent', { type: 'keyUp', code, key });
 }
 
+const query = new URL(url).searchParams;
+if (!query.has('scene') && (state.scene !== 'sculpt' || !state.sculpt)) {
+  throw new Error(`expected Clay Sphere as the default scene, got ${state.scene}`);
+}
+const sculpt = state.sculpt;
+if (sculpt && !await waitFor(`(() => {
+  const tool = document.getElementById('${touch ? 'sculpt-m-add' : 'sculpt-add'}');
+  return document.getElementById('start').hidden &&
+    getComputedStyle(document.getElementById('overlay')).display === 'none' &&
+    getComputedStyle(document.getElementById('viewer-ui')).display === 'none' &&
+    tool.getAttribute('aria-pressed') === 'true' && tool.getBoundingClientRect().width > 0 &&
+    window.__sdfPointerLocked === false && window.__sdfFrames > ${state.frames};
+})()`)) {
+  throw new Error('expected Sculpt to open with Add selected, without Start or pointer capture');
+}
+
 if (args.has('sculpt-symmetry')) {
   const { symmetrySmoke } = await import('./sculpt_symmetry_smoke.mjs');
   try {
@@ -384,6 +402,20 @@ if (args.has('sculpt-deform')) {
   process.exit(0);
 }
 
+if (sculpt) {
+  // Sculpt starts directly, so the world Start and navigation checks below
+  // do not apply. The sculpt-specific flags exercise its brush gestures.
+  const shot = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+  writeFileSync(out, Buffer.from(shot.data, 'base64'));
+  const final = await send('Runtime.evaluate', { expression: probe, returnByValue: true });
+  const summary = JSON.parse(final.result.value);
+  const ok = !summary.error && exceptions.length === 0;
+  console.log(JSON.stringify({ ok, out, console: consoleLines, exceptions, ...summary }, null, 2));
+  await send('Page.close');
+  socket.close();
+  process.exit(ok ? 0 : 1);
+}
+
 if (!state.startVisible || !state.uiHidden || state.frames < 1) {
   throw new Error('expected a Start button over a rendered scene with the UI hidden');
 }
@@ -392,14 +424,13 @@ if (!await waitFor(`window.__sdfFrames > ${state.frames} &&
     window.__sdfCamera === ${JSON.stringify(state.camera)} && window.__sdfEdits === 0`)) {
   throw new Error('expected rendering to continue behind Start with the camera and edits paused');
 }
-const query = new URL(url).searchParams;
 if (state.scene === 'cake_world' && !query.has('autopilot') &&
     state.camera !== 'eye -10.00,5.65,34.00 target -8.00,5.50,10.00') {
   throw new Error(`expected the Cake World walking spawn, got ${state.camera}`);
 }
-if (!query.has('scene') && query.get('stream') !== '0' && !query.has('autopilot')) {
+if (state.scene === 'cake_world' && query.get('stream') !== '0' && !query.has('autopilot')) {
   const mode = touch ? 'flight' : 'walking';
-  if (state.scene !== 'cake_world' || !state.status.includes(` · ${mode} · `) ||
+  if (!state.status.includes(` · ${mode} · `) ||
       state.editMode !== '4' || state.brush !== '0.50 m' || state.smoothness !== '80%') {
     throw new Error(`unexpected default viewer settings: ${JSON.stringify(state)}`);
   }
@@ -661,7 +692,7 @@ if (args.has('brush')) {
       range.dispatchEvent(new Event('input', { bubbles: true }));
     })()`,
   });
-  await waitFor(`document.getElementById('brush-value').textContent === '${radius.toFixed(2)} m'`);
+  await waitFor(`Number(document.getElementById('brush').value) === ${radius}`);
 }
 if (args.has('smoothness')) {
   const percent = Number(args.get('smoothness'));
@@ -672,7 +703,7 @@ if (args.has('smoothness')) {
       range.dispatchEvent(new Event('input', { bubbles: true }));
     })()`,
   });
-  await waitFor(`document.getElementById('smooth-value').textContent === '${percent}%'`);
+  await waitFor(`Number(document.getElementById('smoothness').value) === ${percent}`);
 }
 for (let i = 0; i < brushPresses; i++) {
   await send('Input.dispatchKeyEvent', {

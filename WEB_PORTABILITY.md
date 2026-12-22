@@ -1,6 +1,6 @@
 # Web-portability contract and decision log
 
-**Decision** — The browser application (`sdf-web`, Wasm + WebGPU) is the primary product target. Apple Silicon/Metal remains the native verification target, and `sdf-app` provides native debugging and profiling.
+**Decision** — Interactive sculpting in the browser application (`sdf-web`, Wasm + WebGPU) is the primary product target. Apple Silicon/Metal remains the native verification target, and `sdf-app` provides native debugging and profiling. Use the sculpting workloads in [the browser viewer notes](docs/web-viewer.md#sculpt) to validate product performance.
 **Verification scope:** image and performance verification still runs on a Metal-capable Mac (native) plus headless Chrome for the web shell; there is no CPU-only or software-rasterizer verification pipeline.
 **Status:** `ci/gate.sh` is the CPU smoke gate (wasm32 checks, naga validation, forbidden-native-API scan); Metal parity tests are run by `ci/metal_verify.sh`; `scripts/web_smoke.mjs` captures the browser viewer through DevTools.
 **Purpose** — Define the WebGPU baseline and record how the renderer stays usable across browser capabilities.
