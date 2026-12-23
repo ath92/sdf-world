@@ -213,7 +213,9 @@ when the first materialized revision arrives.
 The trace uses a metallic-roughness model: direct sun GGX specular with the
 existing shadow visibility, plus a procedural sky/studio environment reflection.
 There are no screen-space reflections or GI, and transparent materials are not
-rendered yet. Scenes without explicit materials keep the legacy shading path.
+rendered yet. Sculpt's inherited base material has 50% roughness and uses this
+shading even before explicit materials are added. Other scenes without explicit
+materials keep the legacy shading path.
 The material atlas uses two RGBA8 3D textures. The regular clipmap bakes 4³
 material samples per brick, using 128 MiB with a 512³ distance atlas or 54 MiB
 with the browser showcase's 384³ atlas. Sculpt's baked comparison mode uses
@@ -337,6 +339,11 @@ additive dabs, so a metal or plastic dab smooth-unions into the sculpture,
 while subtract dabs carve the material already there. Editing any material
 value while a preset or Inherit surface is selected forks it into the Custom
 entry. The Material button's swatch previews the selected material.
+
+Terracotta Portrait, Pip the Rover, and Snow Cone Cottage are assembled from
+material-bearing parts. With **Inherit surface**, each Add dab takes the dominant
+material at its picked surface on the stroke's press snapshot. The dab retains
+that material as it grows and blends into adjoining parts.
 
 The workspace fills the viewport at its actual aspect ratio.
 

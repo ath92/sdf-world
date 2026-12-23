@@ -373,6 +373,40 @@ impl EditList {
         state
     }
 
+    /// The palette material contributing most strongly at a picked surface.
+    /// Use the material fold's weights so a new solid can borrow a material
+    /// from a smooth seam without adding a new palette entry for every dab.
+    pub fn dominant_material_at(&self, p: Vec3) -> Option<Material> {
+        if self.materials.is_empty() {
+            return None;
+        }
+        let mut acc = f64::INFINITY;
+        let mut weights = vec![0.0; self.materials.len()];
+        for edit in &self.edits {
+            let d = edit.node.eval(p);
+            if let Some(id) = edit.material.filter(|&id| (id as usize) < weights.len()) {
+                let weight = match edit.op {
+                    EditOp::Union if d < acc => 1.0,
+                    EditOp::SmoothUnion { k } => smooth_union_weight(acc, d, k),
+                    _ => 0.0,
+                };
+                if weight > 0.0 {
+                    for previous in &mut weights {
+                        *previous *= 1.0 - weight;
+                    }
+                    weights[id as usize] += weight;
+                }
+            }
+            acc = edit.op.fold(acc, d);
+        }
+        weights
+            .into_iter()
+            .zip(self.materials.iter().copied())
+            .filter(|(weight, _)| *weight > 0.0)
+            .max_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, material)| material)
+    }
+
     /// Fold the list back into an authoring graph.
     ///
     /// Plain unions are batched into one n-ary node to keep the graph shallow.

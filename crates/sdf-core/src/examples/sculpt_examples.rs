@@ -1,5 +1,6 @@
-//! Editable studio pieces for the sculpt shelf. Colour travels with the edit
-//! list, so it follows the geometry when a brush adds or cuts material.
+//! Editable studio pieces for the sculpt shelf. Each solid part is a
+//! material-bearing edit. Local CSG constructs a single shaped part, such as
+//! a hollow ear or polygonal frustum, with one material throughout.
 
 use std::f64::consts::TAU;
 
@@ -64,12 +65,39 @@ fn colour(list: &mut EditList, rgb: [u8; 3], roughness: f32) -> MaterialId {
         .expect("authored sculpt material")
 }
 
-fn paint(list: &mut EditList, material: MaterialId, node: Node) {
+fn add_part(list: &mut EditList, material: MaterialId, node: Node) {
     list.push_with_material(
         EditOp::Union,
         Node::scale_exact(SCULPT_EXAMPLE_SCALE, node),
         Some(material),
     );
+}
+
+fn add_parts(list: &mut EditList, material: MaterialId, parts: impl IntoIterator<Item = Node>) {
+    for part in parts {
+        add_part(list, material, part);
+    }
+}
+
+fn blend_part(list: &mut EditList, material: MaterialId, node: Node, k: f64) {
+    list.push_with_material(
+        EditOp::SmoothUnion {
+            k: k * SCULPT_EXAMPLE_SCALE,
+        },
+        Node::scale_exact(SCULPT_EXAMPLE_SCALE, node),
+        Some(material),
+    );
+}
+
+fn cut_part(list: &mut EditList, node: Node, k: f64) {
+    let op = if k > 0.0 {
+        EditOp::SmoothSubtract {
+            k: k * SCULPT_EXAMPLE_SCALE,
+        }
+    } else {
+        EditOp::Subtract
+    };
+    list.push(op, Node::scale_exact(SCULPT_EXAMPLE_SCALE, node));
 }
 
 fn ball(center: Vec3, radius: f64) -> Node {
@@ -110,8 +138,10 @@ fn bar(from: Vec3, to: Vec3, radius: f64) -> Node {
     )
 }
 
-fn line(points: &[Vec3], radius: f64) -> Node {
-    Node::union(points.windows(2).map(|pair| bar(pair[0], pair[1], radius)))
+fn line(points: &[Vec3], radius: f64) -> impl Iterator<Item = Node> + '_ {
+    points
+        .windows(2)
+        .map(move |pair| bar(pair[0], pair[1], radius))
 }
 
 fn pedestal(radius: f64, bottom: f64, top: f64) -> Node {
@@ -128,11 +158,20 @@ fn pedestal(radius: f64, bottom: f64, top: f64) -> Node {
 fn portrait() -> EditList {
     use Vec3 as V;
 
+    let mut scene = EditList::default();
+    let clay = colour(&mut scene, [200, 125, 92], 0.86);
+    let lips = colour(&mut scene, [157, 76, 61], 0.72);
+    let hair = colour(&mut scene, [42, 59, 61], 0.81);
+    let crest = colour(&mut scene, [57, 80, 79], 0.74);
+    let gold = colour(&mut scene, [226, 160, 69], 0.42);
+
     // A long cranium, tapering jaw and broad cheek planes set the silhouette.
     let skull = oval(V::new(0.0, 0.54, -0.04), V::new(0.70, 0.80, 0.61));
     let jaw = oval(V::new(0.0, 0.05, 0.11), V::new(0.55, 0.57, 0.53));
     let chin = oval(V::new(0.0, -0.36, 0.31), V::new(0.31, 0.22, 0.31));
-    let mut head = Node::smooth_union(Node::smooth_union(skull, jaw, 0.18), chin, 0.10);
+    add_part(&mut scene, clay, skull);
+    blend_part(&mut scene, clay, jaw, 0.18);
+    blend_part(&mut scene, clay, chin, 0.10);
     for side in [-1.0, 1.0] {
         let cheek = oval(V::new(side * 0.39, 0.22, 0.28), V::new(0.262, 0.251, 0.271));
         let socket = oval(
@@ -148,47 +187,45 @@ fn portrait() -> EditList {
             V::new(side * 0.737, 0.32, 0.105),
             V::new(0.080, 0.139, 0.090),
         );
-        head = Node::smooth_union(head, cheek, 0.115);
-        head = Node::smooth_difference(head, socket, 0.025);
-        head = Node::smooth_union(head, lid, 0.044);
-        head = Node::smooth_union(head, Node::difference(ear, ear_cup), 0.062);
+        blend_part(&mut scene, clay, cheek, 0.115);
+        cut_part(&mut scene, socket, 0.025);
+        blend_part(&mut scene, clay, lid, 0.044);
+        blend_part(&mut scene, clay, Node::difference(ear, ear_cup), 0.062);
     }
 
     let neck = oval(V::new(0.0, -0.60, -0.03), V::new(0.34, 0.46, 0.36));
     let shoulders = oval(V::new(0.0, -1.025, -0.08), V::new(0.83, 0.25, 0.48));
-    let bust = Node::smooth_union(head, Node::smooth_union(neck, shoulders, 0.17), 0.16);
+    blend_part(
+        &mut scene,
+        clay,
+        Node::smooth_union(neck, shoulders, 0.17),
+        0.16,
+    );
     let bridge = oval(V::new(0.0, 0.348, 0.525), V::new(0.104, 0.259, 0.163));
     let tip = oval(V::new(0.0, 0.158, 0.651), V::new(0.132, 0.098, 0.142));
     let nose = Node::smooth_union(bridge, tip, 0.083);
-    let mut bust = Node::smooth_union(bust, nose, 0.095);
+    blend_part(&mut scene, clay, nose, 0.095);
     for x in [-0.100, 0.100] {
-        bust = Node::smooth_union(bust, ball(V::new(x, 0.112, 0.638), 0.078), 0.06);
-        bust = Node::difference(
-            bust,
+        blend_part(&mut scene, clay, ball(V::new(x, 0.112, 0.638), 0.078), 0.06);
+        cut_part(
+            &mut scene,
             oval(V::new(x, 0.061, 0.719), V::new(0.040, 0.036, 0.056)),
+            0.0,
         );
     }
 
-    let mut scene = EditList::default();
-    let clay = colour(&mut scene, [200, 125, 92], 0.86);
-    let lips = colour(&mut scene, [157, 76, 61], 0.72);
-    let hair = colour(&mut scene, [42, 59, 61], 0.81);
-    let crest = colour(&mut scene, [57, 80, 79], 0.74);
-    let gold = colour(&mut scene, [226, 160, 69], 0.42);
-
-    paint(&mut scene, clay, bust);
-    paint(
+    add_parts(
         &mut scene,
         lips,
-        Node::union([
+        [
             oval(V::new(-0.076, -0.121, 0.633), V::new(0.137, 0.038, 0.050)),
             oval(V::new(0.076, -0.121, 0.633), V::new(0.137, 0.038, 0.050)),
             oval(V::new(0.0, -0.177, 0.620), V::new(0.182, 0.042, 0.052)),
-        ]),
+        ],
     );
     for s in [-1.0, 1.0] {
         // A soft crease over each closed lid gives the face a resting expression.
-        paint(
+        add_parts(
             &mut scene,
             lips,
             line(
@@ -202,7 +239,7 @@ fn portrait() -> EditList {
                 0.021,
             ),
         );
-        paint(
+        add_parts(
             &mut scene,
             hair,
             line(
@@ -215,26 +252,26 @@ fn portrait() -> EditList {
                 0.027,
             ),
         );
-        paint(
+        add_parts(
             &mut scene,
             gold,
-            Node::union([
+            [
                 ball(V::new(s * 0.709, 0.101, 0.105), 0.058),
                 Node::translate(
                     V::new(s * 0.721, -0.047, 0.117),
                     Node::rotate_x(1.39, Node::torus(0.108, 0.023)),
                 ),
-            ]),
+            ],
         );
     }
 
     // The rear cap leaves the face open. The overlapping front locks follow
     // an asymmetric part above the brows and read as carved ribbons in orbit.
     let cap = oval(V::new(0.0, 0.77, -0.235), V::new(0.755, 0.677, 0.566));
-    paint(
+    add_parts(
         &mut scene,
         hair,
-        Node::union([
+        [
             cap,
             rotated_oval(V::new(-0.27, 1.051, 0.18), V::new(0.51, 0.308, 0.413), 0.44),
             rotated_oval(
@@ -243,12 +280,12 @@ fn portrait() -> EditList {
                 -0.58,
             ),
             oval(V::new(0.06, 0.53, -0.68), V::new(0.39, 0.36, 0.275)),
-        ]),
+        ],
     );
-    paint(
+    add_parts(
         &mut scene,
         crest,
-        Node::union([
+        [
             rotated_oval(V::new(-0.26, 1.157, 0.17), V::new(0.51, 0.165, 0.387), 0.48),
             rotated_oval(
                 V::new(-0.30, 1.015, 0.36),
@@ -260,10 +297,10 @@ fn portrait() -> EditList {
                 V::new(0.305, 0.128, 0.255),
                 -0.68,
             ),
-        ]),
+        ],
     );
-    paint(&mut scene, hair, pedestal(0.65, -1.36, -1.105));
-    paint(
+    add_part(&mut scene, hair, pedestal(0.65, -1.36, -1.105));
+    add_part(
         &mut scene,
         gold,
         Node::translate(V::new(0.0, -1.285, 0.0), Node::torus(0.647, 0.018)),
@@ -284,27 +321,27 @@ fn rover() -> EditList {
     let screen = colour(&mut scene, [22, 37, 53], 0.33);
     let mint = colour(&mut scene, [157, 247, 215], 0.35);
 
-    paint(&mut scene, dark_teal, pedestal(0.80, -1.24, -1.07));
-    paint(
+    add_part(&mut scene, dark_teal, pedestal(0.80, -1.24, -1.07));
+    add_part(
         &mut scene,
         cream,
         Node::translate(V::new(0.0, -1.186, 0.0), Node::torus(0.794, 0.023)),
     );
     for x in [-0.32, 0.32] {
-        paint(
+        add_parts(
             &mut scene,
             rubber,
-            Node::union([
+            [
                 soft_box(V::new(x, -0.985, 0.105), V::new(0.226, 0.110, 0.321), 0.075),
                 bar(V::new(x, -0.912, -0.04), V::new(x, -0.465, -0.04), 0.107),
-            ]),
+            ],
         );
-        paint(
+        add_part(
             &mut scene,
             enamel,
             soft_box(V::new(x, -0.909, 0.12), V::new(0.218, 0.116, 0.297), 0.095),
         );
-        paint(
+        add_part(
             &mut scene,
             cream,
             soft_box(V::new(x, -0.919, 0.339), V::new(0.169, 0.076, 0.082), 0.055),
@@ -321,26 +358,26 @@ fn rover() -> EditList {
         (V::new(-0.451, -0.17, 0.00), left_elbow, left_wrist),
         (V::new(0.445, -0.18, 0.02), right_elbow, right_wrist),
     ] {
-        paint(
+        add_parts(
             &mut scene,
             rubber,
-            Node::union([bar(shoulder, elbow, 0.109), ball(elbow, 0.137)]),
+            [bar(shoulder, elbow, 0.109), ball(elbow, 0.137)],
         );
-        paint(
+        add_part(
             &mut scene,
             cream,
             bar(elbow.lerp(wrist, 0.30), wrist, 0.116),
         );
-        paint(
+        add_part(
             &mut scene,
             coral,
             ball(elbow + V::new(0.0, 0.0, 0.105), 0.084),
         );
     }
-    paint(
+    add_parts(
         &mut scene,
         amber,
-        Node::union([
+        [
             ball(right_wrist + V::new(0.022, -0.080, 0.016), 0.143),
             oval(
                 left_wrist + V::new(-0.025, 0.084, 0.012),
@@ -366,14 +403,14 @@ fn rover() -> EditList {
                 V::new(-0.854, 0.615, 0.139),
                 0.055,
             ),
-        ]),
+        ],
     );
-    paint(
+    add_part(
         &mut scene,
         enamel,
         soft_box(V::new(0.0, -0.303, 0.0), V::new(0.510, 0.397, 0.341), 0.214),
     );
-    paint(
+    add_part(
         &mut scene,
         cream,
         soft_box(
@@ -383,9 +420,9 @@ fn rover() -> EditList {
         ),
     );
     for (x, light) in [(-0.135, coral), (0.0, amber), (0.135, enamel)] {
-        paint(&mut scene, light, ball(V::new(x, -0.268, 0.405), 0.044));
+        add_part(&mut scene, light, ball(V::new(x, -0.268, 0.405), 0.044));
     }
-    paint(
+    add_part(
         &mut scene,
         dark_teal,
         bar(
@@ -396,10 +433,10 @@ fn rover() -> EditList {
     );
 
     let collar = Node::translate(V::new(0.0, 0.086, 0.0), Node::torus(0.277, 0.093));
-    paint(
+    add_parts(
         &mut scene,
         amber,
-        Node::union([
+        [
             collar,
             ball(V::new(0.277, 0.069, 0.226), 0.128),
             bar(
@@ -407,14 +444,14 @@ fn rover() -> EditList {
                 V::new(0.391, -0.243, 0.280),
                 0.086,
             ),
-        ]),
+        ],
     );
-    paint(
+    add_part(
         &mut scene,
         enamel,
         soft_box(V::new(0.0, 0.482, 0.0), V::new(0.601, 0.424, 0.398), 0.252),
     );
-    paint(
+    add_part(
         &mut scene,
         cream,
         soft_box(
@@ -423,7 +460,7 @@ fn rover() -> EditList {
             0.147,
         ),
     );
-    paint(
+    add_part(
         &mut scene,
         screen,
         soft_box(
@@ -433,13 +470,13 @@ fn rover() -> EditList {
         ),
     );
     for x in [-0.205, 0.205] {
-        paint(
+        add_part(
             &mut scene,
             mint,
             bar(V::new(x, 0.473, 0.525), V::new(x, 0.558, 0.525), 0.045),
         );
     }
-    paint(
+    add_parts(
         &mut scene,
         mint,
         line(
@@ -454,7 +491,7 @@ fn rover() -> EditList {
     );
 
     for s in [-1.0, 1.0] {
-        paint(
+        add_part(
             &mut scene,
             dark_teal,
             Node::translate(
@@ -462,13 +499,13 @@ fn rover() -> EditList {
                 Node::rotate_z(TAU / 4.0, Node::cylinder(0.179, 0.085)),
             ),
         );
-        paint(
+        add_part(
             &mut scene,
             amber,
             ball(V::new(s * 0.649, 0.489, 0.018), 0.109),
         );
     }
-    paint(
+    add_part(
         &mut scene,
         rubber,
         bar(
@@ -477,7 +514,7 @@ fn rover() -> EditList {
             0.059,
         ),
     );
-    paint(&mut scene, coral, ball(V::new(0.410, 1.222, -0.063), 0.118));
+    add_part(&mut scene, coral, ball(V::new(0.410, 1.222, -0.063), 0.118));
     scene
 }
 
@@ -517,12 +554,25 @@ fn snow_cone() -> EditList {
     let honey = colour(&mut scene, [255, 202, 105], 0.42);
     let ice = colour(&mut scene, [75, 171, 191], 0.39);
 
+    // Blend the snow mounds together before attaching the wafer and details.
+    add_part(
+        &mut scene,
+        snow,
+        oval(V::new(0.0, -0.328, 0.0), V::new(1.040, 0.194, 1.034)),
+    );
+    blend_part(
+        &mut scene,
+        snow,
+        oval(V::new(-0.30, -0.218, -0.30), V::new(0.69, 0.187, 0.64)),
+        0.080,
+    );
+
     let base_y = -1.34;
     let rim_y = -0.42;
     let base_radius = 0.30;
     let rim_radius = 1.035;
     let sides = 12;
-    paint(
+    add_part(
         &mut scene,
         wafer,
         Node::translate(
@@ -542,36 +592,27 @@ fn snow_cone() -> EditList {
                 + V::Y * (base_y + fraction * (rim_y - base_y))
                 + tangent * (across * apothem * (TAU / (2.0 * f64::from(sides))).tan())
         };
-        paint(
+        add_parts(
             &mut scene,
             waffle,
-            Node::union([
+            [
                 bar(on_wafer(0.18, -0.90), on_wafer(0.91, 0.89), 0.026),
                 bar(on_wafer(0.18, 0.90), on_wafer(0.91, -0.89), 0.026),
-            ]),
+            ],
         );
     }
-    paint(
+    add_parts(
         &mut scene,
         waffle,
-        Node::union([
+        [
             Node::translate(V::Y * rim_y, Node::torus(1.041, 0.070)),
             Node::translate(V::Y * (base_y + 0.047), Node::torus(0.337, 0.031)),
-        ]),
+        ],
     );
-    paint(
+    add_part(
         &mut scene,
         drift,
         oval(V::new(0.0, -0.399, 0.0), V::new(1.046, 0.197, 1.046)),
-    );
-    paint(
-        &mut scene,
-        snow,
-        Node::smooth_union(
-            oval(V::new(0.0, -0.328, 0.0), V::new(1.040, 0.194, 1.034)),
-            oval(V::new(-0.30, -0.218, -0.30), V::new(0.69, 0.187, 0.64)),
-            0.080,
-        ),
     );
 
     for (x, y, z, scale) in [
@@ -580,7 +621,7 @@ fn snow_cone() -> EditList {
         (0.64, -0.158, -0.43, 0.79),
     ] {
         let origin = V::new(x, y, z);
-        paint(
+        add_part(
             &mut scene,
             wafer,
             Node::translate(origin + V::Y * 0.070, Node::cylinder(0.054 * scale, 0.133)),
@@ -590,7 +631,7 @@ fn snow_cone() -> EditList {
             (0.27, 0.190, 0.290, green_tip),
             (0.43, 0.135, 0.270, snow),
         ] {
-            paint(
+            add_part(
                 &mut scene,
                 material,
                 Node::translate(
@@ -611,7 +652,7 @@ fn snow_cone() -> EditList {
             Node::rotate_z(TAU / 8.0, Node::cuboid(V::new(0.270, 0.270, 0.299))),
         ),
     ]);
-    paint(&mut scene, jam, Node::union([wall, gable]));
+    add_parts(&mut scene, jam, [wall, gable]);
 
     for s in [-1.0, 1.0] {
         let slope = Node::rotate_z(
@@ -619,8 +660,8 @@ fn snow_cone() -> EditList {
             Node::rounded_box(V::new(0.277, 0.054, 0.365), 0.040),
         );
         let ridge = house + V::new(s * 0.183, 0.463, 0.0);
-        paint(&mut scene, roof, Node::translate(ridge, slope.clone()));
-        paint(
+        add_part(&mut scene, roof, Node::translate(ridge, slope.clone()));
+        add_part(
             &mut scene,
             snow,
             Node::translate(ridge + V::new(-s * 0.010, 0.061, -0.005), slope),
@@ -628,17 +669,17 @@ fn snow_cone() -> EditList {
     }
 
     let chimney = house + V::new(0.209, 0.612, -0.146);
-    paint(
+    add_part(
         &mut scene,
         jam,
         soft_box(chimney, V::new(0.066, 0.146, 0.070), 0.025),
     );
-    paint(
+    add_part(
         &mut scene,
         snow,
         soft_box(chimney + V::Y * 0.145, V::new(0.083, 0.034, 0.086), 0.024),
     );
-    paint(
+    add_part(
         &mut scene,
         biscuit,
         soft_box(
@@ -647,7 +688,7 @@ fn snow_cone() -> EditList {
             0.051,
         ),
     );
-    paint(
+    add_part(
         &mut scene,
         roof,
         soft_box(
@@ -656,33 +697,33 @@ fn snow_cone() -> EditList {
             0.037,
         ),
     );
-    paint(
+    add_part(
         &mut scene,
         honey,
         ball(house + V::new(-0.070, -0.089, 0.383), 0.029),
     );
 
     let window = house + V::new(0.150, 0.085, 0.309);
-    paint(
+    add_part(
         &mut scene,
         biscuit,
         soft_box(window, V::new(0.111, 0.109, 0.039), 0.030),
     );
-    paint(
+    add_part(
         &mut scene,
         honey,
         soft_box(window + V::Z * 0.030, V::new(0.083, 0.080, 0.028), 0.018),
     );
     let glass = window + V::Z * 0.057;
-    paint(
+    add_parts(
         &mut scene,
         roof,
-        Node::union([
+        [
             bar(glass - V::X * 0.076, glass + V::X * 0.076, 0.012),
             bar(glass - V::Y * 0.074, glass + V::Y * 0.074, 0.012),
-        ]),
+        ],
     );
-    paint(
+    add_part(
         &mut scene,
         biscuit,
         oval(
@@ -691,7 +732,7 @@ fn snow_cone() -> EditList {
         ),
     );
 
-    paint(
+    add_part(
         &mut scene,
         ice,
         oval(V::new(-0.493, -0.167, 0.447), V::new(0.272, 0.054, 0.239)),
@@ -703,7 +744,7 @@ fn snow_cone() -> EditList {
         (0.352, -0.167, 0.588, -0.29),
         (0.375, -0.210, 0.727, 0.17),
     ] {
-        paint(
+        add_part(
             &mut scene,
             biscuit,
             Node::translate(
@@ -714,25 +755,25 @@ fn snow_cone() -> EditList {
     }
 
     let snowman = V::new(0.694, -0.105, 0.278);
-    paint(
+    add_parts(
         &mut scene,
         snow,
-        Node::union([ball(snowman, 0.131), ball(snowman + V::Y * 0.166, 0.100)]),
+        [ball(snowman, 0.131), ball(snowman + V::Y * 0.166, 0.100)],
     );
-    paint(
+    add_part(
         &mut scene,
         jam,
         Node::translate(snowman + V::Y * 0.104, Node::torus(0.083, 0.027)),
     );
-    paint(
+    add_parts(
         &mut scene,
         roof,
-        Node::union([
+        [
             ball(snowman + V::new(-0.039, 0.185, 0.093), 0.019),
             ball(snowman + V::new(0.032, 0.185, 0.097), 0.019),
-        ]),
+        ],
     );
-    paint(
+    add_part(
         &mut scene,
         honey,
         bar(
@@ -754,6 +795,16 @@ mod tests {
         for example in &SCULPT_EXAMPLES {
             let list = (example.build)();
             list.validate_materials().unwrap();
+            // Every solid is an explicitly material-bearing part. Cutters
+            // expose the material of the solid they carve.
+            for edit in list.edits() {
+                assert_eq!(edit.material.is_none(), edit.op.is_subtract());
+                let Node::ScaleExact { child, .. } = &edit.node else {
+                    panic!("expected a scaled part");
+                };
+                assert!(!matches!(child.as_ref(), Node::Union(_)));
+            }
+            assert!(crate::examples::example_materials(example.name).is_empty());
             let node = list.to_node();
             node.validate().unwrap();
 

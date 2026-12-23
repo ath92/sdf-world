@@ -162,7 +162,7 @@ const SCULPT_EXAMPLE_STREAM_BASE_EXTENT: f64 = 3.2 * SCULPT_EXAMPLE_SCALE;
 /// Material-picker value for the editable custom material, after the presets.
 const MATERIAL_CUSTOM: usize = sdf_core::EDITOR_MATERIAL_PRESETS.len() + 1;
 /// Starting point for a custom material before the user edits a preset.
-const DEFAULT_CUSTOM_MATERIAL: Material = Material::new([228, 221, 208], 0.0, 0.65);
+const DEFAULT_CUSTOM_MATERIAL: Material = Material::new([228, 221, 208], 0.0, 0.5);
 
 const DEFAULT_QUALITY: usize = 1;
 const WORLD_ATLAS_SIDE: u32 = 512;
@@ -3577,6 +3577,20 @@ impl App {
             });
             self.sculpt_radius_px = self.brush_radius_px(centre);
         }
+        // Capture the material at the picked surface before the strength
+        // offset. Every authored-example dab carries this material with its
+        // geometry, even when it extends past other parts of the sculpture.
+        let material = if matches!(op, EditOp::Union | EditOp::SmoothUnion { .. }) {
+            self.selected_material().or_else(|| {
+                if !self.scene.is_sculpt_example() {
+                    return None;
+                }
+                let base = &self.sculpt_dabs.as_ref()?.base;
+                base.list.dominant_material_at(centre)
+            })
+        } else {
+            None
+        };
         // Below 100% strength the dab displaces the surface by
         // strength * radius instead of a full hemisphere: a lower hill for
         // add, a shallower indentation for cut. `normal` stays zero outside
@@ -3588,14 +3602,7 @@ impl App {
             self.brush_strength,
             op.is_subtract(),
         );
-        self.apply_sphere(
-            op,
-            centre,
-            self.brush,
-            pick_ms,
-            pointer_timestamp,
-            perf_start,
-        );
+        self.apply_sphere(op, centre, material, pick_ms, pointer_timestamp, perf_start);
         true
     }
 
@@ -3603,16 +3610,12 @@ impl App {
         &mut self,
         op: EditOp,
         centre: Vec3,
-        radius: f64,
+        material: Option<Material>,
         pick_ms: f64,
         pointer_timestamp: Option<f64>,
         perf_start: Option<f64>,
     ) {
-        let material = if matches!(op, EditOp::Union | EditOp::SmoothUnion { .. }) {
-            self.selected_material()
-        } else {
-            None
-        };
+        let radius = self.brush;
         let stamp = BrushStamp {
             op,
             node: if self.is_sculpt() {

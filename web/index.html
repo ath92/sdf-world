@@ -62,7 +62,7 @@
         </label>
         <label class="control range">
           <span>Rough</span>
-          <input id="material-roughness" type="range" min="0" max="100" step="1" value="65" />
+          <input id="material-roughness" type="range" min="0" max="100" step="1" value="50" />
         </label>
         <label class="control range">
           <span>Brush</span>
@@ -198,7 +198,7 @@
                   </label>
                   <label class="sculpt-range" data-csg-only data-add-only>
                     <span class="sculpt-label">Rough</span>
-                    <input id="sculpt-material-roughness" type="range" min="0" max="100" step="1" value="65" />
+                    <input id="sculpt-material-roughness" type="range" min="0" max="100" step="1" value="50" />
                   </label>
                 </div>
               </div>
@@ -216,7 +216,7 @@
                     </button>
                   </div>
                   <div class="symmetry-row">
-                    <button type="button" class="symmetry-toggle" id="sculpt-symmetry" aria-pressed="false" title="Toggle symmetry (M)" aria-label="Enable symmetry"><span class="sculpt-toggle-knob" aria-hidden="true"></span></button>
+                    <button type="button" class="sculpt-toggle" id="sculpt-symmetry" aria-pressed="false" title="Toggle symmetry (M)" aria-label="Enable symmetry"><span class="sculpt-toggle-knob" aria-hidden="true"></span></button>
                     <div class="symmetry-axes" role="group" aria-label="Reflection axes">
                       <button type="button" id="sculpt-symmetry-x" aria-pressed="true" title="Reflect across X">X</button>
                       <button type="button" id="sculpt-symmetry-y" aria-pressed="false" title="Reflect across Y">Y</button>
@@ -342,7 +342,7 @@
                   </label>
                   <label class="sculpt-range" data-csg-only data-add-only>
                     <span class="sculpt-label">Rough</span>
-                    <input id="sculpt-m-material-roughness" type="range" min="0" max="100" step="1" value="65" />
+                    <input id="sculpt-m-material-roughness" type="range" min="0" max="100" step="1" value="50" />
                   </label>
                 </div>
               </div>
@@ -360,7 +360,7 @@
                     </button>
                   </div>
                   <div class="symmetry-row">
-                    <button type="button" class="symmetry-toggle" id="sculpt-m-symmetry" aria-pressed="false" title="Toggle symmetry (M)" aria-label="Enable symmetry"><span class="sculpt-toggle-knob" aria-hidden="true"></span></button>
+                    <button type="button" class="sculpt-toggle" id="sculpt-m-symmetry" aria-pressed="false" title="Toggle symmetry (M)" aria-label="Enable symmetry"><span class="sculpt-toggle-knob" aria-hidden="true"></span></button>
                     <div class="symmetry-axes" role="group" aria-label="Reflection axes">
                       <button type="button" id="sculpt-m-symmetry-x" aria-pressed="true" title="Reflect across X">X</button>
                       <button type="button" id="sculpt-m-symmetry-y" aria-pressed="false" title="Reflect across Y">Y</button>
@@ -451,7 +451,8 @@
             </div>
           </div>
           <label class="m-check">
-            <input id="sculpt-m-shadows" type="checkbox" checked />
+            <input id="sculpt-m-shadows" class="sculpt-sr-only" type="checkbox" role="switch" checked />
+            <span class="sculpt-toggle" aria-hidden="true"><span class="sculpt-toggle-knob"></span></span>
             <span class="sculpt-label">Sun shadows</span>
           </label>
           <div class="m-panel-buttons">

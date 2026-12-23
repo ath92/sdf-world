@@ -140,6 +140,7 @@
 }
 
 #sculpt-ui button:hover:not(:disabled),
+.m-check:hover .sculpt-toggle,
 .sculpt-select:hover { filter: brightness(1.025); }
 
 #sculpt-ui button[aria-pressed="true"],
@@ -516,7 +517,7 @@
 .symmetry-row, .symmetry-axes { display: flex; align-items: center; gap: 8px; }
 .symmetry-row { justify-content: space-between; }
 #sculpt-ui .symmetry-settings button { min-height: 36px; padding: 5px 11px; border-radius: 13px; }
-#sculpt-ui .symmetry-settings .symmetry-toggle {
+#sculpt-ui .sculpt-popover .sculpt-toggle {
   --toggle-width: 64px;
   --toggle-knob-size: 28px;
   --toggle-padding: 4px;
@@ -531,8 +532,9 @@
   border-radius: 999px;
   background: linear-gradient(165deg, #e0cdb0, #f1e4ce);
   box-shadow: inset 0 0 0 1px #c5b08c80, inset 0 2px 3px #806a4a55, 0 1px 1px #fffaf0;
+  transition: box-shadow 120ms ease, filter 120ms ease;
 }
-#sculpt-ui .symmetry-settings .symmetry-toggle[aria-pressed="true"] {
+#sculpt-ui .sculpt-popover :is(.sculpt-toggle[aria-pressed="true"], input:checked + .sculpt-toggle) {
   background: linear-gradient(165deg, #a1d3b6, #bce6cf);
   box-shadow: inset 0 0 0 1px #7bb39798, inset 0 2px 3px #558f705a, 0 1px 1px #fffaf0;
 }
@@ -547,8 +549,12 @@
   transform: translateX(0);
   transition: transform 120ms ease;
 }
-.symmetry-toggle[aria-pressed="true"] .sculpt-toggle-knob {
+:is(.sculpt-toggle[aria-pressed="true"], input:checked + .sculpt-toggle) .sculpt-toggle-knob {
   transform: translateX(calc(var(--toggle-width) - var(--toggle-knob-size) - 2 * var(--toggle-padding)));
+}
+#sculpt-ui input:focus-visible + .sculpt-toggle {
+  outline: 2px solid #397c64;
+  outline-offset: 3px;
 }
 #sculpt-ui .symmetry-axes button {
   display: grid;
@@ -584,7 +590,7 @@
 }
 .symmetry-offsets input { margin-top: 4px; }
 .symmetry-guide, .m-check { display: flex; align-items: center; gap: 7px; cursor: pointer; }
-#sculpt-ui input[type="checkbox"] {
+#sculpt-ui input[type="checkbox"]:not(.sculpt-sr-only) {
   appearance: none;
   -webkit-appearance: none;
   width: 20px;
@@ -597,7 +603,7 @@
   box-shadow: inset 0 1px 2px #927a4a30, 0 1px 1px #fffaf2;
   cursor: pointer;
 }
-#sculpt-ui input[type="checkbox"]:checked {
+#sculpt-ui input[type="checkbox"]:checked:not(.sculpt-sr-only) {
   border-color: #89bca0;
   background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m3.3 8 3.2 3.1 6.2-6.3' fill='none' stroke='%23426346' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 15px no-repeat, linear-gradient(#c8e8d2, #aad4b8);
 }
@@ -687,7 +693,7 @@
   #sculpt-ui .sculpt-popover .sculpt-popover-close {
     flex-basis: 44px; width: 44px; min-height: 44px; height: 44px; margin: -10px -8px -10px 0;
   }
-  #sculpt-ui .symmetry-settings .symmetry-toggle {
+  #sculpt-ui .sculpt-popover .sculpt-toggle {
     --toggle-width: 72px;
     --toggle-knob-size: 32px;
     --toggle-padding: 6px;

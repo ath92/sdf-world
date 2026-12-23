@@ -123,6 +123,54 @@ fn unmaterialed_edits_inherit_and_explicit_materials_blend_convexly() {
     let expected = (red().albedo_linear() + blue().albedo_linear()) * 0.5;
     assert!((state.albedo.x - expected.x).abs() < 1e-12);
     assert!((state.albedo.z - expected.z).abs() < 1e-12);
+    assert_eq!(
+        pair.dominant_material_at(Vec3::new(1.9, 0.0, 0.0)),
+        Some(red())
+    );
+    assert_eq!(
+        pair.dominant_material_at(Vec3::new(2.1, 0.0, 0.0)),
+        Some(blue())
+    );
+}
+
+#[test]
+fn a_dab_can_keep_the_picked_material_past_the_neighboring_part() {
+    let mut list = EditList::default();
+    let red_id = list.add_material(red()).unwrap();
+    let blue_id = list.add_material(blue()).unwrap();
+    list.push_with_material(
+        EditOp::Union,
+        Node::translate(Vec3::NEG_X, Node::sphere(1.0)),
+        Some(red_id),
+    );
+    list.push_with_material(
+        EditOp::Union,
+        Node::translate(Vec3::X, Node::sphere(1.0)),
+        Some(blue_id),
+    );
+    let pick = Vec3::new(-0.4, 0.8, 0.0);
+    let tip = Vec3::new(0.44, 1.92, 0.0);
+    assert!(list.eval(pick).abs() < 1e-12);
+    assert_eq!(list.dominant_material_at(pick), Some(red()));
+    assert_eq!(list.dominant_material_at(tip), Some(blue()));
+
+    let mut session = EditSession::from_edit_list(list);
+    let inherited = session.add_material(red()).unwrap();
+    assert_eq!(inherited, red_id);
+    session.add_with_material(
+        EditOp::SmoothUnion { k: 0.2 },
+        Node::translate(pick, Node::sphere(1.4)),
+        Some(inherited),
+    );
+    let revision = session.freeze();
+    assert!(revision.list.eval(tip).abs() < 1e-12);
+    assert_eq!(revision.list.dominant_material_at(tip), Some(red()));
+    assert_eq!(revision.list.eval_material(tip), MaterialBlend::of(&red()));
+    assert!(session.undo());
+    assert_eq!(
+        session.freeze().list.dominant_material_at(tip),
+        Some(blue())
+    );
 }
 
 #[test]

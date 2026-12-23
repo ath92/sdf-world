@@ -1364,11 +1364,14 @@ fn debug_background(dir: vec3<f32>) -> vec3<f32> {
     return mix(vec3<f32>(0.03, 0.04, 0.07), vec3<f32>(0.30, 0.40, 0.55), t);
 }
 
-fn studio_background(dir: vec3<f32>) -> vec3<f32> {
-    // A warm neutral cove for the modeling workspace: darker floor, softer
-    // overhead light. The values are linear and gamma-corrected by the caller.
+fn studio_reflection_environment(dir: vec3<f32>) -> vec3<f32> {
+    // Neutral studio cove with two broad, soft-edged area lights. Keep enough
+    // reflected light in every direction for metals to be readable as we orbit.
     let t = clamp(0.5 * (dir.y + 1.0), 0.0, 1.0);
-    return mix(vec3<f32>(0.009, 0.008, 0.0075), vec3<f32>(0.085, 0.076, 0.068), t * t);
+    let cove = mix(0.20, 0.38, t);
+    let key = smoothstep(0.55, 0.92, dot(dir, vec3<f32>(-0.45, 0.55, 0.70)));
+    let fill = smoothstep(0.60, 0.90, dot(dir, vec3<f32>(0.78, 0.32, -0.54)));
+    return vec3<f32>(cove + 0.90 * key + 0.45 * fill);
 }
 
 // Visible studio backdrop. Keep the neutral environment used for
@@ -1402,7 +1405,9 @@ fn shade_material_surface(
     let base = select(vec3<f32>(0.78, 0.73, 0.64), painted.rgb, painted.a > 0.5);
     let albedo = base * (1.0 - mat.coverage) + mat.albedo;
     let metalness = clamp(mat.metalness, 0.0, 1.0);
-    let roughness = clamp((1.0 - mat.coverage) + mat.roughness, 0.0, 1.0);
+    let studio = params.detail.w > 0.5;
+    let base_roughness = select(1.0, 0.5, studio);
+    let roughness = clamp(base_roughness * (1.0 - mat.coverage) + mat.roughness, 0.0, 1.0);
     let diffuse = albedo * (1.0 - metalness) * (0.42 + 0.58 * ndl * visibility + fill);
 
     let to_eye = normalize(params.eye.xyz - hit.p);
@@ -1427,14 +1432,17 @@ fn shade_material_surface(
             / (4.0 * ndv * ndl) * ndl * visibility * sun_energy;
     }
 
-    // Environment specular: the procedural sky, blurred toward the upper
-    // environment as roughness grows. No reflected scene geometry yet.
+    // Environment specular: blend the directional reflection toward an
+    // average radiance as roughness grows. No reflected scene geometry yet.
     let reflected = reflect(-to_eye, normal);
-    let studio = params.detail.w > 0.5;
-    let upper = vec3<f32>(0.0, 1.0, 0.0);
-    let env = select(daylight_sky(reflected), studio_background(reflected), studio);
-    let average = select(daylight_sky(upper), studio_background(upper), studio);
-    let env_blurred = mix(env, average, roughness);
+    var env_blurred: vec3<f32>;
+    if (studio) {
+        // Approximate spherical mean of the cove and both area lights.
+        env_blurred = mix(studio_reflection_environment(reflected), vec3<f32>(0.46), roughness);
+    } else {
+        let upper = vec3<f32>(0.0, 1.0, 0.0);
+        env_blurred = mix(daylight_sky(reflected), daylight_sky(upper), roughness);
+    }
     let env_fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - ndv, 5.0) * (1.0 - roughness);
     let env_specular = env_blurred * env_fresnel * (1.0 - 0.6 * roughness);
 
@@ -1460,7 +1468,8 @@ fn shade_material(hit: Hit, shadow_strength: f32) -> vec3<f32> {
 }
 
 fn shade_lit(hit: Hit, shadow_strength: f32) -> vec3<f32> {
-    if (material_enabled() || ordinary_hit_material_enabled() || sculpt_requires_material(hit)) {
+    // Sculpt's base clay has a slightly smooth finish even without explicit materials.
+    if (params.detail.w > 0.5 || material_enabled() || ordinary_hit_material_enabled() || sculpt_requires_material(hit)) {
         return shade_material(hit, shadow_strength);
     }
     return shade(hit, shadow_strength);

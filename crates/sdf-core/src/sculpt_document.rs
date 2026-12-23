@@ -162,9 +162,19 @@ pub fn decode(words: &[u32]) -> Result<SculptDocument, String> {
         .get(r.word()? as usize)
         .ok_or("Unknown starting model")?;
     let mut list = base(scene)?;
-    let generated = r.word()? as usize;
+    let stored_base = r.word()? as usize;
     let count = r.word()? as usize;
-    if generated != list.len() || !(generated..=generated + MAX_DABS).contains(&count) {
+    let generated = list.len();
+    // The first release grouped same-material parts into a single operand.
+    // The whole starting model predates every brush stroke, so its parts
+    // share one deformation. Only the authored suffix has independent maps.
+    let grouped = matches!(
+        (scene, stored_base),
+        ("sculpt_portrait", 12) | ("sculpt_rover", 34) | ("sculpt_snow_cone", 52)
+    );
+    if (!grouped && stored_base != generated)
+        || !(stored_base..=stored_base + MAX_DABS).contains(&count)
+    {
         return Err("Invalid sculpt edit count".into());
     }
     let palette_len = r.word()? as usize;
@@ -185,8 +195,13 @@ pub fn decode(words: &[u32]) -> Result<SculptDocument, String> {
     }
     list.set_materials(palette);
     let mut previous: Option<Arc<DeformField>> = None;
-    for i in 0..count {
-        let field = match r.word()? {
+    for i in 0..generated + (count - stored_base) {
+        let tag = if grouped && (1..generated).contains(&i) {
+            u32::from(previous.is_some())
+        } else {
+            r.word()?
+        };
+        let field = match tag {
             0 => None,
             1 => Some(previous.clone().ok_or("Missing deformation group")?),
             2 => Some(Arc::new(DeformField::from_document_words(
@@ -195,6 +210,13 @@ pub fn decode(words: &[u32]) -> Result<SculptDocument, String> {
             )?)),
             _ => return Err("Unknown deformation group".into()),
         };
+        if grouped && i == 0 {
+            for _ in 1..stored_base {
+                if r.word()? != u32::from(field.is_some()) {
+                    return Err("Inconsistent starting model deformation".into());
+                }
+            }
+        }
         if i >= generated {
             let kind = r.word()?;
             let material = match r.word()? {
@@ -279,6 +301,36 @@ mod tests {
             assert_eq!(list.materials(), restored.list.materials());
             assert_eq!(list.to_node(), restored.list.to_node());
             assert_eq!(encode(scene, &restored.list).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn opens_grouped_examples_with_grab_and_a_later_dab() {
+        for (scene, old_len) in [
+            ("sculpt_portrait", 12),
+            ("sculpt_rover", 34),
+            ("sculpt_snow_cone", 52),
+        ] {
+            let mut session = EditSession::from_edit_list(base(scene).unwrap());
+            let warp = Warp::grab(Vec3::Z, 0.1, Vec3::X * 0.02).unwrap();
+            session.set_deformation(session.deformation().appended(warp));
+            session.add(
+                EditOp::Subtract,
+                Node::mirrored_sphere(Symmetry::default(), Vec3::Y, 0.1),
+            );
+            let list = session.composed_list();
+            let current = encode(scene, &list).unwrap();
+            let mut old = current.clone();
+            let first = 5 + 4 * list.materials().len();
+            let lattice = first + 1;
+            let recent = lattice + 1 + old[lattice] as usize;
+            let repeats = recent + 1 + old[recent] as usize;
+            old.drain(repeats + old_len - 1..repeats + current[2] as usize - 1);
+            old[2] = old_len as u32;
+            old[3] = old[2] + 1;
+            assert_eq!(encode(scene, &decode(&old).unwrap().list).unwrap(), current);
+            old[repeats] = 0;
+            assert!(decode(&old).is_err());
         }
     }
 
