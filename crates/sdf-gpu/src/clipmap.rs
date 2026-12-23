@@ -2381,6 +2381,7 @@ impl ClipmapRenderer {
                 crate::sculpt_volume::Capture {
                     has_materials: revision.list.has_explicit_materials(),
                     revision,
+                    commit: None,
                     bounds,
                     warp: None,
                     corpus,
@@ -2402,6 +2403,15 @@ impl ClipmapRenderer {
         }
     }
 
+    /// Keep the pre-edit field and material corpus for this exact commit.
+    /// The volume shader replaces the affected ray intervals, so it never
+    /// warps an already deformed brick a second time.
+    pub fn retain_sculpt_volume_for_commit(&mut self, revision: RevisionRef) {
+        if let Some(capture) = self.sculpt_volume.as_mut().and_then(|v| v.capture.as_mut()) {
+            capture.commit = Some(revision);
+        }
+    }
+
     /// Whether a nonempty preview still refers to the published scene.
     pub fn sculpt_volume_active(&self) -> bool {
         self.sculpt_volume
@@ -2409,9 +2419,13 @@ impl ClipmapRenderer {
             .and_then(|volume| volume.capture.as_ref())
             .is_some_and(|capture| {
                 capture.warp.is_some()
-                    && self
-                        .published_revision()
-                        .is_some_and(|revision| Arc::ptr_eq(revision, &capture.revision))
+                    && self.published_revision().is_some_and(|revision| {
+                        Arc::ptr_eq(revision, &capture.revision)
+                            || capture
+                                .commit
+                                .as_ref()
+                                .is_some_and(|commit| Arc::ptr_eq(revision, commit))
+                    })
             })
     }
 
@@ -4890,7 +4904,7 @@ impl ClipmapRenderer {
             .publish()
             .map_err(|error| format!("clipmap publish: {error}"))?;
         let core_ms = core_started.elapsed().as_secs_f64() * 1000.0;
-        if published.edited {
+        if published.edited && !self.sculpt_volume_active() {
             self.clear_sculpt_volume();
         }
         if let Some(hit_materials) = hit_materials.filter(|_| published.edited) {

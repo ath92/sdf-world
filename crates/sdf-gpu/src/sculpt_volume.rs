@@ -81,6 +81,9 @@ impl Params {
 
 pub(super) struct Capture {
     pub revision: RevisionRef,
+    /// The one authored revision allowed to display this frozen source
+    /// through its final warp while the clipmap refills.
+    pub commit: Option<RevisionRef>,
     pub bounds: Vec<CaptureBounds>,
     pub warp: Option<Warp>,
     pub has_materials: bool,

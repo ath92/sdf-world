@@ -1090,6 +1090,7 @@ fn deformation_batches_publish_coarse_first_when_enabled() {
     let _ = drain(&mut stream, &first.scene, &first.list, &first.index, 4096);
     assert!(stream.ready_to_publish());
     stream.publish().expect("publish first field");
+    assert!(!stream.deformation_refill_pending());
 
     assert!(session.set_deformation(base_state.preview(warp2)));
     let target = session.freeze();
@@ -1136,7 +1137,9 @@ fn deformation_batches_publish_coarse_first_when_enabled() {
     assert!(stream.has_deferred_camera_work(Vec3::ZERO));
     stream.validate_published().unwrap();
 
+    assert!(stream.deformation_refill_pending());
     stream.set_hold_fine_regions(true);
+    assert!(!stream.deformation_refill_pending());
     for _ in 0..8 {
         let _ = stream.update_camera(view(), Vec3::ZERO);
         let _ = drain(
@@ -1161,6 +1164,7 @@ fn deformation_batches_publish_coarse_first_when_enabled() {
     );
     assert!(stream.has_unresolved_regions());
     stream.set_hold_fine_regions(false);
+    assert!(stream.deformation_refill_pending());
 
     for _ in 0..512 {
         if !stream
@@ -1170,6 +1174,9 @@ fn deformation_batches_publish_coarse_first_when_enabled() {
         {
             break;
         }
+        // This stationary scene only has holes from the deformation batch.
+        // Partial regional publications must not retire its preview early.
+        assert!(stream.deformation_refill_pending());
         let _ = stream.update_camera(view(), Vec3::ZERO);
         let _ = drain(
             &mut stream,
@@ -1191,6 +1198,7 @@ fn deformation_batches_publish_coarse_first_when_enabled() {
         "fine regions never refilled"
     );
     assert!(!stream.has_unresolved_regions());
+    assert!(!stream.deformation_refill_pending());
 
     let reference = ClipmapPlan::plan(&target.scene, stream.clipmap().clone(), capacity)
         .expect("reference plan");

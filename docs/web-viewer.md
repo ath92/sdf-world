@@ -416,10 +416,11 @@ including all symmetry combinations. Each reflected drag disk captures its
 actual local field in a reusable 96³ tile of the shared GPU texture atlas.
 Overlapping tiles are blended during tracing. The atlas grows from 6.75 MiB
 for one capture to 54 MiB for eight; its largest allocation is reused until
-the renderer is rebuilt. The preview stays visible until the committed
-revision publishes. No preview revisions are enqueued during the drag. The
-symmetry masks and offsets also travel with worker edit requests and the
-authored deformation field.
+the renderer is rebuilt. The final warp stays visible through coarse publication
+until the affected L0 cells refill. Atomic commits and deliberately suspended
+L0 levels hand off at publication. The drag queues no preview revisions.
+The symmetry masks and offsets also travel with worker edit requests and
+the authored deformation field.
 
 The following planning and refill controls apply to adaptive clipmap previews.
 
@@ -461,10 +462,13 @@ The volume path captures the published sculpture around the pick on pointer
 down. It reuses a 96³ RGBA16Float texture (6.75 MiB) and skips field
 evaluation outside the brush's reach. Each move updates the inverse warp
 without queueing a scene revision. Release queues one edit and the renderer
-keeps the last warp visible until that revision is published. A non-symmetric
-gesture may use the adaptive preview while an earlier edit is queued. A
-mirrored GPU gesture waits for its source revision to publish before capturing
-its regions. Leave `sculpt_material=baked` off when testing it. See the
+reuses the captured field inside the brush until the committed fine detail
+is ready. The preview approximates the final surface, so a small change at
+handoff is still possible. A later edit supersedes the capture. A new Grab
+can reuse the atlas as soon as its source revision publishes, even during
+refill. A non-symmetric gesture may use the adaptive preview while an earlier
+edit is queued. A mirrored GPU gesture waits for its source revision to
+publish before capturing its regions. Leave `sculpt_material=baked` off when testing it. See the
 [browser comparison](sculpt-deformation-plan.md#gpu-volume-preview) for
 the cost of capture and the change in preview cadence.
 
@@ -493,11 +497,14 @@ updates. Compare with `submittedFramesHz`, which also counts frames showing
 unchanged geometry. `inputDeliveryP95Ms` covers the event timestamp through
 delivery to a capture listener. These measurements stop short of display
 latency. The benchmark rejects a volume run that falls back to adaptive
-previews, loses the last warp while waiting for the commit, or keeps the
-volume active on the first frame of the new revision. For mirrored Grabs it
-also checks the expected capture count. `persistentMiB` is the renderer's
-tracked allocation size at capture, and `settledAfterReleaseMs` includes the
-fine-region refill after the committed revision appears.
+previews, loses the last warp before the affected cells refill, or keeps the
+volume active after they are ready. `refillFrames` counts submitted frames
+of the committed revision still showing the preview. `handoffMs` measures
+release to the first submission using the committed surface alone.
+For mirrored Grabs the benchmark also checks the expected capture count.
+`persistentMiB` is the renderer's tracked allocation size at capture, and
+`settledAfterReleaseMs` includes the fine-region refill after the committed
+revision appears.
 
 To check the first movement, add `--press-ms 0 --gpu-done --moves 40`.
 This drops the usual 100 ms pause before the arc and requests a WebGPU

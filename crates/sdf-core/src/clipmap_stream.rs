@@ -46,7 +46,7 @@ use crate::brickmap::{
     TargetCursor,
 };
 use crate::clipmap::{Clipmap, ClipmapError, ClipmapLevel, ClipmapPlan};
-use crate::dirty_region::project_dirty_regions;
+use crate::dirty_region::{project_box, project_dirty_regions};
 use crate::edit::{EditList, EditOp};
 use crate::edit_index::EditIndex;
 use crate::interval::Interval;
@@ -1438,6 +1438,43 @@ impl ClipmapStream {
             .iter()
             .skip(self.held_region_levels())
             .any(|regions| !regions.is_empty())
+    }
+
+    /// A progressive deformation can publish before its L0 cells. Only wait
+    /// for cells in this revision's influence, never unrelated camera work or
+    /// a level the viewer has deliberately suspended.
+    pub fn deformation_refill_pending(&self) -> bool {
+        if self.holds_fine_regions() || self.missing_regions.first().is_none_or(Vec::is_empty) {
+            return false;
+        }
+        let Some(revision) = self.published_revision() else {
+            return false;
+        };
+        let level = &self.published.levels()[0];
+        let Ok(domain) = level.domain() else {
+            return false;
+        };
+        let cells = &self.levels[0].published_cells;
+        // Match apply_revision's pruning halo without spanning the gaps
+        // between reflected supports or allocating a box list per frame.
+        revision
+            .changes
+            .iter()
+            .filter(|change| change.kind == ChangeKind::Deform)
+            .filter_map(|change| project_box(&domain, change.new_aabb.as_ref()?))
+            .any(|b| {
+                let footprint = CellBox {
+                    min: b.min,
+                    max: b.max,
+                };
+                self.missing_regions[0]
+                    .iter()
+                    .filter_map(|region| region.intersection(footprint))
+                    .any(|patch| {
+                        region_rows(patch, level.grid() as usize)
+                            .any(|row| cells[row].contains(&UNRESOLVED_SLOT))
+                    })
+            })
     }
 
     /// Entering cells still unplanned in a parked camera transaction.
