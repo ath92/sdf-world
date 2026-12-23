@@ -4169,7 +4169,7 @@ impl App {
             // The sculpt shelf starts in add mode with a soft, mid-sized brush.
             // Smooth tool variants still fall back to hard ops at 0% smoothness.
             self.edit_tool = EditTool::SmoothAdd;
-            self.brush = 0.25;
+            self.brush = 0.40;
             self.smoothness = 0.5;
         }
         self.input.borrow_mut().set_sculpt_mode(sculpt);
