@@ -877,6 +877,63 @@
 }
 #sculpt-ui dialog button.primary { background: var(--sculpt-mint); box-shadow: var(--sculpt-selected-shadow); }
 #sculpt-ui dialog button[data-project="close"] { font-size: 25px; padding: 0; width: 46px; }
+
+/* Opening choices share a row, with the three examples grouped under one heading. */
+#sculpt-ui #start-title { margin-right: auto; font-size: 38px; }
+#project-start h3 { margin: 0; font-size: 22px; letter-spacing: -0.035em; }
+.start-options, #start-examples, #start-recent {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+.start-options { margin-top: 20px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.start-options section:last-child { grid-column: span 3; }
+#project-start .start-options h3 { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; }
+.start-options section:last-child h3::after { content: ''; flex: 1; border-top: 1px solid var(--sculpt-line); }
+#sculpt-ui :is(.start-card, .recent-card) { width: 100%; padding: 0; overflow: hidden; border-radius: 20px; }
+#sculpt-ui :is(.start-card, .recent-card):hover { outline: 2px solid #78a88e; }
+#sculpt-ui .start-card[data-project="new"] { background: var(--sculpt-mint); box-shadow: var(--sculpt-selected-shadow); }
+.start-card > :where(img, .start-preview) { display: block; width: 100%; aspect-ratio: 1.15; object-fit: cover; overflow: hidden; }
+#start-examples img { display: block; width: 100%; height: 100%; object-fit: cover; transform: scale(1.25); }
+#start-examples [data-scene="sculpt_rover"] img { transform: scale(1.36) translateY(-2%); }
+#start-examples [data-scene="sculpt_snow_cone"] img { transform: scale(1.58) translateY(-3%); }
+.start-card strong {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  min-height: 50px;
+  padding: 4px 6px 6px;
+  font-size: 17px;
+  letter-spacing: -0.025em;
+}
+#start-saved { margin-top: 24px; padding-top: 8px; border-top: 1px solid var(--sculpt-line); }
+.start-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+#sculpt-ui .start-heading button {
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0;
+  background: none;
+  box-shadow: none;
+  color: #355f4e;
+  font-size: 16px;
+}
+#sculpt-ui .start-heading button:hover { text-decoration: underline; }
+#sculpt-ui .recent-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 12px;
+  padding: 9px 14px 10px 10px;
+  text-align: left;
+}
+.recent-card img { grid-row: span 2; width: 82px; height: 62px; object-fit: cover; border-radius: 13px; }
+.recent-card strong, .recent-card span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.recent-card strong { align-self: end; font-size: 17px; letter-spacing: -0.02em; }
+.recent-card span { color: var(--sculpt-muted); font-weight: 500; }
+
 .gallery-tabs { display: flex; gap: 22px; border-bottom: 1px solid var(--sculpt-line); margin: 14px 0 21px; }
 #sculpt-ui .gallery-tabs button {
   padding: 8px 3px 11px;
@@ -956,6 +1013,9 @@
 @media (max-width: 850px) {
   #project-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   #sculpt-ui dialog h2 { font-size: 25px; }
+  .start-options, #start-examples, #start-recent { gap: 10px; }
+  .start-card strong, .recent-card strong { font-size: 14px; }
+  .recent-card img { width: 54px; height: 48px; }
 }
 @media (max-width: 720px), (any-pointer: coarse) {
   .project-save-error { position: absolute; left: 0; top: 100%; margin-top: 5px; font-size: 11px; }
@@ -974,4 +1034,41 @@
 }
 @media (max-width: 370px) {
   #project-cards { grid-template-columns: 1fr; }
+}
+@media (max-width: 720px) {
+  #sculpt-ui #start-title { font-size: clamp(20px, 6vw, 28px); }
+  #sculpt-ui #project-start header button { flex: none; order: 0; min-height: 44px; gap: 5px; }
+  #sculpt-ui #project-start header button[data-project="close"] { width: 44px; }
+  #project-start h3 { font-size: 18px; }
+  .start-options { margin-top: 14px; grid-template-columns: 1fr; gap: 18px; }
+  .start-options section:last-child { grid-column: auto; }
+  #project-start .start-options h3 { margin-bottom: 8px; }
+  #sculpt-ui :is(.start-card, .recent-card) { border-radius: 15px; }
+  #sculpt-ui .start-card[data-project="new"] {
+    display: flex;
+    align-items: center;
+    background: linear-gradient(to right, #bcdbce 22%, transparent 48%), var(--sculpt-mint);
+  }
+  .start-card > img {
+    width: min(31%, 136px);
+    object-position: center 45%;
+    /* Blend the artwork into the mint surface, leaving the button's rim exposed. */
+    mask-image:
+      linear-gradient(to right, transparent 3px, black 12%, black 86%, transparent),
+      linear-gradient(to bottom, transparent 3px, black 10%, black 87%, transparent calc(100% - 5px));
+    mask-composite: intersect;
+  }
+  .start-card[data-project="new"] strong { flex: 1; font-size: 17px; }
+  #start-examples .start-card strong { font-size: clamp(12px, 3.5vw, 15px); line-height: 1.15; text-wrap: balance; }
+  #start-saved { margin-top: 18px; padding-top: 4px; }
+  #start-recent { grid-template-columns: 1fr; gap: 8px; }
+  #sculpt-ui .recent-card { padding: 7px 12px 8px 8px; }
+  .recent-card img { width: 65px; height: 48px; border-radius: 10px; }
+  .recent-card strong, #sculpt-ui .start-heading button { font-size: 15px; }
+  .recent-card span { font-size: 13px; }
+}
+@media (max-width: 375px) {
+  #sculpt-ui #project-start header button[data-project="import"] { order: 1; flex-basis: 100%; }
+  #start-examples { gap: 6px; }
+  #start-examples .start-card strong { padding-inline: 2px; }
 }

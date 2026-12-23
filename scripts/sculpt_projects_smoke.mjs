@@ -27,6 +27,36 @@ export async function projectsSmoke({ send, socket, waitFor, width, height, out,
     await capture('.webp', { format: 'webp', quality: 94, clip: { x: 0, y: 0, width, height, scale: 0.5 } });
     return;
   }
+  const id = 'new URL(location.href).searchParams.get("project")';
+  const opened = `!!${id} && !document.querySelector("dialog[open]") && !!document.querySelector(".project-trigger").onclick`;
+  const home = await evaluate('location.href');
+  const params = new URL(home).searchParams;
+  const defaultEntry = !params.has('scene') && !params.has('project');
+  const start = 'document.querySelector("#project-start")';
+  const returnHome = async () => {
+    await send('Page.navigate', { url: home });
+    await wait(`${start}?.open && !!document.querySelector('#start-recent .recent-card') && window.__sdfFrames > 3`);
+  };
+  assert.equal(await evaluate(start + '.open'), defaultEntry);
+  if (defaultEntry) {
+    const count = await evaluate(`(async () => {
+      const { BrowserProjects } = await import(new URL('./pkg/project_store.js', document.baseURI).href);
+      return (await new BrowserProjects().list()).length;
+    })()`);
+    await wait(`document.querySelectorAll('#start-recent button').length === ${Math.min(3, count)}`);
+    assert.equal(await evaluate('document.querySelector("#start-saved").hidden'), !count);
+    await capture('-start.png');
+    await click('#project-start [data-project="new"]');
+    await wait(opened + ' && document.querySelector(".project-trigger").textContent === "Untitled sculpture"');
+    await returnHome();
+    await click('#start-examples [data-scene="sculpt_rover"]');
+    await wait(opened + ' && document.querySelector(".project-trigger").textContent === "Pip the Rover"');
+    const rover = await evaluate(id);
+    await returnHome();
+    await click('#start-recent button');
+    await wait(opened);
+    assert.equal(await evaluate(id), rover);
+  }
   await click(prefix + 'scene');
   await capture('-menu.png');
   await click('#project-menu [data-project="gallery"]');
@@ -40,8 +70,6 @@ export async function projectsSmoke({ send, socket, waitFor, width, height, out,
   })`;
   assert(await evaluate(squareCorners));
   assert.equal(await evaluate('Array.from(document.querySelectorAll(".project-card img")).filter(i => i.naturalWidth).length'), 4);
-  const id = 'new URL(location.href).searchParams.get("project")';
-  const opened = `!!${id} && !document.querySelector("#project-gallery").open && !!document.querySelector(".project-trigger").onclick`;
   const action = async name => {
     await click(prefix + 'scene');
     await click('#project-menu [data-project="' + name + '"]');
@@ -224,6 +252,36 @@ export async function projectsSmoke({ send, socket, waitFor, width, height, out,
   await click('.project-card');
   await wait(opened);
   assert.equal(await evaluate(id), copy);
+  if (defaultEntry) {
+    await returnHome();
+    await wait('document.querySelectorAll("#start-recent button").length === 3 && [...document.querySelectorAll("#project-start img")].every(i => i.naturalWidth)');
+    assert(await evaluate(`${start}.scrollWidth === ${start}.clientWidth`), 'opening dialog should fit the viewport');
+    await capture('-returning.png');
+    // Intercept the native picker, then supply the previously exported project.
+    await send('Page.setInterceptFileChooserDialog', { enabled: true });
+    let picker;
+    const onMessage = event => {
+      const { method, params } = JSON.parse(event.data);
+      if (method === 'Page.fileChooserOpened') picker = params;
+    };
+    socket.addEventListener('message', onMessage);
+    const point = await evaluate(`(() => {
+      const rect = document.querySelector('#project-start [data-project="import"]').getBoundingClientRect();
+      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    })()`);
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await send('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+    }
+    await send('Page.setInterceptFileChooserDialog', { enabled: false });
+    socket.removeEventListener('message', onMessage);
+    assert.equal(picker?.mode, 'selectSingle', 'Open file should launch the file picker');
+    await upload(expected);
+    await wait(opened);
+    assert.deepEqual(await exported(), expected, 'opening dialog should import the exported model');
+    await returnHome();
+    await click('#project-start [data-project="gallery"]');
+    await wait(`!${start}.open && document.querySelector('#project-gallery').open && document.querySelectorAll('#project-cards article').length > 3`);
+  }
   assert.deepEqual(exceptions, []);
   assert(!consoleLines.some(line => /^(error:)|validation error|uncaptured error/i.test(line)), consoleLines.join('\n'));
   console.log('Project gallery, edits, reload, duplicate, delete, export and import OK', { touch: args.has('touch'), bytes: expected.length });

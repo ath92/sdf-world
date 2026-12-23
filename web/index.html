@@ -7,7 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏺</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=22" />
-    <link rel="stylesheet" href="./sculpt.css?v=23" />
+    <link rel="stylesheet" href="./sculpt.css?v=25" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -514,6 +514,33 @@
         <button data-project="export">Export .sdfworld</button>
       </div>
       <input id="project-import" type="file" accept=".sdfworld" hidden />
+      <dialog id="project-start" aria-labelledby="start-title">
+        <header>
+          <h2 id="start-title">Start sculpting</h2>
+          <button data-project="import" data-icon="folder">Open file</button>
+          <button data-project="close" aria-label="Close and sculpt the clay sphere">×</button>
+        </header>
+        <div class="start-options">
+          <section>
+            <h3>Start fresh</h3>
+            <button class="start-card" data-project="new" autofocus>
+              <img alt="" />
+              <strong>New sculpture</strong>
+            </button>
+          </section>
+          <section>
+            <h3>Try an example</h3>
+            <div id="start-examples"></div>
+          </section>
+        </div>
+        <section id="start-saved" hidden>
+          <div class="start-heading">
+            <h3>My sculptures</h3>
+            <button data-project="gallery" data-icon="next">View all</button>
+          </div>
+          <div id="start-recent"></div>
+        </section>
+      </dialog>
       <dialog id="project-gallery" aria-labelledby="gallery-title">
         <header>
           <div><h2 id="gallery-title">My sculptures</h2><p>Saved in this browser</p></div>

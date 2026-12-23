@@ -52,7 +52,7 @@ cargo install wasm-bindgen-cli --version 0.2.100
 ./scripts/build_web.sh --serve
 ```
 
-Then open <http://127.0.0.1:8080/>. The browser opens the `sculpt` Clay Sphere workspace, ready to sculpt immediately. Use the project name at the top left to open **My sculptures → Examples**, or open a scene using a URL parameter.
+Then open <http://127.0.0.1:8080/>. Choose **New sculpture** for a clay sphere, try an editable example, or reopen a recent sculpture. **Open file** imports a `.sdfworld` file. Direct scene and project links skip the opening dialog.
 
 ```text
 ?scene=sculpt

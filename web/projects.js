@@ -14,12 +14,15 @@ const paths = {
   rename: 'M3 21l5-1L21 7 17 3 4 16z M14 6l4 4',
   duplicate: 'M9 9h12v12H9z M15 6V3H3v12h3',
   import: 'M12 15V3m-5 5 5-5 5 5 M3 14v6h18v-6',
+  folder: 'M2 6a2 2 0 0 1 2-2h6l3 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z',
+  next: 'M9 5l7 7-7 7',
   export: 'M12 3v12m-5-5 5 5 5-5 M3 16v5h18v-5',
   delete: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',
 };
 const $ = id => document.getElementById(id);
 const ui = $('sculpt-ui');
 const menu = $('project-menu');
+const start = $('project-start');
 const gallery = $('project-gallery');
 const cards = $('project-cards');
 const promptDialog = $('project-prompt');
@@ -130,7 +133,6 @@ export function installProjects(workspace, store = new BrowserProjects()) {
   let model;
   let failed = false;
   let busy = false;
-  const urls = [];
   const dirty = () => saved !== workspace.changes();
 
   function saveError(error) {
@@ -218,14 +220,63 @@ export function installProjects(workspace, store = new BrowserProjects()) {
     observed = workspace.changes();
     saved = current.revision ? observed : -1;
     failed = false;
+    start.close();
     gallery.close();
     identify();
     await flush();
   }
 
-  function clearImages() {
-    for (const url of urls.splice(0)) URL.revokeObjectURL(url);
-    cards.replaceChildren();
+  function clearImages(container) {
+    for (const image of container.querySelectorAll('img[src^="blob:"]')) URL.revokeObjectURL(image.src);
+    container.replaceChildren();
+  }
+
+  function projectButton(item, layout = 'gallery') {
+    const recent = Boolean(item.id);
+    const button = document.createElement('button');
+    const image = new Image();
+    image.alt = '';
+    image.src = item.thumbnail ? URL.createObjectURL(item.thumbnail) : exampleThumbnails[item.scene];
+    const name = document.createElement('strong');
+    name.textContent = item.name;
+    if (layout === 'example') {
+      button.className = 'start-card';
+      button.dataset.scene = item.scene;
+      const preview = document.createElement('span');
+      preview.className = 'start-preview';
+      preview.append(image);
+      button.append(preview, name);
+    } else {
+      button.className = layout === 'recent' ? 'recent-card' : 'project-card';
+      const note = document.createElement('span');
+      note.textContent = recent ? relativeTime(item.updated) : 'Open a copy';
+      button.append(image, name, note);
+    }
+    button.onclick = () => run(async () => {
+      if (recent && item.id === current.id) gallery.close();
+      else await open(recent ? await store.load(item.id) : fresh(item.scene));
+    });
+    return button;
+  }
+
+  async function showStart() {
+    const button = start.querySelector('[data-project="new"]');
+    button.querySelector('img').src = exampleThumbnails.new;
+    for (const [scene, name] of Object.entries(examples)) {
+      if (scene === 'sculpt') continue;
+      $('start-examples').append(projectButton({ scene, name }, 'example'));
+    }
+    start.showModal();
+
+    // Keep the starter choices usable even if browser storage is slow or unavailable.
+    let items;
+    try { items = await store.list(); }
+    catch (error) { console.warn('Could not list recent sculptures', error); return; }
+    if (!start.open || !items.length) return;
+    for (const item of items.slice(0, 3)) {
+      $('start-recent').append(projectButton(item, 'recent'));
+    }
+    $('start-saved').hidden = false;
   }
 
   async function showGallery(tab = 'recent') {
@@ -235,7 +286,7 @@ export function installProjects(workspace, store = new BrowserProjects()) {
       await flush();
     }
     const items = recent ? await store.list() : Object.entries(examples).map(([scene, name]) => ({ scene, name }));
-    clearImages();
+    clearImages(cards);
     cards.classList.toggle('examples', !recent);
     for (const button of gallery.querySelectorAll('.gallery-tabs button')) {
       button.setAttribute('aria-pressed', String(button.dataset.project === tab));
@@ -248,26 +299,7 @@ export function installProjects(workspace, store = new BrowserProjects()) {
     }
     for (const item of items) {
       const card = document.createElement('article');
-      const button = document.createElement('button');
-      button.className = 'project-card';
-      const image = new Image();
-      image.alt = '';
-      if (item.thumbnail) {
-        image.src = URL.createObjectURL(item.thumbnail);
-        urls.push(image.src);
-      } else {
-        image.src = exampleThumbnails[item.scene];
-      }
-      const name = document.createElement('strong');
-      name.textContent = item.name;
-      const note = document.createElement('span');
-      note.textContent = recent ? relativeTime(item.updated) : 'Open a copy';
-      button.append(image, name, note);
-      button.onclick = () => run(async () => {
-        if (recent && item.id === current.id) gallery.close();
-        else await open(recent ? await store.load(item.id) : fresh(item.scene));
-      });
-      card.append(button);
+      card.append(projectButton(item));
       if (recent) {
         const more = document.createElement('button');
         more.className = 'card-more';
@@ -294,6 +326,7 @@ export function installProjects(workspace, store = new BrowserProjects()) {
       }
       cards.append(card);
     }
+    start.close();
     if (!gallery.open) gallery.showModal();
     gallery.scrollTop = 0;
   }
@@ -360,11 +393,12 @@ export function installProjects(workspace, store = new BrowserProjects()) {
   const actions = {
     gallery: () => showGallery(), recent: () => showGallery(), examples: () => showGallery('examples'),
     new: () => open(fresh('sculpt', 'Untitled sculpture')),
-    close: () => gallery.close(), import: () => $('project-import').click(),
+    close: () => (start.open ? start : gallery).close(), import: () => $('project-import').click(),
   };
   for (const button of ui.querySelectorAll('[data-project]')) {
     const action = button.dataset.project;
-    if (paths[action]) button.prepend(icon(action));
+    const glyph = button.dataset.icon ?? action;
+    if (paths[glyph]) (button.querySelector('strong') ?? button).prepend(icon(glyph));
     button.onclick = () => run(actions[action] ?? (() => manage(action)));
   }
   $('project-import').onchange = event => {
@@ -372,13 +406,14 @@ export function installProjects(workspace, store = new BrowserProjects()) {
     event.target.value = '';
     if (file) run(async () => open(await readProject(file), true));
   };
-  gallery.onclose = clearImages;
-  gallery.onclick = event => {
-    if (event.target !== gallery) return;
-    const rect = gallery.getBoundingClientRect();
-    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) gallery.close();
+  start.onclose = () => clearImages($('start-recent'));
+  gallery.onclose = () => clearImages(cards);
+  for (const dialog of [start, gallery]) dialog.onclick = event => {
+    if (event.target !== dialog) return;
+    const rect = dialog.getBoundingClientRect();
+    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
   };
-  for (const dialog of [gallery, promptDialog]) dialog.onkeydown = event => {
+  for (const dialog of [start, gallery, promptDialog]) dialog.onkeydown = event => {
     event.stopPropagation();
     if (event.key === 'Escape' && cards.querySelector('.card-menu')) {
       event.preventDefault();
@@ -421,13 +456,17 @@ export function installProjects(workspace, store = new BrowserProjects()) {
   $('background-color').oninput = event => background(parseInt(event.target.value.slice(1), 16));
   $('background-reset').onclick = () => background();
 
-  const id = new URL(location.href).searchParams.get('project');
+  const params = new URL(location.href).searchParams;
+  const id = params.get('project');
   if (Object.hasOwn(examples, current.scene)) {
     if (id) run(async () => {
       try { await open(await store.load(id)); }
       catch (error) { identify(); throw error; }
     });
-    else identify();
+    else {
+      identify();
+      if (!params.has('scene')) showStart();
+    }
   }
   setInterval(() => {
     if (busy) return;

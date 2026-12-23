@@ -26,9 +26,12 @@ python3 -m http.server 8080 --directory web
 ```
 
 Open <http://127.0.0.1:8080/>. The page must be served over HTTP(S); `file://`
-will not load the wasm module. The viewer loads `sculpt` (Clay Sphere) by
-default and opens directly with the Add brush selected, without a Start click
-or pointer capture. Open the project menu and choose **My sculptures → Examples**. See
+will not load the wasm module. In **Start sculpting**, choose **New sculpture**
+for a fresh clay sphere, select an example to edit a copy, or use **Open file**
+to import a `.sdfworld` file. If this browser has saved projects, the three
+most recent appear under **My sculptures**. Choose **View all** for the full gallery.
+Close the dialog or press Escape to work on the default sphere without creating
+a project until you edit it. See
 [Sculpt](#sculpt) for desktop and touch controls and brush behavior.
 
 Open `?scene=cake_world` or another world scene to use the world viewer. In
@@ -229,8 +232,8 @@ the material-atlas size.
 
 ![Sculpt workspace with the custom material editor and a custom metal stroke](../artifacts/sculpt_material_editor.png)
 
-The browser opens the clay workspace by default (`?scene=sculpt`; aliases:
-`clay`, `zbrush`). It opens directly without a Start click or pointer capture. The
+Direct scene and saved project links skip the opening dialog. For the clay
+workspace, use `?scene=sculpt` (aliases `clay`, `zbrush`). The
 scene starts as one large matte clay sphere with a streaming clipmap focused
 on the visible surface, a mint studio sweep instead of the daylight sky,
 and a floating brush dock. Use **My sculptures → Examples** in the top-left project menu to open an editable copy of a starting sculpture.
@@ -1471,9 +1474,9 @@ render. The viewer exposes `__sdfReady`, `__sdfBuildMs`, `__sdfScene`, `__sdfErr
 `__sdfPointerLocked`, and throttled `__sdfFrames`/`__sdfCamera`/`__sdfTiming`
 values for probes.
 
-Run the harness without a scene override to test the default Clay Sphere
-startup, including the selected Add brush and the absence of a Start overlay
-or pointer capture. Use `--touch` to verify startup in an emulated portrait
+Run the harness without a scene override to check the opening dialog and all
+four previews over the default Clay Sphere workspace with Add selected.
+Use `--touch` to verify startup in an emulated portrait
 viewport. For brush gesture and symmetry checks, use `--sculpt-deform` or
 `--sculpt-symmetry` with `?perf=1`.
 

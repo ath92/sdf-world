@@ -380,6 +380,20 @@ if (sculpt && !await waitFor(`(() => {
   throw new Error('expected Sculpt to open with Add selected, without Start or pointer capture');
 }
 
+if (sculpt && !query.has('scene') && !query.has('project')) {
+  if (!await waitFor(`document.querySelector('#project-start')?.open &&
+    document.querySelectorAll('#project-start .start-card img').length === 4 &&
+    [...document.querySelectorAll('#project-start .start-card img')].every(img => img.naturalWidth > 0)`)) {
+    throw new Error('expected the opening dialog with a fresh sphere and three example previews');
+  }
+  if (args.has('sculpt-deform') || args.has('sculpt-symmetry') || args.has('example-thumbnail')) {
+    for (const type of ['keyDown', 'keyUp']) {
+      await send('Input.dispatchKeyEvent', { type, code: 'Escape', key: 'Escape', windowsVirtualKeyCode: 27 });
+    }
+    if (!await waitFor('!document.querySelector("#project-start").open')) throw new Error('opening dialog did not close');
+  }
+}
+
 if (args.has('sculpt-projects') || args.has('example-thumbnail')) {
   const { projectsSmoke } = await import('./sculpt_projects_smoke.mjs');
   try {
