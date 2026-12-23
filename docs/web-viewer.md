@@ -222,6 +222,52 @@ clay. The test allows a fully coarse initial view and checks that zooming
 preserves or increases fine residency. The Grab and history commands above
 accept the same parameter. Use `--wait-for-refinement` for preview timings.
 
+### Grab cursor pre-refinement
+
+With geometric refinement enabled, the editor uses the surface pick that
+already positions the Grab ring. Holding the pointer within 20% of the
+brush radius for 50 ms requests up to 48 nearby deferred regions. The
+request includes mirrored brush centres and accounts for the wider support
+of a long pull. It uses idle streaming capacity and preserves the atlas
+reserve for edits. An incoming stroke can interrupt the batch. Pressing
+immediately still captures the current surface without waiting for it.
+
+The hover pass fills fine bricks on the current sculpture. The release
+still has to bake the changed shape. A press without a preceding hover,
+including a touch gesture, gets no advance work. Hovering can grow fine
+residency as the pointer visits new areas. Set `lod_pregrab=0` to disable
+the pass while keeping geometric refinement enabled.
+
+```sh
+node scripts/sculpt_preview_bench.mjs --port 9222 \
+  --url 'http://127.0.0.1:8080/?scene=sculpt&lod_error_px=0.15' \
+  --wait-for-refinement --hover-ms 250 --expect-pregrab \
+  --moves 90 --size 40 --pull-percent 75
+```
+
+For the control, append `&lod_pregrab=0` and omit `--expect-pregrab`.
+Repeat with `model=microphone` in place of `scene=sculpt`. The check
+requires a single hover request, a positive increase in published L0
+bricks before press, and no edit during hover. The trace separates
+`hoverSamples` from the measured gesture.
+
+Five paired trials per scene alternated which setting ran first in headless
+Chrome WebGPU at 1280 × 720. Both settings used a 0.15 px tolerance and
+the same 250 ms hover, 100 ms press pause, 90 moves and 75% pull. Values
+are medians from CPU submission timestamps. Handoff runs from release to
+the first frame that replaces the captured preview with the edited surface.
+
+| Scene | New L0 bricks on hover | Previews/s, off → on | Release to commit, ms | Release to handoff, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Clay Sphere | 312 | 55.8 → 55.7 | 54.2 → 41.9 | 88.6 → 69.4 |
+| Microphone | 101 | 42.1 → 42.1 | 99.7 → 99.9 | 210.6 → 196.9 |
+
+The median time from the first move to the first changed preview rose
+from 8.9 to 19.0 ms on clay and 30.6 to 34.3 ms on the microphone. The
+microphone handoff ranges overlapped substantially (197–234 ms off,
+178–212 ms on). Treat its smaller gain as provisional. All ten enabled
+trials finished the hover pass before the press.
+
 ### Optional LOD controls
 
 Open the sculpt viewer with `?lod_controls=1` to expose **LOD streaming**
@@ -271,6 +317,7 @@ Useful for sharing a view and for captures:
 &stream=0|1        disable/enable camera-following updates
 &lod_controls=1    expose the experimental LOD settings in the sculpt menu
 &lod_error_px=0.15  experimental geometric error tolerance in render pixels (default off)
+&lod_pregrab=0|1   pre-refine deferred regions under Grab on hover (default 1 with lod_error_px)
 &lod_bias=0|1      add one finer sculpt clipmap level (default 0)
 &lod_extra=off|always|idle  optional additional finest sculpt level (default off)
 &lod_bias_distance=0      baseline load distance in metres (0 = unlimited)

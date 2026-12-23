@@ -98,6 +98,7 @@ pub struct Input {
     pointer_id: Option<i32>,
     last_position: (f64, f64),
     cursor: Option<(f64, f64)>,
+    hovering: bool,
     drag: Option<(DragMode, f64, f64)>,
     /// Press position of an orbit drag that started since the last frame. The
     /// shell traces this ray once to pick the drag's orbit pivot.
@@ -208,7 +209,13 @@ impl Input {
         self.keys.contains("AltLeft") || self.keys.contains("AltRight")
     }
 
+    /// A release keeps the ring visible but is not a new hover sample.
+    pub fn hovering(&self) -> bool {
+        self.hovering && self.gesture.is_none() && self.cursor().is_some()
+    }
+
     fn begin_pointer(&mut self, pointer: &PointerEvent) -> bool {
+        self.hovering = false;
         self.shift_pressed_at = None;
         if !self.started {
             return false;
@@ -346,6 +353,7 @@ impl Input {
     fn move_pointer(&mut self, id: i32, buttons: u16, x: f64, y: f64, timestamp: f64) {
         let position = (x, y);
         if !self.pointer_locked {
+            self.hovering = buttons == 0 && self.gesture.is_none();
             // Track hover as well as drags so shots can aim at the cursor.
             self.cursor = Some(position);
         }
@@ -460,6 +468,7 @@ impl Input {
     }
 
     fn end_pointer(&mut self) {
+        self.hovering = false;
         if matches!(self.gesture, Some(PointerGesture::Drag(DragMode::Orbit))) {
             self.orbit_end = true;
         }

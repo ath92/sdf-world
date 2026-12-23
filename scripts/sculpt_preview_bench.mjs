@@ -15,13 +15,14 @@ import { parseArgs } from 'node:util';
 
 const flags = [
   'read', 'out', 'url', 'scene', 'port', 'width', 'height', 'size', 'strength',
-  'pull-percent', 'moves', 'move-ms', 'prior', 'press-ms', 'symmetry',
+  'pull-percent', 'moves', 'move-ms', 'prior', 'press-ms', 'hover-ms', 'symmetry',
 ];
 const { values: args } = parseArgs({
   options: {
     ...Object.fromEntries(flags.map(name => [name, { type: 'string' }])),
     'gpu-done': { type: 'boolean' },
     'wait-for-refinement': { type: 'boolean' },
+    'expect-pregrab': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   },
 });
@@ -36,6 +37,8 @@ if (args.help) {
   --pull-percent N   Arc radius as percentage of brush radius (75)
   --moves N          Target number of moves (120)
   --move-ms N        Target time between moves (17 ms)
+  --hover-ms N       Pause over the brush hit before pressing (default 0 ms)
+  --expect-pregrab   Require one completed hover refill before the measured press
   --press-ms N       Pause between press and movement (100 ms)
   --gpu-done         Also measure GPU queue completion callbacks (adds overhead)
   --wait-for-refinement  Start after the initial fine windows finish streaming
@@ -64,7 +67,20 @@ function p95(values) {
 function summarize(trace) {
   const { samples, times, status, scene, radius, url, r, prior, exceptions, longTasks } = trace;
   assert(samples.length < 4096, 'Performance ring buffer full. Reduce --moves or --move-ms.');
-  const errors = samples.filter(s => s.kind === 'stream-error' || s.failed).length;
+  const hover = trace.hoverSamples ?? [];
+  const hoverStream = hover.findLast(s => s.kind === 'stream');
+  const hoverRequests = hover.filter(s => s.kind === 'grab-hover');
+  const hoverFineAdded = hoverStream && Number.isFinite(trace.beforeHover)
+    ? hoverStream.fineBricks - trace.beforeHover : 0;
+  const hoverPending = Boolean(hoverStream?.pending || hoverStream?.cameraPending);
+  if (args['expect-pregrab']) {
+    assert(hoverRequests.length === 1 && hoverRequests[0].regions > 0,
+      'Expected one Grab hover request. Use adaptive refinement with --hover-ms 250.');
+    assert(!hoverPending && hoverFineAdded > 0, 'Hover did not publish new fine bricks before press');
+    assert(!hover.some(s => s.kind === 'edit-enqueue'), 'Hover authored a scene edit');
+    assert(!samples.some(s => s.kind === 'grab-hover'), 'Unexpected hover request during or after Grab');
+  }
+  const errors = [...samples, ...hover].filter(s => s.kind === 'stream-error' || s.failed).length;
   const consoleErrors = trace.consoleLines.filter(line => /^error:|uncaptured error|validation error/i.test(line));
   assert(!status.error && !exceptions.length && !consoleErrors.length && !errors,
     JSON.stringify({ status, exceptions, consoleErrors, errors }));
@@ -142,6 +158,8 @@ function summarize(trace) {
     .map(({ update, present }) => present.end - update.inputStart);
   return {
     scene, radius, radiusPx: r, url, symmetry: trace.workload?.symmetry || "off", previewMode: volume ? 'volume' : 'adaptive',
+    hoverMs: trace.workload?.hoverMs ?? 0,
+    hoverRegions: hoverRequests.reduce((n, s) => n + s.regions, 0), hoverFineAdded, hoverPending,
     motionMs: round(end - start), strokes: status.strokes,
     moves: moves.length, inputDeliveryP95Ms: p95(delivered), inputDeliveryMedianMs: median(delivered),
     changes: changes.length, updatesHz: hz(changes.length), submittedFramesHz: hz(presents.length),
@@ -192,6 +210,7 @@ const moveCount = number('moves', 120, 2);
 const moveMs = number('move-ms', 17, 1);
 const prior = number('prior', 0, 0);
 const pressMs = number('press-ms', 100, 0);
+const hoverMs = number('hover-ms', 0, 0);
 const symmetry = (args.symmetry ?? '').toUpperCase();
 assert(/^[XYZ]*$/.test(symmetry) && new Set(symmetry).size === symmetry.length, 'Invalid symmetry axes');
 const url = new URL(args.url ?? 'http://127.0.0.1:8080/');
@@ -355,7 +374,14 @@ try {
     await sleep(600);
   }
 
+  const beforeHover = hoverMs ? await evaluate(`(() => {
+    const fine = __sdfPerf.snapshot().findLast(s => s.kind === 'stream')?.fineBricks;
+    __sdfPerf.clear();
+    return fine;
+  })()`) : null;
   await mouse('mouseMoved', x, y);
+  if (hoverMs) await sleep(hoverMs);
+  const hoverSamples = hoverMs ? await evaluate('__sdfPerf.snapshot()') : [];
   await evaluate(`(() => {
     window.__sdfPerf.clear();
     window.times = [];
@@ -416,9 +442,9 @@ try {
   })`);
   if (args['gpu-done']) assert(Array.isArray(data.gpuDone), 'GPU completion probe did not start');
   const trace = {
-    ...data, url: url.href, exceptions, consoleLines, r, prior,
+    ...data, url: url.href, exceptions, consoleLines, r, prior, beforeHover, hoverSamples,
     previewMode: url.searchParams.get('sculpt_preview') === 'adaptive' ? 'adaptive' : 'volume',
-    workload: { width, height, size, strength, pullPercent, moveCount, moveMs, pressMs, symmetry },
+    workload: { width, height, size, strength, pullPercent, moveCount, moveMs, pressMs, hoverMs, symmetry },
   };
   if (args.out) writeFileSync(args.out, JSON.stringify(trace));
   console.log(JSON.stringify(summarize(trace)));

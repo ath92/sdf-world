@@ -441,6 +441,7 @@ const REGION_BRICKS: i64 = 8;
 const REGION_BATCH: usize = 16;
 // Smaller groups keep a sharp edge from pulling a large flat face into L0.
 const ADAPTIVE_REGION_BRICKS: i64 = REGION_BRICKS / 2;
+const ADAPTIVE_REGION_BATCH: usize = REGION_BATCH * 3;
 const MAX_STATIC_CAMERA_REGIONS: usize = 4096;
 const MAX_CACHED_EDIT_PROOFS: usize = 8;
 const REGION_PLAN_WORDS: usize = (REGION_BRICKS as usize).pow(3).div_ceil(64);
@@ -2691,6 +2692,68 @@ impl ClipmapStream {
         self.geometric.as_ref().map(|policy| policy.deferred.len())
     }
 
+    /// Opportunistically refill at most one batch of deferred fine regions
+    /// nearest the brush and its reflections. The batch is ordinary camera
+    /// work, so an arriving edit can preempt it without delaying the stroke.
+    pub fn pre_refine_brush(&mut self, centres: &[Vec3], radius: f64) -> usize {
+        let Some(policy) = &self.geometric else {
+            return 0;
+        };
+        if self.has_pending_work()
+            || !self.queued.is_empty()
+            || self.holds_fine_regions()
+            || !self.missing_regions[0].is_empty()
+            || centres.is_empty()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || centres.iter().any(|p| !p.is_finite())
+        {
+            return 0;
+        }
+        let level = &self.published.levels()[0];
+        let size = level.brick_size();
+        let mut candidates = Vec::new();
+        for (index, &(region, _)) in policy.deferred.iter().enumerate() {
+            let centre = level.origin() + region.centre() * size;
+            let nearest = centres
+                .iter()
+                .map(|&point| {
+                    let delta = (centre - point).abs();
+                    delta.x.max(delta.y).max(delta.z)
+                })
+                .fold(f64::INFINITY, f64::min);
+            if nearest <= radius + size * ADAPTIVE_REGION_BRICKS as f64 * 0.5 {
+                candidates.push((index, nearest));
+            }
+        }
+        // Preserve the edit reserve even if every candidate cell needs a slot.
+        let spare = self
+            .allocator
+            .available()
+            .saturating_sub(self.edit_headroom);
+        let budget = spare / (ADAPTIVE_REGION_BRICKS as usize).pow(3);
+        if candidates.is_empty() || budget == 0 {
+            return 0;
+        }
+        candidates.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        candidates.truncate(ADAPTIVE_REGION_BATCH.min(budget));
+        let regions: Vec<_> = candidates
+            .iter()
+            .map(|&(i, _)| policy.deferred[i].0)
+            .collect();
+        if self.start_region_batch(0, regions, false).is_none() {
+            return 0;
+        }
+        // Transfer ownership only after staging succeeds. Descending indices
+        // keep unprocessed entries valid across swap_remove.
+        candidates.sort_unstable_by_key(|&(i, _)| std::cmp::Reverse(i));
+        let policy = self.geometric.as_mut().expect("adaptive batch");
+        for &(i, _) in &candidates {
+            self.missing_regions[0].push(policy.deferred.swap_remove(i).0);
+        }
+        candidates.len()
+    }
+
     fn restore_deferred_regions(&mut self) {
         if let Some(policy) = &mut self.geometric {
             self.missing_regions[0].extend(policy.deferred.drain(..).map(|(region, _)| region));
@@ -2823,7 +2886,7 @@ impl ClipmapStream {
         let regions: Vec<_> = regions
             .into_iter()
             .take(if self.geometric.is_some() {
-                REGION_BATCH * 3
+                ADAPTIVE_REGION_BATCH
             } else {
                 REGION_BATCH
             })

@@ -495,6 +495,14 @@ struct SculptVolumePreview {
     commit_revision: Option<u64>,
 }
 
+struct GrabHover {
+    point: Vec3,
+    radius: f64,
+    symmetry: Symmetry,
+    since: Instant,
+    requested: bool,
+}
+
 impl ActiveDeformation {
     /// A previous commit, undo or dab can still be draining when the next
     /// gesture starts. Only accelerate this gesture's own preview revision.
@@ -641,6 +649,8 @@ struct App {
     sculpt_last_stamp: Option<(f64, f64)>,
     sculpt_dabs: Option<SculptDabStroke>,
     sculpt_picker: SculptPicker,
+    pre_refine_grab: bool,
+    grab_hover: Option<GrabHover>,
     /// Surface point an orbit drag swings around, picked from its press ray.
     orbit_pivot: Option<Vec3>,
     sculpt_deformation: Option<ActiveDeformation>,
@@ -831,6 +841,8 @@ impl App {
             sculpt_last_stamp: None,
             sculpt_dabs: None,
             sculpt_picker: SculptPicker::default(),
+            pre_refine_grab: input::query_param("lod_pregrab").as_deref() != Some("0"),
+            grab_hover: None,
             orbit_pivot: None,
             sculpt_deformation: None,
             adaptive_sculpt_edits: false,
@@ -1403,7 +1415,7 @@ impl App {
         }
         self.sync_edit_failure();
         let presented = self.present_scene(frame_started, output);
-        self.update_sculpt_cursor();
+        self.update_sculpt_cursor(moved || sculpt_busy);
         presented
     }
 
@@ -1674,13 +1686,15 @@ impl App {
 
     /// Draw the brush ring at the pointer, sized by the world brush radius
     /// projected at the surface under it.
-    fn update_sculpt_cursor(&mut self) {
+    fn update_sculpt_cursor(&mut self, busy: bool) {
         if !self.is_sculpt() || !self.started || self.pointer_locked {
+            self.grab_hover = None;
             self.hud.brush_cursor.set_hidden(true);
             self.draw_symmetry(None, false);
             return;
         }
         let Some(mut position) = self.input.borrow().cursor() else {
+            self.grab_hover = None;
             self.hud.brush_cursor.set_hidden(true);
             self.draw_symmetry(None, false);
             return;
@@ -1717,6 +1731,7 @@ impl App {
                 }),
             }
         } else {
+            self.grab_hover = None;
             self.hud.brush_cursor.set_hidden(true);
             self.draw_symmetry(None, false);
             return;
@@ -1804,6 +1819,76 @@ impl App {
             hit.map(|point| (point, self.brush_radius()))
         };
         self.draw_symmetry(mirror_brush, effective.adds_material() == Some(false));
+        if self.pre_refine_grab
+            && effective == EditTool::Grab
+            && self.input.borrow().hovering()
+            && !busy
+            && self.sculpt_volume.is_none()
+        {
+            if let Some(point) = hit {
+                self.warm_grab_hover(point);
+                return;
+            }
+        }
+        self.grab_hover = None;
+    }
+
+    /// Wait for a settled aim before using otherwise idle stream capacity.
+    /// No extra pick and no work on the pointer-down path.
+    fn warm_grab_hover(&mut self, point: Vec3) {
+        let brush_radius = self.brush_radius();
+        // Cover the expanded support used by the volume preview, even
+        // before the direction of travel is known.
+        let radius = brush_radius.max(brush_radius * self.deformation_strength / MAX_GRAB_FRACTION);
+        let symmetry = self.symmetry.active();
+        let Some(stream) = self.renderer.as_mut().and_then(ClipmapRenderer::stream_mut) else {
+            return;
+        };
+        if stream.deferred_geometric_regions().is_none() {
+            return;
+        }
+        if self.grab_hover.as_ref().is_none_or(|hover| {
+            (hover.point - point).length() > brush_radius * 0.2
+                || hover.radius != radius
+                || hover.symmetry != symmetry
+        }) {
+            self.grab_hover = Some(GrabHover {
+                point,
+                radius,
+                symmetry,
+                since: Instant::now(),
+                requested: false,
+            });
+            return;
+        }
+        let hover = self.grab_hover.as_mut().expect("tracked hover");
+        if hover.requested
+            || hover.since.elapsed() < Duration::from_millis(50)
+            || self.camera_work_pending
+            || !self.gpu.can_present()
+            || stream.has_pending_work()
+            || stream.holds_fine_regions()
+        {
+            return;
+        }
+        hover.requested = true;
+        let centres: Vec<_> = symmetry
+            .reflections()
+            .map(|mask| symmetry.reflect_point(point, mask))
+            .collect();
+        let start = self.perf.as_ref().map(Perf::now);
+        let regions = stream.pre_refine_brush(&centres, radius);
+        if regions > 0 {
+            self.camera_work_pending = true;
+        }
+        if let (Some(perf), Some(start)) = (&self.perf, start) {
+            perf.span(
+                "grab-hover",
+                start,
+                perf.now(),
+                &[("regions", regions as f64)],
+            );
+        }
     }
 
     fn advance_stream(&mut self, between_frames: Option<Duration>) {
@@ -4387,6 +4472,7 @@ impl App {
             self.camera = camera;
         }
         self.lod_focus_picker = SculptPicker::default();
+        self.grab_hover = None;
         self.lod_hold = false;
         self.lod_distance_hold = distance_hold as u32;
         self.update_idle_lod(Instant::now(), true);

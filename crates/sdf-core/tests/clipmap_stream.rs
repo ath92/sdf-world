@@ -478,6 +478,85 @@ fn geometric_refinement_rechecks_zoom_and_retains_published_bricks() {
 }
 
 #[test]
+fn brush_hover_refines_local_mirrors_once_and_yields_to_edits() {
+    let scene = Node::sphere(1.0);
+    let clipmap = Clipmap::new(ClipmapConfig {
+        base_extent: 4.0,
+        coverage: Coverage::RingRegions(1),
+        ..config(3)
+    })
+    .unwrap();
+    let capacity = atlas_capacity(320);
+    let plan = ClipmapPlan::plan_with_deferred_levels(&scene, clipmap, capacity, 1).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, capacity).unwrap();
+    let mut session = EditSession::new(scene).unwrap();
+    let revision = session.freeze();
+    stream.set_revision(revision.clone());
+    stream.seed_bounds().unwrap();
+    let points = [Vec3::X, -Vec3::X];
+    assert_eq!(stream.pre_refine_brush(&points, 0.1), 0);
+    assert!(stream.enable_geometric_refinement(720, 0.15));
+    for slot in plan.level_range(1) {
+        stream.apply_geometric_error(slot, stream.slot_generation(slot).unwrap(), 0.0);
+    }
+    assert!(stream.update_camera(view(), Vec3::ZERO).is_none());
+    let deferred = stream.deferred_geometric_regions().unwrap();
+    stream.set_hold_fine_regions(true);
+    assert_eq!(stream.pre_refine_brush(&points, 0.1), 0);
+    stream.set_hold_fine_regions(false);
+    assert_eq!(stream.pre_refine_brush(&[Vec3::Z * 50.0], 0.1), 0);
+    stream.set_edit_headroom(capacity);
+    assert_eq!(stream.pre_refine_brush(&points, 0.1), 0);
+    stream.set_edit_headroom(2048);
+    let count = stream.pre_refine_brush(&points, 0.1);
+    assert!(count > 0 && count < deferred);
+    assert_eq!(stream.pre_refine_brush(&points, 0.1), 0);
+    assert_eq!(stream.resident_count(0), 0);
+    let jobs = drain(
+        &mut stream,
+        &revision.scene,
+        &revision.list,
+        &revision.index,
+        8192,
+    );
+    assert!(jobs.iter().all(|job| job.level == 0));
+    stream.publish().unwrap();
+    assert_eq!(stream.revision_number(), revision.number);
+    let level = stream.clipmap().level(0).unwrap();
+    let slot = |p| {
+        stream.published_cells(0).unwrap()
+            [level.brick_index(level.brick_coords(p).unwrap()) as usize]
+    };
+    for point in points {
+        assert!(slot(point) < UNRESOLVED_SLOT);
+    }
+    assert_eq!(slot(Vec3::ZERO), UNRESOLVED_SLOT);
+    assert_eq!(slot(Vec3::Z), UNRESOLVED_SLOT);
+    assert!(!stream.has_deferred_camera_work(Vec3::ZERO));
+    assert_eq!(stream.pre_refine_brush(&points, 0.1), 0);
+    stream.validate_published().unwrap();
+
+    // A broad speculative request must stay bounded and cannot delay a dab.
+    let batch = stream.pre_refine_brush(&[Vec3::Z], 100.0);
+    assert!(batch > 0 && batch < 100);
+    session.add(EditOp::Union, Node::translate(Vec3::Z, Node::sphere(0.25)));
+    let edited = session.freeze();
+    assert!(stream.queue_revision(edited.clone()));
+    assert_eq!(stream.pre_refine_brush(&points, 0.1), 0);
+    stream.update_camera(view(), Vec3::ZERO).unwrap();
+    assert_eq!(stream.pending_revision().unwrap().number, edited.number);
+    drain(
+        &mut stream,
+        &edited.scene,
+        &edited.list,
+        &edited.index,
+        8192,
+    );
+    assert!(stream.publish().unwrap().edited);
+    stream.validate_published().unwrap();
+}
+
+#[test]
 fn unknown_parent_errors_refine_and_multistage_stacks_bypass_the_policy() {
     for count in [1, 2] {
         let config = ClipmapConfig {
