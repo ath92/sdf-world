@@ -60,8 +60,37 @@ fn read_view(v: &[f64]) -> Result<(OrbitCamera, symmetry::Settings), String> {
     Ok((camera, symmetry::Settings::restore(&v[11..])?))
 }
 
+impl Workspace {
+    fn build(&self, opening: Option<Opening>) -> Result<(), JsValue> {
+        let mut app = self.0.borrow_mut();
+        let first = !app.built;
+        if first {
+            let walking = app.input.borrow().walking();
+            app.player = walking.then(PlayerPhysics::default);
+        }
+        app.rebuild_project(false, opening)?;
+        if first {
+            let handlers = input::install(
+                app.canvas,
+                &app.hud.start_button,
+                app.input.clone(),
+                app.hud.brush_cursor.clone(),
+            );
+            Box::leak(Box::new(handlers));
+            drop(app);
+            start_loop(self.0.clone());
+        }
+        Ok(())
+    }
+}
+
 #[wasm_bindgen]
 impl Workspace {
+    /// Open the URL scene, or an unsaved Clay Sphere on chooser dismissal.
+    pub fn open_default(&self) -> Result<(), JsValue> {
+        self.build(None)
+    }
+
     pub fn scene(&self) -> String {
         self.0.borrow().scene.label().to_owned()
     }
@@ -147,14 +176,12 @@ impl Workspace {
             }
             (Some(doc.list), Some(read_view(view)?))
         };
-        let mut app = self.0.borrow_mut();
-        app.pending_scene = Some(scene);
+        self.0.borrow_mut().pending_scene = Some(scene);
         let opening = Opening {
             list,
             view,
             background: color.or_else(|| default_background(scene)),
         };
-        app.rebuild_project(false, Some(opening))?;
-        Ok(())
+        self.build(Some(opening))
     }
 }

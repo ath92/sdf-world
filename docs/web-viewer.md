@@ -1196,6 +1196,46 @@ Increasing the camera deadline to 8 ms raised that to 17.1k and reduced the
 6.6 m. The 95th-percentile host callback also grew from 6.7 ms to 9.4 ms.
 The flight values are single-run measurements at the same starting pose.
 
+## Browser startup
+
+The Pages build puts the Wasm version on the release's `<base>` tag. The
+page starts a single Wasm fetch in the head and passes that response to
+wasm-bindgen. Local builds still read `pkg/build.json` before the fetch so
+rebuilding the bundle invalidates the cached URLs.
+
+The chooser works while Wasm downloads and WebGPU starts. The first selection
+builds one scene, installs viewport input handlers and starts the frame loop.
+Closing the chooser opens an unsaved Clay Sphere. Direct project links open
+the stored model in the first build. Use `?scene=sculpt` for probes that
+wait on `__sdfReady` without interacting with the chooser.
+
+### Startup measurements
+
+Paired headless Chrome 159 WebGPU runs compared revision `09f1a5e` with
+these changes. Both release builds used local gzip serving, the Pages
+directory layout, disabled browser HTTP cache and `?perf=1`. Each pair
+alternated which build ran first. The desktop profile used 1280×800,
+20 Mbps and 50 ms latency (five runs per build). The phone simulation
+used 390×844, 5 Mbps, 100 ms latency and 4× CPU slowdown (three runs per
+build). It used the desktop GPU.
+
+| Median time from navigation | Before | After |
+|---|---:|---:|
+| Desktop, chooser opens | 760 ms | 290 ms |
+| Desktop, New sculpture | 1,094 ms | 611 ms |
+| Desktop, Terracotta Portrait | 1,181 ms | 707 ms |
+| Desktop, direct Clay Sphere link | 803 ms | 561 ms |
+| Phone simulation, chooser opens | 2,299 ms | 728 ms |
+| Phone simulation, New sculpture | 2,631 ms | 1,863 ms |
+
+The probe recorded `showModal()` and chose a card 250 ms later. Sculpture
+times end at the WebGPU queue completion callback for the first canvas
+submission of the selected scene, before accounting for display scanout.
+The early choice can beat the download. On the phone simulation the median
+wait after tapping New sculpture grew from 91 to 881 ms while the total
+wait fell by 768 ms. On desktop it went from 60 to 70 ms. Each card path
+went from two scene builds to one.
+
 ## Port notes
 
 - **Clock.** `sdf-gpu` used `std::time::Instant`, which panics on
@@ -1213,10 +1253,9 @@ The flight values are single-run measurements at the same starting pose.
   canvas in headless Chrome, so the shell uses a `setTimeout` loop with a
   16 ms delay that adapts during deformation previews.
   Browser scheduling and WebGPU submission can add time on top of that delay.
-- **Synchronous build.** Scene generation, clipmap planning, and the atlas bake
-  are synchronous. The shell paints a loading overlay by yielding two
-  macrotasks before rebuilding, and defers a scene/quality switch by one frame
-  so the overlay is visible before the work starts.
+- **Synchronous build.** Scene generation, clipmap planning and atlas bake
+  submission still run on the main thread after selection. The GPU executes
+  the bake asynchronously.
 - **GPU waits.** `Device::poll(Wait)` is a no-op on WebGPU and returns
   `QueueEmpty`; the bake relies on submission ordering rather than a fence. The
   streaming classifier uses an async buffer map plus a per-frame `try_read`, not
@@ -1276,7 +1315,7 @@ Use a separate test profile for the project smoke test. It creates local
 projects, checks the rendered surface after reload, verifies a file round trip
 and rejects a truncated import. Add `--touch` for the compact controls.
 On a versioned Pages deployment, add `--stale-release` to simulate a missing
-build manifest during reload. The test checks that the app retries once and
+project module during reload. The test checks that the app retries once and
 reopens the same saved sculpture without leaving an error on screen.
 
 ```bash
@@ -1475,7 +1514,8 @@ render. The viewer exposes `__sdfReady`, `__sdfBuildMs`, `__sdfScene`, `__sdfErr
 values for probes.
 
 Run the harness without a scene override to check the opening dialog and all
-four previews over the default Clay Sphere workspace with Add selected.
+four previews while the Wasm request is paused. The default smoke test presses
+Escape, releases the request and verifies that Clay Sphere opens with Add selected.
 Use `--touch` to verify startup in an emulated portrait
 viewport. For brush gesture and symmetry checks, use `--sculpt-deform` or
 `--sculpt-symmetry` with `?perf=1`.

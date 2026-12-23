@@ -2,12 +2,29 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <script>
+      // Pages stamps the version on <base>. Local rebuilds still need a
+      // fresh manifest. Start the download before CSS and the module graph.
+      const asset = path => new URL(path, document.baseURI).href;
+      const sdfVersion = (async () => {
+        const version = document.querySelector('base')?.dataset.version;
+        if (version) return version;
+        const build = await fetch(asset('./pkg/build.json'), { cache: 'no-store' });
+        if (!build.ok) throw new Error(`Could not load ${build.url} (HTTP ${build.status})`);
+        return (await build.json()).version;
+      })();
+      const sdfWasm = sdfVersion.then(version =>
+        fetch(asset(`./pkg/sdf_web_bg.wasm?v=${encodeURIComponent(version)}`))
+      );
+      // The module below handles failures, including a retired Pages release.
+      sdfWasm.catch(() => {});
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏺</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=22" />
-    <link rel="stylesheet" href="./sculpt.css?v=25" />
+    <link rel="stylesheet" href="./sculpt.css?v=26" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -650,6 +667,8 @@
       const overlayText = document.getElementById('overlay-text');
       const fail = (error) => {
         console.error(error);
+        window.__sdfError = String(error?.message ?? error);
+        for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
         overlay.style.display = 'flex';
         document.getElementById('spinner').hidden = true;
         overlayText.textContent = String(error && error.message ? error.message : error);
@@ -670,31 +689,19 @@
         for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
           if (!link.sheet?.cssRules.length) throw new Error(`Could not load ${link.href}`);
         }
-        // Resolve asset URLs against document.baseURI explicitly. The Pages
-        // deploy points <base href> at a versioned release directory, but
-        // WebKit (iOS Safari) resolves module imports against the document URL
-        // and ignores <base>, which 404s the bundle there. Absolute URLs
-        // resolve identically in every browser.
-        const asset = (path) => new URL(path, document.baseURI).href;
-
-        // Version the module and wasm URLs from a manifest the build script
-        // writes, so a normal reload picks up a fresh bundle instead of a
-        // cached old wasm/js pair after rebuilding.
-        const build = await fetch(asset('./pkg/build.json'), { cache: 'no-store' });
-        if (!build.ok) {
-          throw new Error(`Could not load ${build.url} (HTTP ${build.status})`);
-        }
-        const { version } = await build.json();
-        const stamp = encodeURIComponent(version);
-        const [{ default: init, start }, { installProjects }] = await Promise.all([
+        // Absolute imports also respect the release base on iOS Safari.
+        const stamp = encodeURIComponent(await sdfVersion);
+        const [{ default: init, prepare }, { installProjects }] = await Promise.all([
           import(asset(`./pkg/sdf_web.js?v=${stamp}`)),
           import(asset(`./pkg/projects.js?v=${stamp}`)),
           import(asset('./pkg/sculpt_ui.js?v=4')),
         ]);
-        await init({ module_or_path: asset(`./pkg/sdf_web_bg.wasm?v=${stamp}`) });
-        loadingAssets = false;
-        const workspace = await start(asset(`./edit_worker.js?v=${stamp}`));
-        if (workspace) installProjects(workspace);
+        const prepared = (async () => {
+          await init({ module_or_path: sdfWasm });
+          loadingAssets = false;
+          return prepare(asset(`./edit_worker.js?v=${stamp}`));
+        })();
+        await Promise.all([prepared, installProjects(prepared)]);
       } catch (error) {
         if (loadingAssets && !retried && document.querySelector('base[href]')) {
           page.searchParams.set('_sdf_refresh', Date.now());

@@ -52,7 +52,8 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-#view[data-sculpt-mode] ~ #sculpt-ui { display: block; }
+#view[data-sculpt-mode] ~ #sculpt-ui,
+#sculpt-ui:has(dialog[open]) { display: block; }
 .sculpt-mobile { display: none; }
 
 .sculpt-sr-only {
@@ -856,6 +857,10 @@
   border-radius: 32px;
 }
 #sculpt-ui dialog::backdrop { background: #24352e52; backdrop-filter: blur(2px); }
+#view:not([data-sculpt-mode]) ~ #sculpt-ui dialog::backdrop {
+  background: radial-gradient(ellipse at 50% 35%, #d7e8dd, #a2bfb1);
+  backdrop-filter: none;
+}
 #sculpt-ui dialog h2 { margin: 0; font-size: 32px; line-height: 1.15; letter-spacing: -0.035em; }
 #sculpt-ui dialog p { margin: 5px 0 0; color: var(--sculpt-muted); line-height: 1.4; overflow-wrap: anywhere; }
 #sculpt-ui dialog :is(header, footer) {

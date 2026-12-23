@@ -124,16 +124,18 @@ function fresh(scene, name = examples[scene]) {
   return { id: crypto.randomUUID(), revision: 0, scene, name };
 }
 
-export function installProjects(workspace, store = new BrowserProjects()) {
-  let current = fresh(workspace.scene());
-  let saved = workspace.changes();
-  let observed = saved;
+export async function installProjects(prepared, store = new BrowserProjects()) {
+  // Only publish a workspace to autosave after the first successful build.
+  let workspace;
+  let current;
+  let saved;
+  let observed;
   let changedAt = 0;
   let saving;
   let model;
   let failed = false;
   let busy = false;
-  const dirty = () => saved !== workspace.changes();
+  const dirty = () => workspace && saved !== workspace.changes();
 
   function saveError(error) {
     for (const label of ui.querySelectorAll('.project-save-error')) {
@@ -161,6 +163,7 @@ export function installProjects(workspace, store = new BrowserProjects()) {
   }
 
   async function settled() {
+    if (!workspace) return;
     const until = performance.now() + 15000;
     while (!workspace.ready()) {
       if (performance.now() > until) throw new Error('Waiting for the current edit. Please try again.');
@@ -206,12 +209,28 @@ export function installProjects(workspace, store = new BrowserProjects()) {
     }
   }
 
+  async function openDefault() {
+    const viewer = await prepared;
+    viewer.open_default();
+    workspace = viewer;
+    current = fresh(workspace.scene());
+    saved = observed = workspace.changes();
+    if (Object.hasOwn(examples, current.scene)) identify();
+  }
+
   async function open(item, copy = false) {
     if (!Object.hasOwn(examples, item.scene)) throw new Error('Unknown starting model.');
     const data = await unpackModel(item);
     await settled();
     await flush();
-    workspace.open(item.scene, data, new Float64Array(item.view ?? []), item.background);
+    if (!workspace) {
+      // Reveal the loading indicator if the choice beats the Wasm download.
+      start.close();
+      gallery.close();
+    }
+    const viewer = await prepared;
+    viewer.open(item.scene, data, new Float64Array(item.view ?? []), item.background);
+    workspace = viewer;
     model = item.data ? {
       version: workspace.model_changes(), payload: { data: item.data, encoding: item.encoding },
     } : undefined;
@@ -253,7 +272,7 @@ export function installProjects(workspace, store = new BrowserProjects()) {
       button.append(image, name, note);
     }
     button.onclick = () => run(async () => {
-      if (recent && item.id === current.id) gallery.close();
+      if (recent && item.id === current?.id) gallery.close();
       else await open(recent ? await store.load(item.id) : fresh(item.scene));
     });
     return button;
@@ -262,6 +281,8 @@ export function installProjects(workspace, store = new BrowserProjects()) {
   async function showStart() {
     const button = start.querySelector('[data-project="new"]');
     button.querySelector('img').src = exampleThumbnails.new;
+    $('start-examples').replaceChildren();
+    $('start-saved').hidden = true;
     for (const [scene, name] of Object.entries(examples)) {
       if (scene === 'sculpt') continue;
       $('start-examples').append(projectButton({ scene, name }, 'example'));
@@ -333,7 +354,7 @@ export function installProjects(workspace, store = new BrowserProjects()) {
 
   async function manage(action, item) {
     closeCardMenu();
-    const active = !item || item.id === current.id;
+    const active = !item || item.id === current?.id;
     if (action === 'export' && active) {
       await settled();
       download(await snapshot()); // Export still works when storage is full or blocked.
@@ -386,14 +407,21 @@ export function installProjects(workspace, store = new BrowserProjects()) {
     closeMenu();
     try { await action(); }
     catch (error) {
+      // Bootstrap failures are handled by the page's retry/error overlay.
+      if (window.__sdfError) return;
       await promptUser('Project error', error.message ?? String(error), 'OK');
+      if (!workspace && !start.open && !gallery.open) showStart();
     } finally { busy = false; }
   }
 
   const actions = {
     gallery: () => showGallery(), recent: () => showGallery(), examples: () => showGallery('examples'),
     new: () => open(fresh('sculpt', 'Untitled sculpture')),
-    close: () => (start.open ? start : gallery).close(), import: () => $('project-import').click(),
+    close: () => {
+      (start.open ? start : gallery).close();
+      if (!workspace) return openDefault();
+    },
+    import: () => $('project-import').click(),
   };
   for (const button of ui.querySelectorAll('[data-project]')) {
     const action = button.dataset.project;
@@ -408,11 +436,17 @@ export function installProjects(workspace, store = new BrowserProjects()) {
   };
   start.onclose = () => clearImages($('start-recent'));
   gallery.onclose = () => clearImages(cards);
-  for (const dialog of [start, gallery]) dialog.onclick = event => {
-    if (event.target !== dialog) return;
-    const rect = dialog.getBoundingClientRect();
-    if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
-  };
+  for (const dialog of [start, gallery]) {
+    dialog.oncancel = event => {
+      event.preventDefault();
+      run(actions.close);
+    };
+    dialog.onclick = event => {
+      if (event.target !== dialog) return;
+      const rect = dialog.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) run(actions.close);
+    };
+  }
   for (const dialog of [start, gallery, promptDialog]) dialog.onkeydown = event => {
     event.stopPropagation();
     if (event.key === 'Escape' && cards.querySelector('.card-menu')) {
@@ -458,18 +492,11 @@ export function installProjects(workspace, store = new BrowserProjects()) {
 
   const params = new URL(location.href).searchParams;
   const id = params.get('project');
-  if (Object.hasOwn(examples, current.scene)) {
-    if (id) run(async () => {
-      try { await open(await store.load(id)); }
-      catch (error) { identify(); throw error; }
-    });
-    else {
-      identify();
-      if (!params.has('scene')) showStart();
-    }
-  }
+  if (id) run(async () => open(await store.load(id)));
+  else if (params.has('scene')) await openDefault();
+  else showStart();
   setInterval(() => {
-    if (busy) return;
+    if (!workspace || busy) return;
     const scene = workspace.scene();
     if (!Object.hasOwn(examples, scene)) return;
     if (scene !== current.scene) {

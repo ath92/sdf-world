@@ -183,7 +183,7 @@ const SPRAY_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 const STROKE_BATCH_SIZE: usize = 2;
 
 #[wasm_bindgen]
-pub async fn start(edit_worker_url: Option<String>) -> Result<JsValue, JsValue> {
+pub async fn prepare(edit_worker_url: Option<String>) -> Result<projects::Workspace, JsValue> {
     console_error_panic_hook::set_once();
     init_logging();
 
@@ -216,21 +216,14 @@ pub async fn start(edit_worker_url: Option<String>) -> Result<JsValue, JsValue> 
     let normals = input::query_param("normals")
         .and_then(|name| ClipmapNormalSource::from_name(&name))
         .unwrap_or(ClipmapNormalSource::Atlas);
-    let gpu = match Gpu::new(
+    let gpu = Gpu::new(
         canvas,
         measure_gpu,
         limit_frame_queue,
         normals.atlas_bytes(WORLD_ATLAS_SIDE),
     )
     .await
-    {
-        Ok(gpu) => gpu,
-        Err(error) => {
-            hud.set_overlay(true, &error);
-            log::error!("{error}");
-            return Ok(JsValue::UNDEFINED);
-        }
-    };
+    .map_err(|error| JsValue::from_str(&error))?;
     let edit_worker_url = (input::query_param("perf_edit_worker").as_deref() != Some("0"))
         .then(|| edit_worker_url.unwrap_or_else(|| "edit_worker.js".into()));
     if let Some(adapter_line) = hud.adapter() {
@@ -257,35 +250,9 @@ pub async fn start(edit_worker_url: Option<String>) -> Result<JsValue, JsValue> 
     // Viewport controls determine the spawn pose for the first clipmap.
     let resize = input::watch_viewport(canvas, app.borrow().input.clone());
     Box::leak(Box::new(resize));
-    app.borrow()
-        .hud
-        .set_overlay(true, "Building the first clipmap…");
-    next_frame().await;
-    {
-        let mut app = app.borrow_mut();
-        let walking = app.input.borrow().walking();
-        app.player = walking.then(PlayerPhysics::default);
-        // Compact sculpt framing (first build and scene switches) happens
-        // inside rebuild(), where the new scene's bounds are known.
-        if let Err(error) = app.rebuild(false) {
-            app.fail(&error);
-            return Ok(JsValue::UNDEFINED);
-        }
-    }
-
-    let app_ref = app.borrow();
-    let handlers = input::install(
-        canvas,
-        &app_ref.hud.start_button,
-        app_ref.input.clone(),
-        app_ref.hud.brush_cursor.clone(),
-    );
-    drop(app_ref);
-    // Event listeners live for the page.
-    Box::leak(Box::new(handlers));
-
-    start_loop(app.clone());
-    Ok(projects::Workspace(app).into())
+    // The chooser can stay open indefinitely. Keep the device ready, but
+    // allocate the clipmap, workers and frame loop only for the chosen scene.
+    Ok(projects::Workspace(app))
 }
 
 fn init_logging() {
@@ -3823,7 +3790,6 @@ impl App {
         } else {
             self.project.background
         };
-        self.built = true;
         let (width, height) = self.quality_dims(quality);
 
         let mut loaded = scenes::load(scene)?;
@@ -4217,6 +4183,7 @@ impl App {
         self.gpu.set_source(view);
         self.sculpt_trace = None;
         self.renderer = Some(renderer);
+        self.built = true;
         self.scene_field = Some(loaded.node);
         self.streaming = streaming;
         self.camera_work_pending = extra_levels > 0;

@@ -49,10 +49,11 @@ jobs:
           site="$RUNNER_TEMP/pages-site"
           mkdir -p "$site/$release"
           cp -R web/pkg web/style.css web/sculpt.css web/edit_worker.js "$site/$release/"
-          test -s "$site/$release/pkg/build.json"
+          version="$(python3 -c 'import json; print(json.load(open("web/pkg/build.json"))["version"])')"
           # Give the loader, its Wasm binary and the edit worker the same
           # versioned base so intermediary caches cannot mix releases.
-          awk -v base="./$release/" '1; /<head>/ { printf "    <base href=\"%s\">\n", base }' \
+          awk -v base="./$release/" -v version="$version" \
+            '1; /<head>/ { printf "    <base href=\"%s\" data-version=\"%s\">\n", base, version }' \
             web/index.html > "$site/index.html"
 
       - uses: actions/upload-pages-artifact@v3

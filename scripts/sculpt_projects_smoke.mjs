@@ -20,7 +20,7 @@ export async function projectsSmoke({ send, socket, waitFor, width, height, out,
   const click = selector => evaluate('document.querySelector(' + JSON.stringify(selector) + ').click()');
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const prefix = args.has('touch') ? '#sculpt-m-' : '#sculpt-';
-  await wait('!!document.querySelector(".project-trigger").onclick && window.__sdfFrames > 3');
+  await wait('!!document.querySelector(".project-trigger")?.onclick && (document.querySelector("#project-start").open || window.__sdfFrames > 3)');
   if (args.has('example-thumbnail')) {
     await evaluate('document.getElementById("sculpt-ui").hidden = true');
     await pause(250);
@@ -31,11 +31,11 @@ export async function projectsSmoke({ send, socket, waitFor, width, height, out,
   const opened = `!!${id} && !document.querySelector("dialog[open]") && !!document.querySelector(".project-trigger").onclick`;
   const home = await evaluate('location.href');
   const params = new URL(home).searchParams;
-  const defaultEntry = !params.has('scene') && !params.has('project');
+  const defaultEntry = !params.has('scene') && !params.get('project');
   const start = 'document.querySelector("#project-start")';
   const returnHome = async () => {
     await send('Page.navigate', { url: home });
-    await wait(`${start}?.open && !!document.querySelector('#start-recent .recent-card') && window.__sdfFrames > 3`);
+    await wait(`${start}?.open && !!document.querySelector('#start-recent .recent-card') && !window.__sdfScene`);
   };
   assert.equal(await evaluate(start + '.open'), defaultEntry);
   if (defaultEntry) {
@@ -44,6 +44,8 @@ export async function projectsSmoke({ send, socket, waitFor, width, height, out,
       return (await new BrowserProjects().list()).length;
     })()`);
     await wait(`document.querySelectorAll('#start-recent button').length === ${Math.min(3, count)}`);
+    await wait('window.__sdfStarts === 1');
+    assert.equal(await evaluate('!!(window.__sdfReady || window.__sdfScene || window.__sdfFrames)'), false);
     assert.equal(await evaluate('document.querySelector("#start-saved").hidden'), !count);
     await capture('-start.png');
     await click('#project-start [data-project="new"]');
@@ -51,6 +53,9 @@ export async function projectsSmoke({ send, socket, waitFor, width, height, out,
     await returnHome();
     await click('#start-examples [data-scene="sculpt_rover"]');
     await wait(opened + ' && document.querySelector(".project-trigger").textContent === "Pip the Rover"');
+    assert.equal(await evaluate('window.__sdfScene'), 'sculpt_rover');
+    assert.equal(consoleLines.filter(line => line.includes('INFO: built ')).length, 2,
+      'expected one build for New sculpture and one for the Rover');
     const rover = await evaluate(id);
     await returnHome();
     await click('#start-recent button');
@@ -176,17 +181,18 @@ export async function projectsSmoke({ send, socket, waitFor, width, height, out,
   const rendered = await centerPatch();
   // Simulate Pages retiring a cached release while a saved project reopens.
   const stale = args.has('stale-release');
-  let manifests = 0;
+  let requests = 0;
   const intercept = event => {
     const { method, params } = JSON.parse(event.data);
     if (method !== 'Fetch.requestPaused') return;
     const { requestId } = params;
-    if (++manifests === 1) send('Fetch.fulfillRequest', { requestId, responseCode: 404 });
+    if (++requests === 1) send('Fetch.fulfillRequest', { requestId, responseCode: 404 });
     else send('Fetch.continueRequest', { requestId });
   };
   if (stale) {
     socket.addEventListener('message', intercept);
-    await send('Fetch.enable', { patterns: [{ urlPattern: '*/pkg/build.json' }] });
+    // The main page alone requests this module. Workers also fetch Wasm.
+    await send('Fetch.enable', { patterns: [{ urlPattern: '*/pkg/projects.js*' }] });
   }
   await send('Page.reload', { ignoreCache: true });
   await pause(400);
@@ -195,7 +201,7 @@ export async function projectsSmoke({ send, socket, waitFor, width, height, out,
   if (stale) {
     await send('Fetch.disable');
     socket.removeEventListener('message', intercept);
-    assert.equal(manifests, 2, 'expected a single retry after the missing manifest');
+    assert.equal(requests, 2, 'expected a single retry after the missing project module');
     assert.equal(await evaluate('new URL(location.href).searchParams.has("_sdf_refresh")'), false);
   }
   assert.equal(await evaluate('document.querySelector("#js-error-log")?.textContent ?? ""'), '');
@@ -281,6 +287,10 @@ export async function projectsSmoke({ send, socket, waitFor, width, height, out,
     await returnHome();
     await click('#project-start [data-project="gallery"]');
     await wait(`!${start}.open && document.querySelector('#project-gallery').open && document.querySelectorAll('#project-cards article').length > 3`);
+    assert.equal(await evaluate('!!window.__sdfScene'), false);
+    await click('#project-gallery [data-project="close"]');
+    await wait('window.__sdfReady && window.__sdfScene === "sculpt"');
+    assert.equal(await evaluate(id), null, 'dismissal should leave the sphere unsaved');
   }
   assert.deepEqual(exceptions, []);
   assert(!consoleLines.some(line => /^(error:)|validation error|uncaptured error/i.test(line)), consoleLines.join('\n'));

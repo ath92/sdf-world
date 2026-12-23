@@ -272,6 +272,13 @@ await send('Emulation.setDeviceMetricsOverride', {
 if (touch) {
   await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 });
 }
+const query = new URL(url).searchParams;
+const defaultEntry = !query.has('scene') && !query.get('project');
+// Hold the binary until all four previews are usable. The chooser must
+// work even when the network is much slower than the rest of the page.
+if (defaultEntry) {
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*/pkg/sdf_web_bg.wasm*' }] });
+}
 const navigation = await send('Page.navigate', { url });
 if (navigation.errorText) {
   throw new Error(`could not open the viewer: ${navigation.errorText}`);
@@ -308,6 +315,32 @@ const probe = `
   });
 })()
 `;
+
+if (defaultEntry) {
+  if (!await waitFor(`document.querySelector('#project-start')?.open &&
+    document.querySelectorAll('#project-start .start-card img').length === 4 &&
+    [...document.querySelectorAll('#project-start .start-card img')].every(img => img.naturalWidth > 0)`)) {
+    throw new Error('expected the opening dialog with a fresh sphere and three example previews');
+  }
+  if (!args.has('sculpt-projects')) {
+    for (const type of ['keyDown', 'keyUp']) {
+      await send('Input.dispatchKeyEvent', { type, code: 'Escape', key: 'Escape', windowsVirtualKeyCode: 27 });
+    }
+    if (!await waitFor('!document.querySelector("#project-start").open')) throw new Error('opening dialog did not close');
+  }
+  await send('Fetch.disable');
+}
+
+if (args.has('sculpt-projects') || args.has('example-thumbnail')) {
+  const { projectsSmoke } = await import('./sculpt_projects_smoke.mjs');
+  try {
+    await projectsSmoke({ send, socket, waitFor, width, height, out, args, exceptions, consoleLines });
+  } finally {
+    await send('Page.close');
+    socket.close();
+  }
+  process.exit(0);
+}
 
 const deadline = Date.now() + timeoutSeconds * 1000;
 let state = null;
@@ -364,8 +397,7 @@ async function pressKey(code, key) {
   await send('Input.dispatchKeyEvent', { type: 'keyUp', code, key });
 }
 
-const query = new URL(url).searchParams;
-if (!query.has('scene') && (state.scene !== 'sculpt' || !state.sculpt)) {
+if (defaultEntry && (state.scene !== 'sculpt' || !state.sculpt)) {
   throw new Error(`expected Clay Sphere as the default scene, got ${state.scene}`);
 }
 const sculpt = state.sculpt;
@@ -378,31 +410,6 @@ if (sculpt && !await waitFor(`(() => {
     window.__sdfPointerLocked === false && window.__sdfFrames > ${state.frames};
 })()`)) {
   throw new Error('expected Sculpt to open with Add selected, without Start or pointer capture');
-}
-
-if (sculpt && !query.has('scene') && !query.has('project')) {
-  if (!await waitFor(`document.querySelector('#project-start')?.open &&
-    document.querySelectorAll('#project-start .start-card img').length === 4 &&
-    [...document.querySelectorAll('#project-start .start-card img')].every(img => img.naturalWidth > 0)`)) {
-    throw new Error('expected the opening dialog with a fresh sphere and three example previews');
-  }
-  if (args.has('sculpt-deform') || args.has('sculpt-symmetry') || args.has('example-thumbnail')) {
-    for (const type of ['keyDown', 'keyUp']) {
-      await send('Input.dispatchKeyEvent', { type, code: 'Escape', key: 'Escape', windowsVirtualKeyCode: 27 });
-    }
-    if (!await waitFor('!document.querySelector("#project-start").open')) throw new Error('opening dialog did not close');
-  }
-}
-
-if (args.has('sculpt-projects') || args.has('example-thumbnail')) {
-  const { projectsSmoke } = await import('./sculpt_projects_smoke.mjs');
-  try {
-    await projectsSmoke({ send, socket, waitFor, width, height, out, args, exceptions, consoleLines });
-  } finally {
-    await send('Page.close');
-    socket.close();
-  }
-  process.exit(0);
 }
 
 if (args.has('sculpt-symmetry')) {
