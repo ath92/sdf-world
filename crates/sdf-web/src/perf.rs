@@ -352,6 +352,13 @@ impl Perf {
                         .stream()
                         .map_or(0.0, |s| s.resident_count(0) as f64),
                 ),
+                (
+                    "geometricDeferred",
+                    renderer
+                        .stream()
+                        .and_then(|stream| stream.deferred_geometric_regions())
+                        .map_or(-1.0, |count| count as f64),
+                ),
                 ("cameraPending", f64::from(step.camera_pending)),
                 ("cameraRetargets", step.stream.camera_retargets as f64),
                 (

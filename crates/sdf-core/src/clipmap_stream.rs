@@ -439,6 +439,8 @@ const PER_LEVEL_DIRTY_SAMPLE: usize = 1024;
 pub const UNRESOLVED_SLOT: u32 = EMPTY_SLOT - 1;
 const REGION_BRICKS: i64 = 8;
 const REGION_BATCH: usize = 16;
+// Smaller groups keep a sharp edge from pulling a large flat face into L0.
+const ADAPTIVE_REGION_BRICKS: i64 = REGION_BRICKS / 2;
 const MAX_STATIC_CAMERA_REGIONS: usize = 4096;
 const MAX_CACHED_EDIT_PROOFS: usize = 8;
 const REGION_PLAN_WORDS: usize = (REGION_BRICKS as usize).pow(3).div_ceil(64);
@@ -1074,6 +1076,60 @@ struct RevisionPlanner {
     planner: CellPlanner,
 }
 
+/// A low-error region stays unresolved in the pointer grid, so tracing still
+/// uses its baked parent. Only the scheduler considers it complete.
+struct GeometricRefinement {
+    pixels_per_tolerance: f64,
+    // World-space reconstruction estimates, tagged against atlas reuse.
+    errors: Vec<(u64, f32)>,
+    deferred: Vec<(CellBox, f64)>,
+}
+
+impl GeometricRefinement {
+    fn region_error(
+        &self,
+        region: CellBox,
+        levels: &[LevelState],
+        generations: &[u64],
+        grid: usize,
+    ) -> f64 {
+        // Work in the absolute brick lattice. Windows snap independently and
+        // clipped regions need not start or end at a parent brick boundary.
+        let parent = &levels[1];
+        let to_parent = |xyz: [u32; 3]| -> Option<[u32; 3]> {
+            let mut out = [0; 3];
+            for axis in 0..3 {
+                let fine = levels[0].published_origin[axis] + i64::from(xyz[axis]);
+                let local = fine.div_euclid(2) - parent.published_origin[axis];
+                if !(0..grid as i64).contains(&local) {
+                    return None;
+                }
+                out[axis] = local as u32;
+            }
+            Some(out)
+        };
+        let (Some(min), Some(max)) = (to_parent(region.min), to_parent(region.max)) else {
+            return f64::INFINITY;
+        };
+        let mut worst = 0.0_f32;
+        for row in region_rows(CellBox { min, max }, grid) {
+            for &slot in &parent.published_cells[row] {
+                if slot == EMPTY_SLOT {
+                    continue;
+                }
+                let Some(&(generation, error)) = self.errors.get(slot as usize) else {
+                    return f64::INFINITY;
+                };
+                if generations[slot as usize] != generation {
+                    return f64::INFINITY;
+                }
+                worst = worst.max(error);
+            }
+        }
+        f64::from(worst)
+    }
+}
+
 /// A clipmap with an atomic, budgeted recenter and edit transaction.
 pub struct ClipmapStream {
     platform: &'static dyn Platform,
@@ -1128,6 +1184,7 @@ pub struct ClipmapStream {
     latest_camera: bool,
     camera_work_budget: bool,
     missing_regions: Vec<Vec<CellBox>>,
+    geometric: Option<GeometricRefinement>,
     prefer_regions: bool,
     next_region_level: usize,
     /// An outer update gets the next turn when both groups need to move.
@@ -1256,7 +1313,12 @@ impl ClipmapStream {
             .take(plan.clipmap.region_levels())
             .map(|state| {
                 if state.published_cells.contains(&UNRESOLVED_SLOT) {
-                    missing_regions(&state.published_cells, state.published_origin, grid)
+                    missing_regions(
+                        &state.published_cells,
+                        state.published_origin,
+                        grid,
+                        REGION_BRICKS,
+                    )
                 } else {
                     Vec::new()
                 }
@@ -1295,6 +1357,7 @@ impl ClipmapStream {
             latest_camera: false,
             camera_work_budget: false,
             missing_regions,
+            geometric: None,
             prefer_regions: false,
             next_region_level,
             prefer_outer_recenter: false,
@@ -1579,6 +1642,7 @@ impl ClipmapStream {
             self.stats.queue_full += 1;
             return false;
         }
+        self.restore_deferred_regions();
         self.queued.push_back(revision);
         self.stats.max_queued_revisions = self
             .stats
@@ -1703,6 +1767,7 @@ impl ClipmapStream {
         let Some((revision, _)) = self.failed.take() else {
             return false;
         };
+        self.restore_deferred_regions();
         self.queued.push_back(revision);
         true
     }
@@ -2581,10 +2646,130 @@ impl ClipmapStream {
         (!patches.is_empty()).then_some(patches)
     }
 
+    /// Enable screen-space admission for the fine window above one fully
+    /// resolved fallback. Multi-stage stacks keep their normal fill order.
+    pub fn enable_geometric_refinement(&mut self, height: u32, tolerance_px: f64) -> bool {
+        if self.region_levels() != 1
+            || self.pending.is_some()
+            || self.parked_camera.is_some()
+            || self.static_camera_plans.is_some()
+            || self.world_pages.is_some()
+            || height == 0
+            || !tolerance_px.is_finite()
+            || tolerance_px <= 0.0
+        {
+            return false;
+        }
+        let state = &self.levels[0];
+        self.missing_regions[0] = missing_regions(
+            &state.published_cells,
+            state.published_origin,
+            self.published.levels()[0].grid() as usize,
+            ADAPTIVE_REGION_BRICKS,
+        );
+        self.geometric = Some(GeometricRefinement {
+            pixels_per_tolerance: f64::from(height) / tolerance_px,
+            errors: vec![(0, f32::INFINITY); self.slot_generation.len()],
+            deferred: Vec::new(),
+        });
+        true
+    }
+
+    /// Ignore stale readbacks. Missing or invalid estimates always refine.
+    pub fn apply_geometric_error(&mut self, slot: u32, generation: u64, error: f32) {
+        if let Some(policy) = &mut self.geometric {
+            if self.slot_generation.get(slot as usize) == Some(&generation)
+                && error.is_finite()
+                && error >= 0.0
+            {
+                policy.errors[slot as usize] = (generation, error);
+            }
+        }
+    }
+
+    pub fn deferred_geometric_regions(&self) -> Option<usize> {
+        self.geometric.as_ref().map(|policy| policy.deferred.len())
+    }
+
+    fn restore_deferred_regions(&mut self) {
+        if let Some(policy) = &mut self.geometric {
+            self.missing_regions[0].extend(policy.deferred.drain(..).map(|(region, _)| region));
+        }
+    }
+
+    fn select_geometric_regions(&mut self, view: StreamView) {
+        let Some(policy) = &mut self.geometric else {
+            return;
+        };
+        let level = &self.published.levels()[0];
+        // A Grab preview hands off only once its footprint is fine. Keep
+        // reflected supports separate, just like deformation_refill_pending.
+        let mut brush = Vec::new();
+        if let (Some(revision), Ok(domain)) = (&self.revision, level.domain()) {
+            brush.extend(
+                revision
+                    .changes
+                    .iter()
+                    .filter(|change| change.kind == ChangeKind::Deform)
+                    .filter_map(|change| project_box(&domain, change.new_aabb.as_ref()?))
+                    .map(|b| CellBox {
+                        min: b.min,
+                        max: b.max,
+                    }),
+            );
+        }
+        let scale = policy.pixels_per_tolerance / (2.0 * (view.fov_y * 0.5).tan().max(0.01));
+        let needs_detail = |region: CellBox, error: f64| {
+            if error == 0.0 {
+                return false;
+            }
+            let centre = level.origin() + region.centre() * level.brick_size();
+            let depth =
+                (centre - view.eye).dot(view.forward) - region.radius() * level.brick_size();
+            error * scale >= depth.max(1e-6)
+        };
+        let active = &mut self.missing_regions[0];
+        active.retain(|&region| {
+            if brush
+                .iter()
+                .any(|patch| patch.intersection(region).is_some())
+            {
+                return true;
+            }
+            let error = policy.region_error(
+                region,
+                &self.levels,
+                &self.slot_generation,
+                level.grid() as usize,
+            );
+            if needs_detail(region, error) {
+                true
+            } else {
+                policy.deferred.push((region, error));
+                false
+            }
+        });
+        // Approaching the surface wakes the relevant regions even at a fixed
+        // clipmap origin. Moving away never evicts an already published brick.
+        policy.deferred.retain(|&(region, error)| {
+            if needs_detail(region, error) {
+                active.push(region);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     fn start_regions(&mut self, view: StreamView) -> Option<RecenterStats> {
         // Start with the coarsest level affected by the move. Then descend
         // toward L0 and cycle back to fill the remaining fallback regions.
         let held = self.held_region_levels();
+        if held == 0 && self.front_region_requests.is_empty() {
+            self.select_geometric_regions(view);
+        } else if !self.front_region_requests.is_empty() {
+            self.restore_deferred_regions();
+        }
         let mut candidates = (0..=self.next_region_level)
             .rev()
             .chain((self.next_region_level + 1..self.region_levels()).rev())
@@ -2637,7 +2822,11 @@ impl ClipmapStream {
         });
         let regions: Vec<_> = regions
             .into_iter()
-            .take(REGION_BATCH)
+            .take(if self.geometric.is_some() {
+                REGION_BATCH * 3
+            } else {
+                REGION_BATCH
+            })
             .map(|(region, _, _)| region)
             .collect();
         self.start_region_batch(index, regions, false)
@@ -4610,6 +4799,8 @@ impl ClipmapStream {
         let Some(update) = self.pending.take() else {
             return Ok(PublishStats::default());
         };
+        // A new origin or parent map invalidates all window-local estimates.
+        self.restore_deferred_regions();
         let PendingUpdate {
             revision,
             clipmap: next_clipmap,
@@ -4647,6 +4838,11 @@ impl ClipmapStream {
         let mut dirty = Vec::new();
         let mut leaving = Vec::new();
         let region_levels = self.region_levels();
+        let region_side = if self.geometric.is_some() {
+            ADAPTIVE_REGION_BRICKS
+        } else {
+            REGION_BRICKS
+        };
         if edited {
             self.front_region_requests.clear();
             if let Some(cache) = &mut self.world_pages {
@@ -4789,8 +4985,12 @@ impl ClipmapStream {
                         if index < region_levels {
                             // A progressive edit can leave fresh fine holes even
                             // though this map did not move.
-                            self.missing_regions[index] =
-                                missing_regions(&state.published_cells, pending.origin, grid);
+                            self.missing_regions[index] = missing_regions(
+                                &state.published_cells,
+                                pending.origin,
+                                grid,
+                                region_side,
+                            );
                             if index > 0 && !self.missing_regions[index].is_empty() {
                                 self.next_region_level = index;
                             }
@@ -4820,7 +5020,7 @@ impl ClipmapStream {
                 }
                 if index < region_levels {
                     self.missing_regions[index] =
-                        missing_regions(&next_cells, pending.origin, grid);
+                        missing_regions(&next_cells, pending.origin, grid, region_side);
                     if index > 0 && !self.missing_regions[index].is_empty() {
                         self.next_region_level = index;
                     }
@@ -5991,17 +6191,17 @@ fn remap_cells(old: &[u32], delta: BrickLattice, grid: usize, absent: u32) -> (V
     (cells, leaving)
 }
 
-fn missing_regions(cells: &[u32], origin: BrickLattice, grid: usize) -> Vec<CellBox> {
+fn missing_regions(cells: &[u32], origin: BrickLattice, grid: usize, side: i64) -> Vec<CellBox> {
     let spans = origin.map(|start| {
-        let first = start.div_euclid(REGION_BRICKS);
+        let first = start.div_euclid(side);
         let end = start + grid as i64;
-        let last = (end - 1).div_euclid(REGION_BRICKS);
+        let last = (end - 1).div_euclid(side);
         (first..=last)
             .map(|region| {
-                let lo = region * REGION_BRICKS;
+                let lo = region * side;
                 [
                     (lo.max(start) - start) as u32,
-                    ((lo + REGION_BRICKS).min(end) - start - 1) as u32,
+                    ((lo + side).min(end) - start - 1) as u32,
                 ]
             })
             .collect::<Vec<_>>()

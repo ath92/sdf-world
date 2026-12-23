@@ -900,6 +900,8 @@ pub struct ClipmapRenderer {
     classifier: Option<crate::classify::Classifier>,
     pending_classification: Option<PendingClassification>,
     /// Exact sample extrema readback for later dominance proofs.
+    estimate_geometry: bool,
+    initial_estimate_polls: u8,
     sample_bounds_pending: Option<SampleBoundsReadback>,
     sample_bounds_queue: BTreeMap<u32, u64>,
     /// Existing published slots have been queued for sample-bound readback
@@ -1757,6 +1759,8 @@ impl ClipmapRenderer {
             corpus_cache: CorpusCache::default(),
             classifier,
             pending_classification: None,
+            estimate_geometry: false,
+            initial_estimate_polls: 0,
             sample_bounds_pending: None,
             sample_bounds_queue: BTreeMap::new(),
             sample_bounds_seeded: false,
@@ -1881,8 +1885,33 @@ impl ClipmapRenderer {
         stream_platform: Option<&'static dyn Platform>,
         material_sampling: ClipmapMaterialSampling,
     ) -> Result<Self, String> {
+        Self::new_baked_list_with_refinement(
+            device,
+            queue,
+            list,
+            plan,
+            config,
+            stream_platform,
+            material_sampling,
+            None,
+        )
+    }
+
+    /// Optionally estimate interpolation error in the first fallback level
+    /// and defer fine regions that are below the requested pixel tolerance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_baked_list_with_refinement(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        list: &EditList,
+        plan: ClipmapPlan,
+        config: ClipmapRenderConfig,
+        stream_platform: Option<&'static dyn Platform>,
+        material_sampling: ClipmapMaterialSampling,
+        tolerance_px: Option<f64>,
+    ) -> Result<Self, String> {
         let index = EditIndex::build(list);
-        let stream = stream_platform
+        let mut stream = stream_platform
             .map(|platform| {
                 ClipmapStream::from_plan_with_platform(&plan, config.atlas_capacity(), platform)
                     .map_err(|error| format!("clipmap stream: {error}"))
@@ -1900,10 +1929,24 @@ impl ClipmapRenderer {
             None,
             material_sampling,
         )?;
+        renderer.estimate_geometry = stream
+            .as_mut()
+            .zip(tolerance_px)
+            .is_some_and(|(stream, px)| stream.enable_geometric_refinement(config.height, px));
         renderer.build()?;
         if let Some(stream) = stream {
             let revision = Arc::new(SceneRevision::from_list(0, list.clone()));
             renderer.install_stream(stream, revision)?;
+        }
+        if renderer.estimate_geometry {
+            let stream = renderer.stream.as_ref().expect("geometric stream");
+            for slot in renderer.plan.level_range(1) {
+                if let Some(generation) = stream.slot_generation(slot) {
+                    renderer.sample_bounds_queue.insert(slot, generation);
+                }
+            }
+            renderer.start_sample_bounds_readback();
+            renderer.initial_estimate_polls = 4;
         }
         Ok(renderer)
     }
@@ -3446,15 +3489,29 @@ impl ClipmapRenderer {
             .expect("checked above")
             .queued_revisions();
         let skipped_before = self.stream.as_ref().expect("checked above").stats().skipped;
-        let mut started =
-            if between_frames.is_none() && failed.is_none() && !awaiting_classification {
-                self.stream
-                    .as_mut()
-                    .expect("checked above")
-                    .update_camera(view, focus)
-            } else {
-                None
-            };
+        // Present the complete fallback immediately. Give the first metadata
+        // map a few frames to arrive before spending a batch on unknowns.
+        // Never block the GPU, a queued edit or subsequent camera work.
+        let waiting_for_estimates = self.initial_estimate_polls > 0
+            && self.sample_bounds_pending.is_some()
+            && queued_before == 0;
+        self.initial_estimate_polls = if waiting_for_estimates {
+            self.initial_estimate_polls - 1
+        } else {
+            0
+        };
+        let mut started = if between_frames.is_none()
+            && failed.is_none()
+            && !awaiting_classification
+            && !waiting_for_estimates
+        {
+            self.stream
+                .as_mut()
+                .expect("checked above")
+                .update_camera(view, focus)
+        } else {
+            None
+        };
         let mut recenter_ms = recenter_started.elapsed().as_secs_f64() * 1000.0;
         let mut published = None;
         let mut publish_ms = 0.0;
@@ -3763,8 +3820,8 @@ impl ClipmapRenderer {
                     self.stream.as_ref().expect("stream").pending_bricks(),
                 );
             }
-            if deformed_scene && failed.is_none() && !jobs.is_empty() {
-                self.queue_sample_bounds(&jobs);
+            if (deformed_scene || self.estimate_geometry) && failed.is_none() && !jobs.is_empty() {
+                self.queue_sample_bounds(&jobs, deformed_scene);
                 self.start_sample_bounds_readback();
             }
         }
@@ -4316,12 +4373,11 @@ impl ClipmapRenderer {
 
     /// Queue sample-extrema readback for slots baked by streaming jobs.
     ///
-    /// Callers do this only while the target corpus contains a deformation
-    /// field; undeformed scenes avoid the readback traffic entirely.
-    fn queue_sample_bounds(&mut self, jobs: &[StreamJob]) {
+    /// Deformation proofs need all jobs. Refinement alone needs only L1.
+    fn queue_sample_bounds(&mut self, jobs: &[StreamJob], deformed_scene: bool) {
         let mut entries = Vec::with_capacity(jobs.len());
         if let Some(stream) = self.stream.as_ref() {
-            for job in jobs {
+            for job in jobs.iter().filter(|job| deformed_scene || job.level == 1) {
                 if let Some(generation) = stream.slot_generation(job.slot) {
                     entries.push((job.slot, generation));
                 }
@@ -4461,6 +4517,15 @@ impl ClipmapRenderer {
                         let meta = bytemuck::pod_read_unaligned::<GpuBrickMeta>(
                             &data[start..start + meta_size],
                         );
+                        if meta.flags & 4 != 0 {
+                            if let Some(stream) = self.stream.as_mut() {
+                                stream.apply_geometric_error(
+                                    slot,
+                                    generation,
+                                    f32::from_bits(meta.flags & !7),
+                                );
+                            }
+                        }
                         bounds.push((slot, generation, meta.normal_min, meta.normal_max));
                     }
                 }
@@ -4633,7 +4698,12 @@ impl ClipmapRenderer {
 
             let params = BakeParams {
                 grid_min: [origin.x as f32, origin.y as f32, origin.z as f32, 1.0],
-                grid_extent: [extent as f32, extent as f32, extent as f32, 0.0],
+                grid_extent: [
+                    extent as f32,
+                    extent as f32,
+                    extent as f32,
+                    f32::from(self.estimate_geometry && level_index == 1),
+                ],
                 grid_info: [grid, info_slots as u32, 0, self.atlas_side],
                 // Mode 3 uses .y for the optional cache job payload length.
                 bake_info: [3, extra as u32, chunk.len() as u32, info_slots as u32],
@@ -5485,7 +5555,7 @@ impl ClipmapRenderer {
                     domain.side() as f32,
                     domain.side() as f32,
                     domain.side() as f32,
-                    0.0,
+                    f32::from(self.estimate_geometry && level_index == 1),
                 ],
                 grid_info: [grid, self.plan.total_slots as u32, 0, self.atlas_side],
                 // 1 = active edit lists; [base, base + count) is this level's

@@ -1058,6 +1058,15 @@ fn deformed_addition_planning_matches_with_an_external_worker() {
 
 #[test]
 fn deformation_batches_publish_coarse_first_when_enabled() {
+    check_deformation_refill(false);
+}
+
+#[test]
+fn geometric_refinement_never_defers_the_grab_footprint() {
+    check_deformation_refill(true);
+}
+
+fn check_deformation_refill(adaptive: bool) {
     let base = Node::sphere(2.0);
     let clipmap_config = ClipmapConfig {
         coverage: Coverage::RingRegions(1),
@@ -1163,6 +1172,14 @@ fn deformation_batches_publish_coarse_first_when_enabled() {
         "fine regions refilled while held"
     );
     assert!(stream.has_unresolved_regions());
+    if adaptive {
+        // Even a perfectly linear parent must allow this revision's fine
+        // footprint to finish before handing off the captured preview.
+        assert!(stream.enable_geometric_refinement(720, 0.15));
+        for (slot, generation) in stream.published_slot_tokens() {
+            stream.apply_geometric_error(slot, generation, 0.0);
+        }
+    }
     stream.set_hold_fine_regions(false);
     assert!(stream.deformation_refill_pending());
 

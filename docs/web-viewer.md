@@ -169,6 +169,59 @@ node scripts/sculpt_addition_bench.mjs --port 9222 --url http://127.0.0.1:8080/ 
   --modes grab,history --adds 48 --grabs 8 --history-edits 80
 ```
 
+### Experimental geometric refinement
+
+Try `?model=microphone&lod_error_px=0.15&lod_controls=1`. The number is a
+tolerance in render pixels. Smaller values request finer detail. Omit it or
+set it to zero for the default progressive fill. This experiment targets
+streaming sculptures with one regional level. The optional extra finest
+level uses the existing multi-level planner.
+
+During the L1 bake, the GPU estimates trilinear interpolation error near
+the surface from the sum of absolute second differences along the three
+axes, divided by eight. It stores the maximum per brick in spare metadata
+bits. The regular asynchronous bounds readback returns these estimates
+with slot generations. Missing estimates fall back to ordinary refinement.
+The planner projects the worst overlapping parent error at the near side
+of each 4 × 4 × 4 group of L0 bricks. Groups below tolerance keep sampling
+L1. Zooming closer can activate them without moving the clipmap. Zooming
+back out preserves resident fine bricks. Recentring and edits reconsider
+the affected coverage. Grab always refills its deformation footprint
+before retiring the preview.
+
+This estimates field interpolation error for a distance-like field. It
+can miss features between parent samples and does not bound shading,
+quantization or silhouette error. It changes how much of the existing
+atlas is used. Atlas allocation and maximum resolution stay fixed.
+With `perf=1`, the stream metric `geometricDeferred` counts deferred
+regions including empty space, or reports −1 if the policy is disabled.
+
+A paired 1280 × 720 headless Chrome WebGPU run measured time from the
+start of the build through the last stream submission, in milliseconds.
+The 170 × 190 central grille crop was pixel-identical in the two runs.
+
+| Model | L0 bricks, default → 0.15 px | Settled, ms | First submission, ms |
+| --- | ---: | ---: | ---: |
+| Microphone | 15,276 → 13,899 | 2,482 → 2,106 | 509 → 512 |
+| Clay Sphere | 9,020 → 0 | 869 → 151 | 46 → 46 |
+| Snow Cone Cottage | 9,498 → 8,759 | 1,145 → 651 | 144 → 141 |
+
+Grab results below are medians of three trials per setting, each with
+90 moves, brush size 40 and 75% pull after startup settled. Handoff
+includes the fine refill after the committed frame. The first Grab on
+coarse clay has to materialize fine geometry under the brush.
+
+| Model | Distinct previews/s, default → 0.15 px | Commit, ms | Handoff, ms |
+| --- | ---: | ---: | ---: |
+| Microphone | 41.9 → 43.1 | 97.6 → 98.7 | 187.1 → 207.8 |
+| Clay Sphere | 56.4 → 56.4 | 42.5 → 49.8 | 54.3 → 83.2 |
+
+Run the refinement smoke test above with `&lod_error_px=0.15` appended to
+the URL. Repeat with `?scene=sculpt&perf=1&lod_error_px=0.15` for smooth
+clay. The test allows a fully coarse initial view and checks that zooming
+preserves or increases fine residency. The Grab and history commands above
+accept the same parameter. Use `--wait-for-refinement` for preview timings.
+
 ### Optional LOD controls
 
 Open the sculpt viewer with `?lod_controls=1` to expose **LOD streaming**
@@ -217,6 +270,7 @@ Useful for sharing a view and for captures:
 &shadows=0|1
 &stream=0|1        disable/enable camera-following updates
 &lod_controls=1    expose the experimental LOD settings in the sculpt menu
+&lod_error_px=0.15  experimental geometric error tolerance in render pixels (default off)
 &lod_bias=0|1      add one finer sculpt clipmap level (default 0)
 &lod_extra=off|always|idle  optional additional finest sculpt level (default off)
 &lod_bias_distance=0      baseline load distance in metres (0 = unlimited)

@@ -3,6 +3,7 @@
 
 struct BakeParams {
     grid_min: vec4<f32>,
+    // xyz extent, w enables parent reconstruction estimates.
     grid_extent: vec4<f32>,
     // grid, slot count, output register, atlas width
     grid_info: vec4<u32>,
@@ -533,6 +534,16 @@ fn brick_frame(cell: u32) -> BrickFrame {
     );
 }
 
+// A quadratic's linear interpolation error at a cell midpoint is 1/8
+// of its second difference. Sum absolute axial contributions to estimate
+// trilinear error. At a face use the closest complete in-brick stencil.
+var<workgroup> reconstruction_error: array<f32, 128>;
+
+fn axial_difference(i: u32, coordinate: u32, stride: u32) -> f32 {
+    let mid = i - coordinate * stride + clamp(coordinate, 1u, 6u) * stride;
+    return abs(samples[mid - stride] - 2.0 * samples[mid] + samples[mid + stride]);
+}
+
 /// Quantise the workgroup's samples and write the atlas word, metadata, and
 /// optional per-corner normals. Shared by the pruned-tape and classifier bakes.
 fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>, halo: u32, adaptive: bool) {
@@ -545,6 +556,20 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>, halo: u3
     let brick_min = frame.min;
     let cell_size = frame.cell_size;
     workgroupBarrier();
+
+    if (params.grid_extent.w > 0.0) {
+        var worst = 0.0;
+        for (var x = x0; x < x0 + 4u; x++) {
+            let i = x + 8u * (ty + 8u * tz);
+            if (abs(samples[i]) <= 1.75 * frame.h) {
+                let residual = axial_difference(i, x, 1u)
+                    + axial_difference(i, ty, 8u) + axial_difference(i, tz, 64u);
+                worst = max(worst, residual * 0.125);
+            }
+        }
+        reconstruction_error[tx + 2u * (ty + 8u * tz)] = worst;
+        workgroupBarrier();
+    }
 
     if (all(lid == vec3<u32>(0u))) {
         var dmin = 1e30;
@@ -563,7 +588,16 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>, halo: u3
             }
         }
         let scale = max(2.0 * max(abs(dmin), abs(dmax)), 1e-4);
-        let flags = select(2u, 1u, dmin <= 0.0 && dmax >= 0.0);
+        var flags = select(2u, 1u, dmin <= 0.0 && dmax >= 0.0);
+        if (params.grid_extent.w > 0.0) {
+            var worst = 0.0;
+            for (var i = 0u; i < 128u; i++) {
+                worst = max(worst, reconstruction_error[i]);
+            }
+            // Preserve occupancy in bits 0..1. Bit 2 marks a valid estimate,
+            // including zero. Sacrifice only the lowest three mantissa bits.
+            flags |= 4u | (bitcast<u32>(worst) & 0xfffffff8u);
+        }
         let bmin = brick_min;
         let bmax = brick_min + vec3<f32>(cell_size);
         brick_meta[slot] = BrickMeta(

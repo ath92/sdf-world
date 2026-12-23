@@ -393,6 +393,119 @@ fn regional_level_count_leaves_a_complete_fallback() {
 }
 
 #[test]
+fn geometric_refinement_rechecks_zoom_and_retains_published_bricks() {
+    let scene = Node::sphere(1.0);
+    let config = ClipmapConfig {
+        base_extent: 4.0,
+        coverage: Coverage::RingRegions(1),
+        ..config(3)
+    };
+    let clipmap = Clipmap::new(config).unwrap();
+    let capacity = atlas_capacity(320);
+    let plan = ClipmapPlan::plan_with_deferred_levels(&scene, clipmap, capacity, 1).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, capacity).unwrap();
+    let mut session = EditSession::new(scene).unwrap();
+    let revision = session.freeze();
+    stream.set_revision(revision.clone());
+    stream.seed_bounds().unwrap();
+    assert!(!stream.enable_geometric_refinement(800, f64::NAN));
+    assert!(!stream.enable_geometric_refinement(800, 0.0));
+    assert!(stream.enable_geometric_refinement(800, 0.1));
+    for slot in plan.level_range(1) {
+        let generation = stream.slot_generation(slot).unwrap();
+        stream.apply_geometric_error(slot, generation, 0.001);
+        stream.apply_geometric_error(slot, generation + 1, 100.0);
+    }
+    let camera = |z| StreamView::new(Vec3::Z * z, -Vec3::Z, std::f64::consts::FRAC_PI_2, 1.0);
+    // At 12 m even the closest region projects well below 0.1 pixels.
+    assert!(stream.update_camera(camera(12.0), Vec3::ZERO).is_none());
+    assert!(!stream.has_deferred_camera_work(Vec3::ZERO));
+    assert!(stream.deferred_geometric_regions().unwrap() > 0);
+    assert!(
+        stream
+            .published_cells(0)
+            .unwrap()
+            .iter()
+            .all(|&s| s == UNRESOLVED_SLOT)
+    );
+    assert!(stream.resident_count(1) > 0);
+
+    // Keep the focus exactly fixed while crossing the pixel threshold.
+    stream.update_camera(camera(4.0), Vec3::ZERO).unwrap();
+    let jobs = drain(
+        &mut stream,
+        &revision.scene,
+        &revision.list,
+        &revision.index,
+        8192,
+    );
+    assert!(!jobs.is_empty());
+    assert!(jobs.iter().all(|job| job.level == 0));
+    stream.publish().unwrap();
+    let fine = stream.resident_count(0);
+    assert!(fine > 0);
+    assert!(stream.update_camera(camera(12.0), Vec3::ZERO).is_none());
+    assert_eq!(stream.resident_count(0), fine);
+    assert!(!stream.has_deferred_camera_work(Vec3::ZERO));
+    stream.validate_published().unwrap();
+
+    // A brush on a previously coarse patch must see the unresolved cells.
+    stream.set_prioritize_edit_regions(true);
+    session.add(EditOp::Union, Node::translate(-Vec3::Z, Node::sphere(0.25)));
+    let edited = session.freeze();
+    assert!(stream.queue_revision(edited.clone()));
+    assert_eq!(stream.deferred_geometric_regions(), Some(0));
+    stream.update_camera(camera(12.0), Vec3::ZERO).unwrap();
+    drain(
+        &mut stream,
+        &edited.scene,
+        &edited.list,
+        &edited.index,
+        8192,
+    );
+    stream.publish().unwrap();
+    stream.update_camera(camera(12.0), Vec3::ZERO).unwrap();
+    let jobs = drain(
+        &mut stream,
+        &edited.scene,
+        &edited.list,
+        &edited.index,
+        8192,
+    );
+    assert!(jobs.iter().any(|job| job.level == 0));
+    stream.publish().unwrap();
+    stream.validate_published().unwrap();
+}
+
+#[test]
+fn unknown_parent_errors_refine_and_multistage_stacks_bypass_the_policy() {
+    for count in [1, 2] {
+        let config = ClipmapConfig {
+            base_extent: 4.0,
+            coverage: Coverage::RingRegions(count),
+            ..config(3)
+        };
+        let capacity = atlas_capacity(320);
+        let plan = ClipmapPlan::plan_with_deferred_levels(
+            &Node::sphere(1.0),
+            Clipmap::new(config).unwrap(),
+            capacity,
+            count as usize,
+        )
+        .unwrap();
+        let mut stream = ClipmapStream::from_plan(&plan, capacity).unwrap();
+        assert_eq!(stream.enable_geometric_refinement(720, 1.0), count == 1);
+        for slot in plan.level_range(1) {
+            let generation = stream.slot_generation(slot).unwrap();
+            stream.apply_geometric_error(slot, generation, f32::NAN);
+            stream.apply_geometric_error(slot, generation + 1, 0.0);
+        }
+        let far = StreamView::new(Vec3::Z * 100.0, -Vec3::Z, 1.0, 1.0);
+        assert!(stream.update_camera(far, Vec3::ZERO).is_some());
+    }
+}
+
+#[test]
 fn distance_gated_levels_load_lazily_and_recover_edits_after_unloading() {
     let scene = Node::sphere(1.0);
     let config = ClipmapConfig {

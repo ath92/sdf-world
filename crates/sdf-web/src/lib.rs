@@ -4080,7 +4080,12 @@ impl App {
         } else {
             ClipmapMaterialSampling::Reduced
         };
-        let renderer = ClipmapRenderer::new_baked_list(
+        let tolerance_px = if sculpt {
+            input::query_param("lod_error_px").and_then(|value| value.parse::<f64>().ok())
+        } else {
+            None
+        };
+        let renderer = ClipmapRenderer::new_baked_list_with_refinement(
             &self.gpu.device,
             &self.gpu.queue,
             &loaded.list,
@@ -4088,6 +4093,7 @@ impl App {
             render_config,
             streaming.then_some(&sdf_platform_web::WEB),
             material_sampling,
+            tolerance_px,
         )?;
         let mut renderer = if input::query_param("camera_fill").as_deref() == Some("0") {
             renderer
@@ -4447,6 +4453,8 @@ impl App {
                     "Distance gated"
                 } else if self.lod_hold {
                     "Interactive"
+                } else if stream.deferred_geometric_regions().is_some() {
+                    "Adaptive"
                 } else {
                     "Full detail"
                 };
