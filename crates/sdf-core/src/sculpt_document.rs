@@ -1,14 +1,17 @@
-//! Version 1 of the portable sculpt payload. All words are little endian.
+//! Portable preset and parametric sculpt payloads. All words are little endian.
 //! The four starting models are versioned assets: retain these builders when
-//! introducing new versions. Only the ordered brush suffix and field bindings
-//! change. No transient handles, acceleration structures or GPU state.
+//! introducing new versions. A parametric project instead embeds its complete
+//! source model before the same brush suffix and field bindings. No transient
+//! handles, acceleration structures or GPU state.
 use crate::{
     DeformField, EditList, EditOp, Material, Node, Primitive, Symmetry, Transform, Vec3,
     examples::{SCULPT_RADIUS, sculpt_example},
+    model::{MAX_JSON_BYTES, Model},
 };
 use std::sync::Arc;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"SDF1");
+const PARAMETRIC: u32 = u32::from_le_bytes(*b"SDF2");
 const BASES: [&str; 4] = [
     "sculpt",
     "sculpt_portrait",
@@ -21,6 +24,35 @@ const MAX_WORDS: usize = 64 * 1024 * 1024;
 pub struct SculptDocument {
     pub scene: &'static str,
     pub list: EditList,
+    pub model: Option<Model>,
+}
+
+/// Rebuild a parametric base while retaining the sculpted layers in world
+/// coordinates. All parts of a base predate the first Grab, so they have
+/// one shared deformation even when the new topology has more parts.
+pub fn rebase(old: &Model, list: &EditList, new: &Model) -> Result<EditList, String> {
+    let prefix = old.part_ids().count();
+    if prefix == 0 || prefix > list.len() {
+        return Err("Missing model base".into());
+    }
+    let mut next = new.compile()?;
+    next.set_materials(list.materials().to_vec());
+    if let Node::Deform { field, .. } = &list.edits()[0].node {
+        for index in 0..next.len() {
+            let child = Box::new(next.edits()[index].node.clone());
+            next.replace_node(
+                index,
+                Node::Deform {
+                    field: field.clone(),
+                    child,
+                },
+            );
+        }
+    }
+    for edit in &list.edits()[prefix..] {
+        next.push_with_material(edit.op, edit.node.clone(), edit.material);
+    }
+    Ok(next)
 }
 
 fn base(scene: &str) -> Result<EditList, String> {
@@ -48,21 +80,44 @@ fn block(out: &mut Vec<u32>, data: &[u32]) -> Result<(), String> {
 }
 
 pub fn encode(scene: &str, list: &EditList) -> Result<Vec<u32>, String> {
+    encode_project(scene, list, None)
+}
+
+pub fn encode_project(
+    scene: &str,
+    list: &EditList,
+    model: Option<&Model>,
+) -> Result<Vec<u32>, String> {
     let index = BASES
         .iter()
         .position(|&s| s == scene)
         .ok_or("Unknown starting model")?;
-    let generated = base(scene)?.len();
+    let mut out = Vec::new();
+    let generated = if let Some(model) = model {
+        let json = model.to_json();
+        if scene != "sculpt" || json.len() > MAX_JSON_BYTES {
+            return Err("Invalid parametric project".into());
+        }
+        out.extend([PARAMETRIC, json.len() as u32]);
+        for chunk in json.as_bytes().chunks(4) {
+            let mut word = [0; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            out.push(u32::from_le_bytes(word));
+        }
+        model.part_ids().count()
+    } else {
+        out.push(MAGIC);
+        base(scene)?.len()
+    };
     if list.len() < generated || list.len() - generated > MAX_DABS {
         return Err("Unsupported number of sculpt edits".into());
     }
-    let mut out = vec![
-        MAGIC,
+    out.extend([
         index as u32,
         generated as u32,
         list.len() as u32,
         list.materials().len() as u32,
-    ];
+    ]);
     for m in list.materials() {
         let [r, g, b] = m.albedo;
         out.extend([
@@ -155,13 +210,39 @@ impl<'a> Reader<'a> {
 
 pub fn decode(words: &[u32]) -> Result<SculptDocument, String> {
     let mut r = Reader(words);
-    if words.len() > MAX_WORDS || r.word()? != MAGIC {
+    if words.len() > MAX_WORDS {
         return Err("Unsupported sculpt document".into());
     }
+    let model = match r.word()? {
+        MAGIC => None,
+        PARAMETRIC => {
+            let len = r.word()? as usize;
+            if len > MAX_JSON_BYTES {
+                return Err("Model source too large".into());
+            }
+            let (source, rest) =
+                r.0.split_at_checked(len.div_ceil(4))
+                    .ok_or("Truncated model source")?;
+            r.0 = rest;
+            let bytes: Vec<_> = source
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .take(len)
+                .collect();
+            Some(Model::from_json(
+                std::str::from_utf8(&bytes).map_err(|_| "Invalid UTF-8 model source")?,
+            )?)
+        }
+        _ => return Err("Unsupported sculpt document".into()),
+    };
     let scene = *BASES
         .get(r.word()? as usize)
         .ok_or("Unknown starting model")?;
-    let mut list = base(scene)?;
+    let mut list = match &model {
+        Some(m) if scene == "sculpt" => m.compile()?,
+        Some(_) => return Err("Invalid parametric scene".into()),
+        None => base(scene)?,
+    };
     let stored_base = r.word()? as usize;
     let count = r.word()? as usize;
     let generated = list.len();
@@ -201,6 +282,9 @@ pub fn decode(words: &[u32]) -> Result<SculptDocument, String> {
         } else {
             r.word()?
         };
+        if model.is_some() && (1..generated).contains(&i) && tag != u32::from(previous.is_some()) {
+            return Err("Inconsistent model deformation".into());
+        }
         let field = match tag {
             0 => None,
             1 => Some(previous.clone().ok_or("Missing deformation group")?),
@@ -261,13 +345,37 @@ pub fn decode(words: &[u32]) -> Result<SculptDocument, String> {
         return Err("Unexpected data after sculpt".into());
     }
     list.validate_materials().map_err(|e| e.to_string())?;
-    Ok(SculptDocument { scene, list })
+    Ok(SculptDocument { scene, list, model })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{EditSession, Warp};
+
+    #[test]
+    fn parametric_base_survives_grab_dabs_and_topology_changes() {
+        let part = r#"{"shape":"sphere","id":"head","radius":2}"#;
+        let model = Model::from_json(&format!(r#"{{"version":1,"parts":[{part}]}}"#)).unwrap();
+        let mut session = EditSession::from_edit_list(model.compile().unwrap());
+        let warp = Warp::grab(Vec3::Z, 0.1, Vec3::X * 0.02).unwrap();
+        session.set_deformation(session.deformation().appended(warp));
+        session.add(
+            EditOp::Subtract,
+            Node::translate(Vec3::Y, Node::sphere(0.3)),
+        );
+        let next = Model::from_json(&format!(r#"{{"version":1,"parts":[{part},{{"shape":"sphere","id":"ear","radius":1,"center":[2,0,0]}}]}}"#)).unwrap();
+        let list = rebase(&model, &session.composed_list(), &next).unwrap();
+        assert_eq!(list.len(), 3);
+        assert!(matches!(list.edits()[1].node, Node::Deform { .. }));
+        let words = encode_project("sculpt", &list, Some(&next)).unwrap();
+        for n in 0..words.len() {
+            assert!(decode(&words[..n]).is_err());
+        }
+        let round_trip = decode(&words).unwrap();
+        assert_eq!(round_trip.model.unwrap().to_json(), next.to_json());
+        assert_eq!(round_trip.list.to_node(), list.to_node());
+    }
 
     #[test]
     fn round_trip_across_grab_groups() {

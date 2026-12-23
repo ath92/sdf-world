@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "parts": [
+    {"id": "pedestal", "shape": "group", "center": [0, -4.6175, 0],
+      "parts": [
+        {"id": "pedestal_core", "shape": "cylinder", "center": [0, 0, 0], "radius": 3.05, "half_height": 0.34},
+        {"id": "pedestal_wall", "shape": "cylinder", "center": [0, 0, 0], "radius": 3.2, "half_height": 0.19},
+        {"id": "pedestal_edges", "shape": "torus", "center": [0, 0.19, 0], "major": 3.05, "minor": 0.15, "mirror": "y"}
+      ]
+    },
+    {"id": "rim", "shape": "torus", "center": [0, -4.745, 0], "major": 3.1675, "minor": 0.1},
+    {"id": "soles", "shape": "box", "center": [1.28, -3.94, 0.42], "half": [0.9075, 0.45, 1.285], "round": 0.31, "mirror": "x"},
+    {"id": "boots", "shape": "box", "center": [1.28, -3.72, 0.475], "half": [0.87, 0.55, 1.205], "round": 0.385, "mirror": "x"},
+    {"id": "legs", "shape": "cylinder", "center": [1.28, -2.975, -0.16], "radius": 0.4275, "half_height": 0.55, "mirror": "x"},
+    {"id": "chassis", "shape": "box", "center": [0, -1.2025, 0], "half": [2.0425, 1.6, 1.365], "round": 0.8625},
+    {"id": "console", "shape": "box", "center": [0, -1.215, 1.3275], "half": [1.1275, 0.76, 0.3], "round": 0.3},
+    {"id": "outer_buttons", "shape": "sphere", "center": [0.5375, -1.075, 1.625], "radius": 0.17, "mirror": "x"},
+    {"id": "middle_button", "shape": "sphere", "center": [0, -1.07, 1.6125], "radius": 0.1775},
+    {"id": "slot", "shape": "capsule", "a": [-0.4225, -1.4725, 1.6075], "b": [0.4275, -1.47, 1.6075], "radius": 0.11},
+    {"id": "collar", "shape": "torus", "center": [0, 0.34, 0], "major": 1.0925, "minor": 0.3825},
+    {"id": "knot", "shape": "sphere", "center": [1.165, 0.2925, 1.0], "radius": 0.4325},
+    {"id": "scarf", "shape": "capsule", "a": [1.12, 0.0825, 1.0175], "b": [1.545, -0.965, 1.0875], "radius": 0.3625},
+    {"id": "head", "shape": "box", "center": [0, 1.93, 0], "half": [2.4, 1.69, 1.59], "round": 1.0},
+    {"id": "visor", "shape": "box", "center": [0, 1.94, 1.2775], "half": [2.01, 1.265, 0.63], "round": 0.5725},
+    {"id": "face", "shape": "box", "center": [0, 1.96, 1.73], "half": [1.6825, 0.94, 0.36], "round": 0.35},
+    {"id": "eyes", "shape": "capsule", "a": [0.82, 1.8925, 2.1], "b": [0.82, 2.2325, 2.1], "radius": 0.18, "mirror": "x"},
+    {"id": "smile", "shape": "sweep",
+      "points": [
+        [-0.34, 1.65, 2.1, 0.08],
+        [-0.18, 1.48, 2.1, 0.08],
+        [0.18, 1.48, 2.1, 0.08],
+        [0.36, 1.67, 2.1, 0.08]
+      ]
+    },
+    {"id": "ears", "shape": "cylinder", "center": [2.395, 1.955, 0], "radius": 0.715, "half_height": 0.32, "rotate": [0, 0, 90], "mirror": "x"},
+    {"id": "ear_caps", "shape": "sphere", "center": [2.6025, 1.9575, 0.07], "radius": 0.4325, "mirror": "x"},
+    {"id": "antenna", "shape": "capsule", "a": [1.1, 3.45, -0.22], "b": [1.67, 4.8825, -0.24], "radius": 0.24},
+    {"id": "beacon", "shape": "sphere", "center": [1.64, 4.8875, -0.2525], "radius": 0.4725},
+    {"id": "raised_arm", "shape": "capsule", "a": [-1.735, -0.7375, -0.0125], "b": [-2.9275, 0.1775, 0.125], "radius": 0.435},
+    {"id": "raised_elbow", "shape": "sphere", "center": [-2.9375, 0.18, 0.1225], "radius": 0.55},
+    {"id": "raised_pin", "shape": "sphere", "center": [-2.94, 0.18, 0.535], "radius": 0.3375},
+    {"id": "raised_sleeve", "shape": "group", "center": [-3.51, 1.2825, 0.34], "rotate": [9.75, 0, 27.5],
+      "parts": [
+        {"id": "raised_sleeve_core", "shape": "cylinder", "center": [0, 0, 0], "radius": 0.21, "half_height": 0.96},
+        {"id": "raised_sleeve_wall", "shape": "cylinder", "center": [0, 0, 0], "radius": 0.46, "half_height": 0.71},
+        {"id": "raised_sleeve_edges", "shape": "torus", "center": [0, 0.71, 0], "major": 0.21, "minor": 0.25, "mirror": "y"}
+      ]
+    },
+    {"id": "palm", "shape": "ellipsoid", "center": [-3.94, 2.24, 0.51], "radii": [0.535, 0.5675, 0.38]},
+    {"id": "pinky", "shape": "capsule", "a": [-4.24, 2.32, 0.525], "b": [-4.59, 2.9775, 0.5275], "radius": 0.2},
+    {"id": "middle", "shape": "capsule", "a": [-3.9825, 2.405, 0.5225], "b": [-4.135, 3.175, 0.5275], "radius": 0.225},
+    {"id": "index", "shape": "capsule", "a": [-3.7575, 2.49, 0.53], "b": [-3.6825, 3.015, 0.515], "radius": 0.2},
+    {"id": "thumb", "shape": "capsule", "a": [-3.7675, 2.11, 0.51], "b": [-3.415, 2.46, 0.5575], "radius": 0.22},
+    {"id": "lowered_arm", "shape": "capsule", "a": [1.755, -0.695, 0.075], "b": [2.4, -1.355, 0.135], "radius": 0.435},
+    {"id": "lowered_elbow", "shape": "sphere", "center": [2.45, -1.395, 0.14], "radius": 0.545},
+    {"id": "lowered_pin", "shape": "sphere", "center": [2.4475, -1.3925, 0.57], "radius": 0.3325},
+    {"id": "lowered_sleeve", "shape": "capsule", "a": [2.45, -1.385, 0.1275], "b": [2.98, -2.4, 0.665], "radius": 0.475},
+    {"id": "fist", "shape": "sphere", "center": [2.98, -2.5, 0.675], "radius": 0.5725}
+  ]
+}
