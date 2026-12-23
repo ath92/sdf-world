@@ -6,6 +6,7 @@
 //   node scripts/sculpt_addition_bench.mjs --url http://127.0.0.1:8090/ \
 //     --out /tmp/sculpt_addition_bench.json
 //
+// For close-up cursor tracking, pass --modes hover --adds 480 --grabs 6 --zoom 430.
 // For repeated Grab on dense clay, pass --modes grab-full,grab --adds 192 --grabs 12.
 // For sustained held Add on a dense patch, pass --modes circle-full,circle --size 25.
 // Add --grabs 6 to either circle or parity workload to deform the brush path first.
@@ -65,6 +66,7 @@ const modeNames = (args.get('modes') ?? 'baseline,baseline-serial,deformed')
   .map((name) => name.trim())
   .filter(Boolean);
 const knownModes = {
+  hover: { worker: true, hover: true },
   'grab-full': { worker:true, grab:true, incremental:false },
   grab: { worker:true, grab:true, incremental:true },
   'parity-full': { worker: true, parity: true, incremental: false },
@@ -130,7 +132,7 @@ function historyProbe(i) {
 
 function modeUrl(mode) {
   const url = new URL(baseUrl);
-  url.searchParams.set('scene', 'sculpt');
+  if (!mode.hover || !url.searchParams.has('scene')) url.searchParams.set('scene', 'sculpt');
   url.searchParams.set('perf', '1');
   url.searchParams.set('perf_plan_breakdown', '1');
   if (mode.circle || mode.parity || mode.grab) url.searchParams.set('perf_incremental', mode.incremental ? '1' : '0');
@@ -350,10 +352,8 @@ async function checkParity({ name, send, button, set, mouse, evaluate, waitFor, 
   return { priorGrabs, finalState, reused, captures: captures.length };
 }
 
-// Prime a reproducible dense patch and then measure the deformation itself.
 // Each pointer move in the setup must publish exactly one new Add dab.
-async function grabCircle({name, mouse, button, set, waitFor, evaluate, idleExpr, send, status}) {
-  if (!Number.isInteger(adds) || adds < 1 || grabs < 2) throw Error('Use --adds >= 1 and --grabs >= 2');
+async function primeCircle({mouse, set, waitFor, idleExpr}, startRevision = 0) {
   const point = k => [
     width / 2 + 65 * Math.cos(Math.PI * k / 12),
     height / 2 + 65 * Math.sin(Math.PI * k / 12),
@@ -364,12 +364,77 @@ async function grabCircle({name, mouse, button, set, waitFor, evaluate, idleExpr
   await mouse('mousePressed', ...point(0), true);
   for (let i = 0; i < adds; i++) {
     if (i) await mouse('mouseMoved', ...point(i), true);
-    if (!await waitFor(`window.__sdfPerf.snapshot().some(s => s.kind === 'present-submit' && s.revision === ${i+1})`)) {
+    if (!await waitFor(`window.__sdfPerf.snapshot().some(s => s.kind === 'present-submit' && s.revision === ${startRevision+i+1})`)) {
       throw Error(`Setup missed Add ${i+1}`);
     }
   }
   await mouse('mouseReleased', ...point(adds-1));
   if (!await waitFor(idleExpr)) throw Error('Setup did not settle');
+  return point;
+}
+
+// Record when the DOM ring reaches each delivered pointer position. A later
+// event can supersede a move before the frame loop sees it. Count both.
+async function hover({mouse, set, waitFor, evaluate, idleExpr, send, status}, startRevision) {
+  const zoom = Number(args.get('zoom') ?? 430);
+  if (!Number.isInteger(adds) || adds < 0 || !Number.isFinite(zoom)) throw Error('Invalid hover setup');
+  if (adds) await primeCircle({mouse, set, waitFor, idleExpr}, startRevision);
+  const x = width / 2, y = height / 2;
+  await mouse('mouseMoved', x, y);
+  await sleep(250);
+  if (zoom) {
+    await evaluate('window.__sdfPerf.clear()');
+    await send('Input.dispatchMouseEvent', {type: 'mouseWheel', x, y, deltaX: 0, deltaY: zoom});
+    if (!await waitFor(idleExpr, 60000)) throw Error('Zoom did not settle');
+  }
+  await sleep(500);
+  await evaluate(`(() => {
+    const ring = document.getElementById('brush-cursor');
+    let pending;
+    window.hoverStats = { moves: 0, delays: [], handlerDelays: [] };
+    window.addEventListener('pointermove', e => {
+      pending = { clientX: e.clientX, clientY: e.clientY, timeStamp: e.timeStamp, received: performance.now() };
+      hoverStats.moves++;
+    }, true);
+    new MutationObserver(() => {
+      if (!pending || ring.hidden) return;
+      const rect = ring.getBoundingClientRect();
+      if (Math.abs(rect.x + rect.width / 2 - pending.clientX) > 0.5 ||
+          Math.abs(rect.y + rect.height / 2 - pending.clientY) > 0.5) return;
+      hoverStats.delays.push(performance.now() - pending.timeStamp);
+      hoverStats.handlerDelays.push(performance.now() - pending.received);
+      pending = null;
+    }).observe(ring, {attributes: true, attributeFilter: ['style']});
+    window.__sdfPerf.clear();
+  })()`);
+  for (let k = 0; k < 120; k++) {
+    const radius = 170 * (1 + 0.39 * Math.sin(0.35 * k));
+    await mouse('mouseMoved', Math.round(x + radius * Math.cos(k * 0.22)),
+      Math.round(y + radius * Math.sin(k * 0.22)));
+    await sleep(13);
+  }
+  await sleep(50);
+  const {moves, delays, handlerDelays, samples} = await evaluate('({...hoverStats, samples:window.__sdfPerf.snapshot()})');
+  const ofKind = kind => samples.filter(s => s.kind === kind);
+  const frames = ofKind('present-submit');
+  const gaps = frames.slice(1).map((s, i) => s.end - frames[i].end);
+  const picks = ofKind('cursor-pick').filter(s => !s.reused);
+  const finalState = await evaluate(status);
+  if (!gaps.length || !delays.length || !picks.some(s => s.hit) || ofKind('stream').length ||
+      finalState.error || finalState.edits !== adds || finalState.strokes !== adds + priorGrabs) {
+    throw Error('Invalid hover run: ' + JSON.stringify({moves, picks:picks.length, finalState}));
+  }
+  return {zoom, moves, positioned: delays.length, freshPicks: picks.length,
+    medianRingMs: round(median(delays)), p95RingMs: round(p95(delays)),
+    p95HandlerToRingMs: round(p95(handlerDelays)), p95PickMs: round(p95(picks.map(s => s.traceMs))),
+    presentFps: round(1000 * gaps.length / sum(gaps)), p95GapMs: round(p95(gaps)),
+    traces: ofKind('render-submit').length, reused: ofKind('render-reuse').length, finalState};
+}
+
+// Prime a reproducible dense patch and then measure the deformation itself.
+async function grabCircle({name, mouse, button, set, waitFor, evaluate, idleExpr, send, status}) {
+  if (!Number.isInteger(adds) || adds < 1 || grabs < 2) throw Error('Use --adds >= 1 and --grabs >= 2');
+  const point = await primeCircle({mouse, set, waitFor, idleExpr});
   await button('grab');
   await set('size', 30);
   await evaluate(`window.addEventListener('pointerup', e => { window.lastRelease = e.timeStamp; });
@@ -455,7 +520,7 @@ async function runMode(name, mode) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
       if (await evaluate(expression)) return true;
-      await sleep(mode.history || mode.parity || mode.grab ? 8 : 50);
+      await sleep(mode.history || mode.parity || mode.grab || mode.hover ? 8 : 50);
     }
     return false;
   };
@@ -485,7 +550,7 @@ async function runMode(name, mode) {
     const samples = window.__sdfPerf.snapshot();
     const stream = samples.filter(sample => sample.kind === 'stream').at(-1);
     return !!stream && stream.queuedRevisions === 0 && stream.pending === 0 &&
-      ${mode.history || mode.circle || mode.parity || mode.grab ? 'stream.cameraPending === 0 && stream.detailRemaining === 0' : 'true'};
+      ${mode.history || mode.circle || mode.parity || mode.grab || mode.hover ? 'stream.cameraPending === 0 && stream.detailRemaining === 0' : 'true'};
   })()`;
   const status = `({
     strokes: window.__sdfStrokes,
@@ -545,9 +610,14 @@ async function runMode(name, mode) {
       verifyBrowser();
       return {name, query:url, ...result};
     }
-    const startRevision = priorGrabs && (mode.circle || mode.parity)
+    const startRevision = priorGrabs && (mode.circle || mode.parity || mode.hover)
       ? await deformPath({ center: width / 2 - (mode.circle ? 180 : 0), mouse, button, set, waitFor, evaluate, idleExpr })
       : 0;
+    if (mode.hover) {
+      const result = await hover({mouse, set, waitFor, evaluate, idleExpr, send, status}, startRevision);
+      verifyBrowser();
+      return {name, query: url, ...result};
+    }
     if (mode.circle) {
       const result = await circleStroke({ mouse, evaluate, waitFor, set, idleExpr, status, startRevision });
       verifyBrowser();

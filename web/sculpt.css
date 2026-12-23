@@ -711,6 +711,8 @@
    the shelf so controls stay legible. */
 #brush-cursor {
   position: fixed;
+  left: 0;
+  top: 0;
   z-index: 1;
   box-sizing: border-box;
   border: 1.5px solid rgba(255, 246, 236, 0.92);
@@ -720,7 +722,7 @@
     inset 0 0 0 1px rgba(0, 0, 0, 0.22);
   pointer-events: none;
   transform: translate(-50%, -50%);
-  will-change: left, top, width, height;
+  will-change: transform;
 }
 
 #brush-cursor[data-operation="subtract"] {

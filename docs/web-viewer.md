@@ -736,6 +736,9 @@ console.table(samples.filter(s => s.kind === 'stream' && (s.pending || s.publish
 
 - `timerGapMs` is the wall time from the end of one callback to the start
   of the next. `timerDelayMs` records the delay requested for that callback.
+- `render-submit` records a new GPU trace. `render-reuse` means a shaded
+  sculpt frame used the existing color texture. Both can lead to
+  `present-submit`, so count trace passes separately from canvas submissions.
 - Stream samples break out admission/recenter, corpus preparation, planning,
   bake submission, detail and publication. Compare `planMs`,
   `planDeadlineReached`, `planCellsResolved` and `workBudget` while
@@ -1334,6 +1337,50 @@ node scripts/sculpt_addition_bench.mjs \
 node scripts/sculpt_addition_bench.mjs \
   --url 'http://127.0.0.1:8080/?quality=720' \
   --modes parity-full,parity --grabs 6 --out-image /tmp/sdf-grab-parity.png
+```
+
+### Close-up cursor movement
+
+The primary ring follows hover events through a CSS transform. The frame
+loop picks the latest position to update the projected radius, hit state
+and symmetry guides. Press and stroke picks still use the same CPU surface.
+When the shaded sculpt view stays unchanged, the presenter can blit the
+existing texture. Camera, projection, resolution, shadows, revision and LOD
+changes invalidate it. Every stream step does too, since fine refinement
+can change the surface without publishing a new revision. Dynamic overlays
+in the 3D scene, including live Grab warps, require a fresh trace.
+
+The hover benchmark sends 120 moves after zoom and refinement settle. It
+times each pointer event from its browser timestamp until a DOM observer
+finds the ring centered on that position. A later event can supersede an
+earlier one, so check `positioned` against `moves`. The timing excludes
+display scanout. `p95HandlerToRingMs` starts at event delivery and excludes
+browser input queuing.
+
+Paired headless Chrome 159 WebGPU runs at 1280×720 with shadows enabled
+gave the following results before and after the change.
+
+| Close-up view | Median ring delay | p95 ring delay | Canvas submissions/s | Positions reached |
+|---|---:|---:|---:|---:|
+| Snow Cone Cottage | 12.1 → 2.0 ms | 22.2 → 3.0 ms | 24.6 → 57.2 | 114 → 120 |
+| Cottage with both finer levels | 12.0 → 2.1 ms | 30.0 → 3.5 ms | 17.9 → 58.1 | 115 → 120 |
+| Clay Sphere after 6 Grabs and 480 Add dabs | 9.5 → 2.0 ms | 19.3 → 17.1 ms | 57.0 → 57.3 | 113 → 120 |
+
+Fresh CPU picks took at most 0.5 ms at p95 across these runs. With both
+finer levels the cottage previously traced the same image 48 times during
+hover. The updated build reused it for all 124 submissions. The dense clay
+run still had some late browser events. Once the events arrived, p95
+delivery-to-ring time was 0.3 ms. Moving the camera or changing the sculpture still
+incurs the cost of rendering the changed view.
+
+```bash
+node scripts/sculpt_addition_bench.mjs \
+  --url 'http://127.0.0.1:8080/?quality=720&scene=sculpt_snow_cone' \
+  --modes hover --adds 0 --grabs 0 --zoom 800
+# Append &lod_bias=1&lod_extra=always to the URL for both finer levels.
+node scripts/sculpt_addition_bench.mjs \
+  --url 'http://127.0.0.1:8080/?quality=720' \
+  --modes hover --adds 480 --grabs 6 --zoom 430
 ```
 
 ### Growing edit history

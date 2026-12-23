@@ -109,12 +109,36 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
   await evaluate("window.addEventListener('pointerup', e => { window.lastRelease = e.timeStamp; })");
   await set('material', 3, 'change');
   await set('size', 15, 'input');
+  await mouse('mouseMoved', 25, -10);
+  assert(await waitFor("!document.getElementById('brush-cursor').hidden"));
+  // The main ring should move in the pointer callback, before the next
+  // render timer. Only its surface projection needs a fresh CPU pick.
+  assert(await evaluate(`(() => {
+    const canvas = document.getElementById('view');
+    const ring = document.getElementById('brush-cursor');
+    window.__sdfPerf.clear();
+    canvas.dispatchEvent(new PointerEvent('pointermove', {
+      pointerType: 'mouse', clientX: ${x}, clientY: ${y}, bubbles: true,
+    }));
+    const rect = ring.getBoundingClientRect();
+    return Math.abs(rect.x + rect.width / 2 - ${x}) < 0.5 &&
+      Math.abs(rect.y + rect.height / 2 - ${y}) < 0.5;
+  })()`), 'hover position must update synchronously');
+  assert(await waitFor(`(() => {
+    const samples = window.__sdfPerf.snapshot();
+    return samples.some(s => s.kind === 'cursor-pick' && s.hit && !s.reused) &&
+      samples.some(s => s.kind === 'render-reuse');
+  })()`), 'moving the ring must reuse settled clay');
   // A stationary hover and the press share a ray. Releasing the dab
   // changes the surface under that same pixel and must force a fresh pick.
-  await mouse('mouseMoved', 0);
   assert(await waitFor(`window.__sdfPerf.snapshot().some(s =>
     s.kind === 'cursor-pick' && s.hit && s.reused)`), 'stationary hover must reuse its hit');
   await check('copper', 1, 1, () => drag(0));
+  assert(await evaluate(`(() => {
+    const samples = window.__sdfPerf.snapshot();
+    const first = samples.find(s => s.kind === 'present-submit' && s.revision === 1);
+    return samples.some(s => s.kind === 'render-submit' && s.frame === first?.frame);
+  })()`), 'publishing a dab must invalidate the previous image');
   assert(await evaluate(`window.__sdfPerf.snapshot().some(s =>
     s.kind === 'pick' && s.hit && s.reused)`), 'press must reuse the hover pick');
   assert(await waitFor(`(() => {

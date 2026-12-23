@@ -1,8 +1,7 @@
 //! Pointer, wheel, and keyboard input for the canvas viewer.
 //!
-//! Handlers only record intent into [`Input`]; the frame loop applies it. That
-//! keeps event callbacks off the renderer borrow and makes a frame's camera
-//! update one coherent step.
+//! Handlers record intent in [`Input`] for the frame loop. Hover also moves
+//! the DOM ring directly, without borrowing the renderer or tracing a ray.
 
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
@@ -761,10 +760,18 @@ pub struct InputHandlers {
     _closures: Vec<Closure<dyn FnMut(web_sys::Event)>>,
 }
 
+pub fn position_brush_cursor(cursor: &HtmlElement, (x, y): (f64, f64)) {
+    let _ = cursor.style().set_property(
+        "transform",
+        &format!("translate({x:.1}px, {y:.1}px) translate(-50%, -50%)"),
+    );
+}
+
 pub fn install(
     canvas: &HtmlCanvasElement,
     start_button: &HtmlElement,
     input: Rc<RefCell<Input>>,
+    brush_cursor: HtmlElement,
 ) -> InputHandlers {
     let mut closures: Vec<Closure<dyn FnMut(web_sys::Event)>> = Vec::new();
 
@@ -846,6 +853,14 @@ pub fn install(
                 pointer.client_y() as f64,
                 pointer.time_stamp(),
             );
+            // Let the compositor follow hover immediately, independent of
+            // the render timer. Surface picks and drag constraints stay in
+            // the frame loop, at most once per frame for the latest sample.
+            if state.sculpt_mode && state.gesture.is_none() && pointer.buttons() == 0 {
+                if let Some(position) = state.cursor() {
+                    position_brush_cursor(&brush_cursor, position);
+                }
+            }
         }) as Box<dyn FnMut(web_sys::Event)>);
         canvas
             .add_event_listener_with_callback("pointermove", closure.as_ref().unchecked_ref())

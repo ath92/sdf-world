@@ -273,7 +273,12 @@ pub async fn start(edit_worker_url: Option<String>) -> Result<(), JsValue> {
     }
 
     let app_ref = app.borrow();
-    let handlers = input::install(canvas, &app_ref.hud.start_button, app_ref.input.clone());
+    let handlers = input::install(
+        canvas,
+        &app_ref.hud.start_button,
+        app_ref.input.clone(),
+        app_ref.hud.brush_cursor.clone(),
+    );
     drop(app_ref);
     // Event listeners live for the page.
     Box::leak(Box::new(handlers));
@@ -578,6 +583,18 @@ impl ActiveDeformation {
     }
 }
 
+/// Inputs to the shaded sculpt image in the renderer's persistent color texture.
+/// A stream step can change atlas contents even at the same revision, so it
+/// invalidates this key separately, including when it runs between frames.
+#[derive(PartialEq)]
+struct SculptTrace {
+    camera: Camera,
+    aspect: f64,
+    extent: (u32, u32),
+    revision: u64,
+    shadows: bool,
+}
+
 struct App {
     self_ref: std::rc::Weak<RefCell<App>>,
     next_frame_at: Option<Instant>,
@@ -586,6 +603,7 @@ struct App {
     hud: Hud,
     input: Rc<RefCell<Input>>,
     renderer: Option<ClipmapRenderer>,
+    sculpt_trace: Option<SculptTrace>,
     camera: OrbitCamera,
     player: Option<PlayerPhysics>,
     scene_field: Option<Node>,
@@ -781,6 +799,7 @@ impl App {
             hud,
             input,
             renderer: None,
+            sculpt_trace: None,
             camera: OrbitCamera::default(),
             player: None,
             scene_field: None,
@@ -1534,6 +1553,7 @@ impl App {
         }
         self.lod_hold = hold;
         self.lod_distance_hold = distance_hold;
+        self.sculpt_trace = None;
         renderer.set_skip_finest_levels(distance_hold.max(u32::from(hold)));
         if let Some(stream) = renderer.stream_mut() {
             stream.set_distance_held_levels(distance_hold as usize);
@@ -1747,8 +1767,7 @@ impl App {
         };
         let diameter = (2.0 * radius_px).clamp(5.0, 2000.0);
         let style = self.hud.brush_cursor.style();
-        let _ = style.set_property("left", &format!("{:.1}px", position.0));
-        let _ = style.set_property("top", &format!("{:.1}px", position.1));
+        input::position_brush_cursor(&self.hud.brush_cursor, position);
         let _ = style.set_property("width", &format!("{diameter:.1}px"));
         let _ = style.set_property("height", &format!("{diameter:.1}px"));
         let effective = active.map_or_else(
@@ -1795,6 +1814,7 @@ impl App {
     }
 
     fn advance_stream(&mut self, between_frames: Option<Duration>) {
+        self.sculpt_trace = None;
         let sculpt_edits = if self.is_sculpt() {
             self.total_edits()
         } else {
@@ -2029,7 +2049,26 @@ impl App {
         let volume_render_supported = shot_spheres.is_none()
             && actors.as_ref().is_none_or(|a| a.spheres().is_empty())
             && pipe.is_none();
-        let result = if let Some(spheres) = shot_spheres {
+        // Hover only changes the DOM overlay. Keep presenting the last full
+        // texture without dispatching another ray per pixel for the same view.
+        // Dynamic and diagnostic passes also overwrite that texture.
+        let next_trace = (self.is_sculpt()
+            && self.debug == DebugView::Shaded
+            && shot_spheres.is_none()
+            && actors.is_none()
+            && pipe.is_none()
+            && !renderer.sculpt_volume_active())
+        .then(|| SculptTrace {
+            camera,
+            aspect: output.aspect,
+            extent: trace_size,
+            revision: renderer.revision_number(),
+            shadows: self.shadows,
+        });
+        let reuse = next_trace.is_some() && self.sculpt_trace == next_trace;
+        let result = if reuse {
+            Ok(())
+        } else if let Some(spheres) = shot_spheres {
             renderer.render_presentation_with_actors(
                 &camera, &settings, self.debug, trace_size, spheres, pipe,
             )
@@ -2052,7 +2091,11 @@ impl App {
         self.render_ms = started.elapsed().as_secs_f64() * 1000.0;
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
             perf.span(
-                "render-submit",
+                if reuse {
+                    "render-reuse"
+                } else {
+                    "render-submit"
+                },
                 start,
                 perf.now(),
                 &[
@@ -2062,6 +2105,7 @@ impl App {
                 ],
             );
         }
+        self.sculpt_trace = if result.is_ok() { next_trace } else { None };
         if let Err(error) = result {
             if self.frame_count == 0 {
                 self.fail(&format!("render: {error}"));
@@ -4108,6 +4152,7 @@ impl App {
 
         let view = renderer.texture_view();
         self.gpu.set_source(view);
+        self.sculpt_trace = None;
         self.renderer = Some(renderer);
         self.scene_field = Some(loaded.node);
         self.streaming = streaming;

@@ -12,7 +12,7 @@ use crate::math::{Ray, Vec3};
 use crate::scene::Node;
 use crate::tape::{Tape, compile};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub eye: Vec3,
     pub target: Vec3,
