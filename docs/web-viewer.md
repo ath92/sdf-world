@@ -272,7 +272,11 @@ IndexedDB and commits both in one transaction. Revision checks reject stale
 writes from other tabs. If a save fails, export the current work before leaving.
 
 The v1 file contains `SDFWORLD`, a little-endian 32-bit JSON header length,
-a UTF-8 header, then the Rust `SDF1` word stream, optionally gzip-compressed.
+a UTF-8 header, then a Rust word stream, optionally gzip-compressed.
+Preset projects use `SDF1`. [Shape studio](shape-studio.md) projects use
+`SDF2`, which embeds a byte count and word-padded UTF-8 shape program
+before the scene index, palette and sculpt edits. The program regenerates
+the base in the viewer and its edit workers.
 The scene ID selects a versioned starting model. Keep the v1 builders compatible
 when updating examples. The decoder limits the uncompressed payload to 256 MiB
 and the brush suffix to 4,096 dabs. The [project store](../web/project_store.js)

@@ -1764,6 +1764,7 @@ dependencies = [
  "sdf-core",
  "sdf-gpu",
  "sdf-platform-web",
+ "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

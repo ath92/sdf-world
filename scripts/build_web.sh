@@ -49,7 +49,7 @@ fi
 echo "==> wasm-bindgen $artefact -> web/pkg"
 rm -rf web/pkg
 wasm-bindgen --target web --out-dir web/pkg "$artefact"
-cp web/sculpt_ui.js web/projects.js web/project_store.js web/pkg/
+cp web/sculpt_ui.js web/projects.js web/project_store.js web/shape_studio.js web/shape_worker.js web/pkg/
 # Keep the small previews in the loaded module graph. An open tab can
 # still show Examples after Pages removes its release directory.
 python3 - <<'PY'
@@ -62,6 +62,8 @@ images = {
 pathlib.Path("web/pkg/example_thumbnails.js").write_text(
     "export default " + json.dumps(images) + ";\n"
 )
+models = {p.stem: json.loads(p.read_text()) for p in sorted(pathlib.Path("web/models").glob("*.json"))}
+pathlib.Path("web/pkg/shape_examples.js").write_text("export default " + json.dumps(models) + ";\n")
 PY
 
 # Cache-bust the module and wasm URLs. A normal reload otherwise reuses the old

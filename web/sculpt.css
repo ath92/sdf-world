@@ -1077,3 +1077,73 @@
   #start-examples { gap: 6px; }
   #start-examples .start-card strong { padding-inline: 2px; }
 }
+
+/* Parametric model inspection is separate from the live brush canvas. */
+#shape-title { margin-right: auto !important; }
+#sculpt-ui #shape-close { font-size: 24px; padding: 0; width: 46px; }
+.shape-columns {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 24px;
+  margin: 20px 0 12px;
+}
+.shape-columns section { min-width: 0; }
+.shape-code { display: flex; flex-direction: column; gap: 10px; }
+#shape-studio :is(select, input:not([type=checkbox]), textarea) {
+  min-width: 0;
+  border: 1px solid var(--sculpt-line);
+  border-radius: 12px;
+  font: inherit;
+  color: var(--sculpt-ink);
+  padding: 8px 10px;
+  background: #fffcf6;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#shape-studio select { max-width: 100%; }
+#sculpt-ui #shape-studio textarea {
+  flex: 1;
+  width: 100%;
+  resize: none;
+  min-height: 210px;
+  font: 13px/1.5 var(--mono);
+  white-space: pre;
+  overflow: auto;
+}
+.shape-row, .shape-row label { display: flex; align-items: center; gap: 8px; }
+.shape-row { min-height: 39px; justify-content: space-between; }
+.shape-row label { min-width: 0; }
+#shape-studio .shape-row button { padding: 8px 13px; border-radius: 15px; flex: none; }
+#shape-studio .shape-row input { width: 92px; }
+#shape-studio #shape-param { flex: 1; }
+#shape-info, #shape-status { color: var(--sculpt-muted); font-size: 13px; }
+#shape-views { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0; }
+#shape-views.stale { opacity: 0.45; }
+#shape-views figure { margin: 0; position: relative; border-radius: 16px; overflow: hidden; background: #ebeff2; }
+#shape-views canvas { display: block; width: 100%; aspect-ratio: 1; cursor: crosshair; }
+#shape-views figcaption {
+  position: absolute;
+  bottom: 6px;
+  left: 6px;
+  font-size: 12px;
+  background: #fffaf0e6;
+  border-radius: 10px;
+  padding: 3px 7px;
+  pointer-events: none;
+}
+#shape-studio summary { cursor: pointer; font-weight: 600; }
+#shape-fit-panel .shape-row { margin-top: 6px; flex-wrap: wrap; }
+#shape-status { margin-bottom: 12px; min-height: 20px; }
+#shape-status.error { color: #983b27; overflow-wrap: anywhere; }
+#shape-studio footer { flex-wrap: wrap; }
+#shape-retain-label { margin-right: auto; }
+#shape-studio #shape-name { flex: 1; min-width: 115px; }
+@media (max-width: 740px) {
+  .shape-columns { grid-template-columns: 1fr; gap: 12px; }
+  #sculpt-ui #shape-title { flex-basis: calc(100% - 58px); order: -2; }
+  #sculpt-ui #shape-close { order: -1; flex: none; }
+  #sculpt-ui #shape-studio footer button { padding-inline: 12px; }
+  #shape-studio #shape-name { flex-basis: 100%; }
+  #shape-studio .shape-row input { width: 76px; }
+  #sculpt-ui #project-start header button[data-project="shapes"] { order: 2; flex-grow: 1; }
+}

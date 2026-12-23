@@ -3798,7 +3798,14 @@ impl App {
             loaded.list.clear_materials();
             loaded.node = loaded.list.to_node();
         }
-        let generated_base_len = loaded.list.len();
+        let model = if scene_changed {
+            opening.as_mut().and_then(|o| o.model.take())
+        } else {
+            self.project.model.clone()
+        };
+        let generated_base_len = model
+            .as_ref()
+            .map_or_else(|| loaded.list.len(), |m| m.part_ids().count());
         // Keeping the same scene while changing the output size must not throw
         // away authored edits: rebuild from the composed list. Undo history is
         // dropped because the new renderer's revision 0 is the composed base.
@@ -4214,9 +4221,10 @@ impl App {
                     app.run_background_stream(next_frame_at);
                 }
             };
+            let source = model.as_ref().map(|m| m.to_json());
             match BrowserEditWorker::new(
                 worker_url,
-                scene,
+                source.as_deref().unwrap_or(scene.label()),
                 generated_base_len,
                 edit_workers,
                 self.perf.as_ref(),
@@ -4226,6 +4234,7 @@ impl App {
                 Err(error) => log::warn!("edit worker could not start: {error:?}"),
             }
         }
+        self.project.model = model;
         self.project.background = background;
         self.scene = scene;
         self.hud.sync_scene_selects(scene);

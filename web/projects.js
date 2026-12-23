@@ -1,5 +1,6 @@
 import { BrowserProjects, packModel, unpackModel, projectFile, readProject } from './project_store.js';
 import exampleThumbnails from './example_thumbnails.js';
+import { installShapeStudio, shapeExample } from './shape_studio.js';
 
 const examples = {
   sculpt: 'Clay Sphere',
@@ -9,6 +10,7 @@ const examples = {
 };
 const colors = { Mint: '#c5d9cf', Apricot: '#f6d9bb', Periwinkle: '#c7d2e5', Rose: '#ebc7c7', Sand: '#e6dbc5', Slate: '#535a62' };
 const paths = {
+  shapes: 'M12 2 3 7v10l9 5 9-5V7z M3 7l9 5 9-5 M12 12v10',
   gallery: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
   new: 'M12 3v18 M3 12h18',
   rename: 'M3 21l5-1L21 7 17 3 4 16z M14 6l4 4',
@@ -152,6 +154,8 @@ export async function installProjects(prepared, store = new BrowserProjects()) {
     }
     syncBackground(workspace);
     const url = new URL(location.href);
+    url.searchParams.delete('studio');
+    url.searchParams.delete('model');
     if (current.revision) {
       url.searchParams.set('project', current.id);
       url.searchParams.set('scene', current.scene);
@@ -414,7 +418,31 @@ export async function installProjects(prepared, store = new BrowserProjects()) {
     } finally { busy = false; }
   }
 
+  async function createShape({ source, name, retain = false, view }) {
+    const viewer = await prepared;
+    await settled();
+    await flush();
+    const data = viewer.shape_document(source, retain);
+    const item = fresh('sculpt', name.trim().slice(0, 80) || 'New shape');
+    item.view = retain ? Array.from(viewer.view()) : view;
+    if (retain) item.background = viewer.background();
+    await open({ ...item, ...await packModel(data) });
+    return current.id;
+  }
+
+  const studio = installShapeStudio({
+    version: new URL(import.meta.url).search,
+    current: () => ({ name: current?.name, source: workspace?.shape_source() }),
+    async create(source, name, retain) {
+      if (busy) throw new Error('Please wait for the current project operation.');
+      busy = true;
+      try {
+        return await createShape({ source, name, retain });
+      } finally { busy = false; }
+    },
+  });
   const actions = {
+    shapes: () => studio.show(),
     gallery: () => showGallery(), recent: () => showGallery(), examples: () => showGallery('examples'),
     new: () => open(fresh('sculpt', 'Untitled sculpture')),
     close: () => {
@@ -432,7 +460,10 @@ export async function installProjects(prepared, store = new BrowserProjects()) {
   $('project-import').onchange = event => {
     const file = event.target.files[0];
     event.target.value = '';
-    if (file) run(async () => open(await readProject(file), true));
+    if (file) run(async () => {
+      if (/\.json$/i.test(file.name)) await studio.load(file);
+      else await open(await readProject(file), true);
+    });
   };
   start.onclose = () => clearImages($('start-recent'));
   gallery.onclose = () => clearImages(cards);
@@ -493,8 +524,12 @@ export async function installProjects(prepared, store = new BrowserProjects()) {
   const params = new URL(location.href).searchParams;
   const id = params.get('project');
   if (id) run(async () => open(await store.load(id)));
+  else if (params.has('model')) run(() => createShape(shapeExample(params.get('model'))));
   else if (params.has('scene')) await openDefault();
-  else showStart();
+  else {
+    showStart();
+    if (params.has('studio')) studio.show(params.get('studio'));
+  }
   setInterval(() => {
     if (!workspace || busy) return;
     const scene = workspace.scene();

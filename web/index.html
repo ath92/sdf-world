@@ -24,7 +24,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏺</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=22" />
-    <link rel="stylesheet" href="./sculpt.css?v=26" />
+    <link rel="stylesheet" href="./sculpt.css?v=27" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -523,6 +523,7 @@
       <div id="project-menu" aria-label="Project actions" hidden>
         <button data-project="gallery">My sculptures</button>
         <button data-project="new">New sculpture</button>
+        <button data-project="shapes">Shape studio…</button>
         <hr>
         <button data-project="rename">Rename</button>
         <button data-project="duplicate">Duplicate</button>
@@ -530,10 +531,70 @@
         <button data-project="import">Import file…</button>
         <button data-project="export">Export .sdfworld</button>
       </div>
-      <input id="project-import" type="file" accept=".sdfworld" hidden />
+      <input id="project-import" type="file" accept=".sdfworld,.json" hidden />
+      <dialog id="shape-studio" aria-labelledby="shape-title">
+        <header>
+          <h2 id="shape-title">Shape studio</h2>
+          <button id="shape-load">Import JSON</button>
+          <input type="file" id="shape-file" accept=".json" hidden />
+          <button id="shape-save">Save JSON</button>
+          <button id="shape-close" aria-label="Close shape studio">×</button>
+        </header>
+        <div class="shape-columns">
+          <section>
+            <div class="shape-row">
+              <select id="shape-example" aria-label="Source model"></select>
+              <select id="shape-mode" aria-label="Inspection mode">
+                <option value="clay">Clay</option><option value="mask">Silhouette</option>
+                <option value="normal">Normals</option><option value="depth">Depth</option>
+                <option value="section">Section</option>
+              </select>
+            </div>
+            <div id="shape-views"></div>
+            <div class="shape-row">
+              <label>Span <input type="number" id="shape-span" value="12" min="0.1" max="48" step="0.5"></label>
+              <label>Show <select id="shape-part"><option value="">All parts</option></select></label>
+            </div>
+          </section>
+          <section class="shape-code">
+            <div class="shape-row">
+              <label for="shape-source">Model source</label>
+              <span id="shape-info"></span>
+            </div>
+            <textarea id="shape-source" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+            <div class="shape-row">
+              <select id="shape-param" aria-label="Parameter"></select>
+              <input id="shape-value" type="number" step="0.05" aria-label="Parameter value">
+              <button id="shape-patch">Set</button>
+            </div>
+            <details id="shape-fit-panel">
+              <summary>Fit a parameter to a silhouette</summary>
+              <p>Use a square white-on-black mask at the same span. Cyan marks missing volume, orange marks excess.</p>
+              <div class="shape-row">
+                <select id="shape-angle" aria-label="Reference view"></select>
+                <button id="shape-mask">Load mask</button>
+                <input type="file" id="shape-image" accept="image/png,image/webp,image/jpeg" hidden />
+                <button id="shape-clear" hidden>Clear</button>
+              </div>
+              <div class="shape-row">
+                <label>Search ± <input id="shape-range" type="number" min="0.001" step="0.1" value="1"></label>
+                <button id="shape-fit" disabled>Fit selected value</button>
+              </div>
+            </details>
+          </section>
+        </div>
+        <div id="shape-status" role="status"></div>
+        <footer>
+          <label id="shape-retain-label"><input id="shape-retain" type="checkbox"> Keep brush edits</label>
+          <input id="shape-name" aria-label="New project name" maxlength="80">
+          <button id="shape-preview">Preview</button>
+          <button id="shape-create" class="primary">Create sculpture</button>
+        </footer>
+      </dialog>
       <dialog id="project-start" aria-labelledby="start-title">
         <header>
           <h2 id="start-title">Start sculpting</h2>
+          <button data-project="shapes">Shape studio</button>
           <button data-project="import" data-icon="folder">Open file</button>
           <button data-project="close" aria-label="Close and sculpt the clay sphere">×</button>
         </header>

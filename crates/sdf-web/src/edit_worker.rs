@@ -83,7 +83,7 @@ pub struct BrowserEditWorker {
 impl BrowserEditWorker {
     pub fn new(
         url: &str,
-        scene: SceneId,
+        scene: &str,
         generated_base_len: usize,
         workers: usize,
         perf: Option<&Perf>,
@@ -144,7 +144,7 @@ impl BrowserEditWorker {
             });
             worker.set_onmessage(Some(message.as_ref().unchecked_ref()));
             worker.set_onerror(Some(error.as_ref().unchecked_ref()));
-            if let Err(error) = worker.post_message(&JsValue::from_str(scene.label())) {
+            if let Err(error) = worker.post_message(&JsValue::from_str(scene)) {
                 for slot in &slots {
                     slot.worker.terminate();
                 }
@@ -439,11 +439,14 @@ pub struct BrowserPlanner {
 impl BrowserPlanner {
     #[wasm_bindgen(constructor)]
     pub fn new(scene: &str) -> Result<BrowserPlanner, JsValue> {
-        let id =
-            SceneId::from_name(scene).ok_or_else(|| JsValue::from_str("unknown worker scene"))?;
-        let loaded = crate::scenes::load(id).map_err(|error| JsValue::from_str(&error))?;
+        let base = if scene.starts_with('{') {
+            sdf_core::model::Model::from_json(scene)?.compile()?
+        } else {
+            let id = SceneId::from_name(scene).ok_or("unknown worker scene")?;
+            crate::scenes::load(id)?.list
+        };
         Ok(Self {
-            base: loaded.list,
+            base,
             lattices: HashMap::new(),
             planner: EditPlanner::default(),
             last_timings: [0.0; 9],

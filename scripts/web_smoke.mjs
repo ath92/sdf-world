@@ -273,7 +273,7 @@ if (touch) {
   await send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 });
 }
 const query = new URL(url).searchParams;
-const defaultEntry = !query.has('scene') && !query.get('project');
+const defaultEntry = !query.has('scene') && !query.get('project') && !query.has('model');
 // Hold the binary until all four previews are usable. The chooser must
 // work even when the network is much slower than the rest of the page.
 if (defaultEntry) {
@@ -322,7 +322,7 @@ if (defaultEntry) {
     [...document.querySelectorAll('#project-start .start-card img')].every(img => img.naturalWidth > 0)`)) {
     throw new Error('expected the opening dialog with a fresh sphere and three example previews');
   }
-  if (!args.has('sculpt-projects')) {
+  if (!args.has('sculpt-projects') && !args.has('shape-studio')) {
     for (const type of ['keyDown', 'keyUp']) {
       await send('Input.dispatchKeyEvent', { type, code: 'Escape', key: 'Escape', windowsVirtualKeyCode: 27 });
     }
@@ -331,8 +331,10 @@ if (defaultEntry) {
   await send('Fetch.disable');
 }
 
-if (args.has('sculpt-projects') || args.has('example-thumbnail')) {
-  const { projectsSmoke } = await import('./sculpt_projects_smoke.mjs');
+if (args.has('sculpt-projects') || args.has('example-thumbnail') || args.has('shape-studio')) {
+  const projectsSmoke = args.has('shape-studio')
+    ? (await import('./shape_studio_smoke.mjs')).shapeStudioSmoke
+    : (await import('./sculpt_projects_smoke.mjs')).projectsSmoke;
   try {
     await projectsSmoke({ send, socket, waitFor, width, height, out, args, exceptions, consoleLines });
   } finally {

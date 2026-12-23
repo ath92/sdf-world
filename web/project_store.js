@@ -111,7 +111,7 @@ export async function unpackModel({ data, encoding }) {
   return new Uint32Array(await data.arrayBuffer());
 }
 
-// SDFWORLD, little-endian JSON byte length, UTF-8 manifest and SDF1 words.
+// SDFWORLD, little-endian JSON byte length, UTF-8 manifest and SDF1 or SDF2 words.
 // Import creates a new local identity. Never trust a file to select a DB key.
 const magic = 'SDFWORLD';
 export function projectFile({ name, scene, background, view, data, encoding }) {
