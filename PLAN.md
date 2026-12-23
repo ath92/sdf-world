@@ -4,7 +4,7 @@
 
 ## Current product direction: browser sculpting
 
-The default experience is Clay Sphere (`?scene=sculpt`) in `sdf-web`, with an authored sculpture picker. The priority is making it feel natural to build, carve, reshape, and color a sculpture on both desktop and touch devices.
+The default experience is Clay Sphere (`?scene=sculpt`) in `sdf-web`, with a project menu and a gallery of saved work and examples. The priority is making it feel natural to build, carve, reshape, and color a sculpture on both desktop and touch devices.
 
 ### Priorities
 
@@ -12,6 +12,23 @@ The default experience is Clay Sphere (`?scene=sculpt`) in `sdf-web`, with an au
 - **Surface and materials:** stable silhouettes and normals while orbiting or editing, consistent material blending and deformation, and finer detail where the user is working.
 - **Sustained interaction:** maintain responsive previews as CSG edits and deformations accumulate. Reduce commit latency, refinement time, and memory pressure, including broad and mirrored strokes.
 - **Browser experience:** improve startup, input responsiveness, frame pacing, desktop and touch navigation, and the usability of the sculpt controls. Use the same WebGPU path across browser capabilities.
+
+### Local projects and file export
+
+- [x] Autosave editable sculptures in IndexedDB and support importing and exporting the same versioned `.sdfworld` document. Keep storage separate from the document format so a backend can store the same projects later.
+- [x] Replace the scene picker with a project menu for **My sculptures**, **New sculpture**, **Rename**, **Duplicate**, **Import file** and **Export .sdfworld**. Show a warning beside the project name only if autosave fails. In the gallery, separate **Recent** projects from **Examples**. Open examples as editable copies.
+- [x] **Per-project scene background.** Add **Scene background** below **Output** in the existing **… → More settings** panel on desktop and touch. Offer preset swatches, a custom color picker and a reset to the starting scene’s default. Preview changes immediately without changing the model’s materials, lighting or reflections.
+  - Use the following sRGB colors sampled from the gallery mockup as the midpoint of the studio backdrop. Keep the subtle vertical shading. Use the same backdrop in the viewport and gallery thumbnails.
+
+    | Starting scene | Default background |
+    | --- | --- |
+    | Terracotta Portrait | Mint `#C5D9CF` |
+    | Pip the Rover | Apricot `#F6D9BB` |
+    | Snow Cone Cottage | Periwinkle `#C7D2E5` |
+    | Clay Sphere / new sculpture | Existing mint studio backdrop |
+
+  - Store the chosen color in the project document. Fall back to the starting scene’s default when the field is absent. Refresh the thumbnail when the background changes.
+  - Verify that a background-only change triggers autosave, survives reopening, duplication and file export/import, and leaves other projects and built-in examples unchanged.
 
 ### Performance and verification
 

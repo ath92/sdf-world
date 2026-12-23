@@ -33,6 +33,7 @@ Edits rebake and publish affected bricks incrementally. Grab provides a live GPU
 - **Materials.** Apply metal or clay-like finishes with editable color, metalness, and roughness. Smooth unions blend materials along with the geometry.
 - **Desktop and touch sculpting.** A brush shelf, ring cursor, orbit and pan controls, and a compact mobile toolbar.
 - **Incremental field rendering.** GPU-baked distance bricks, fine detail near the visible surface, a shared atlas, and browser edit-planning workers support interactive updates.
+- **Local projects.** Browse saved work, duplicate sculptures, and export or import editable `.sdfworld` files. Choose a background for each sculpture under **⋯ → Scene background**.
 - **Four sculpting scenes.** Clay Sphere, Terracotta Portrait, Pip the Rover, and Snow Cone Cottage.
 
 [![Default Clay Sphere workspace](artifacts/sculpt.png)](https://www.tomhutman.nl/sdf-world/)
@@ -51,7 +52,7 @@ cargo install wasm-bindgen-cli --version 0.2.100
 ./scripts/build_web.sh --serve
 ```
 
-Then open <http://127.0.0.1:8080/>. The browser opens the `sculpt` Clay Sphere workspace, ready to sculpt immediately. Choose another sculpture from the Scene picker or open a scene using a URL parameter.
+Then open <http://127.0.0.1:8080/>. The browser opens the `sculpt` Clay Sphere workspace, ready to sculpt immediately. Use the project name at the top left to open **My sculptures → Examples**, or open a scene using a URL parameter.
 
 ```text
 ?scene=sculpt
@@ -119,7 +120,7 @@ Backends are `cpu` (f64 reference), `gpu` (tape teacher), `dense` (grid), and `b
 | Adjust brush | Brush and Material popouts | Floating settings icons |
 | Reset / frame camera | `R` / `G` | More settings |
 
-The Scene picker offers four starting sculptures. See the [full sculpt controls and brush behavior](docs/web-viewer.md#sculpt).
+Projects autosave in this browser. Use the project menu to export a `.sdfworld` backup or import an editable copy. See the [full sculpt controls and brush behavior](docs/web-viewer.md#sculpt).
 
 ### World and native viewer controls
 

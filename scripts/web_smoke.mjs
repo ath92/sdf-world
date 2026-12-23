@@ -380,6 +380,17 @@ if (sculpt && !await waitFor(`(() => {
   throw new Error('expected Sculpt to open with Add selected, without Start or pointer capture');
 }
 
+if (args.has('sculpt-projects') || args.has('example-thumbnail')) {
+  const { projectsSmoke } = await import('./sculpt_projects_smoke.mjs');
+  try {
+    await projectsSmoke({ send, waitFor, width, height, out, args, exceptions, consoleLines });
+  } finally {
+    await send('Page.close');
+    socket.close();
+  }
+  process.exit(0);
+}
+
 if (args.has('sculpt-symmetry')) {
   const { symmetrySmoke } = await import('./sculpt_symmetry_smoke.mjs');
   try {

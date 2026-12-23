@@ -7,7 +7,7 @@
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏺</text></svg>" />
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=22" />
-    <link rel="stylesheet" href="./sculpt.css?v=20" />
+    <link rel="stylesheet" href="./sculpt.css?v=23" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -106,7 +106,10 @@
       <div class="sculpt-panel">
         <div class="sculpt-topbar">
           <div class="sculpt-scene">
-            <label class="sculpt-scene-field"><span class="sculpt-sr-only">Scene</span><select id="sculpt-scene" class="sculpt-select"></select></label>
+            <div class="sculpt-scene-field">
+              <button id="sculpt-scene" class="sculpt-select project-trigger" type="button" aria-expanded="false" aria-controls="project-menu">Clay Sphere</button>
+            </div>
+            <span class="project-save-error" role="alert"></span>
           </div>
           <div class="sculpt-actions" role="group" aria-label="Workspace actions">
             <button id="sculpt-fold-help" class="sculpt-help-button" type="button" aria-label="Controls" title="Controls" aria-expanded="false" aria-controls="sculpt-panel-help">?</button>
@@ -244,7 +247,10 @@
       <div class="sculpt-mobile">
         <div class="sculpt-topbar">
           <div class="sculpt-scene">
-            <label class="sculpt-scene-field"><span class="sculpt-sr-only">Scene</span><select id="sculpt-m-scene" class="sculpt-select"></select></label>
+            <div class="sculpt-scene-field">
+              <button id="sculpt-m-scene" class="sculpt-select project-trigger" type="button" aria-expanded="false" aria-controls="project-menu">Clay Sphere</button>
+            </div>
+            <span class="project-save-error" role="alert"></span>
           </div>
           <div class="sculpt-actions" role="group" aria-label="Workspace actions">
             <button id="sculpt-m-fold-help" class="sculpt-help-button" type="button" aria-label="Controls" title="Controls" aria-expanded="false" aria-controls="sculpt-panel-help">?</button>
@@ -436,6 +442,14 @@
             <span class="sculpt-label">Output</span>
             <select id="sculpt-m-quality" class="sculpt-select"></select>
           </label>
+          <div class="sculpt-field" id="scene-background">
+            <div class="sculpt-label"><span>Scene background</span><button type="button" id="background-reset">Reset</button></div>
+            <div class="background-options" role="group" aria-label="Scene background">
+              <label class="custom-background" title="Custom background color">
+                <input type="color" id="background-color" aria-label="Custom background color" />
+              </label>
+            </div>
+          </div>
           <label class="m-check">
             <input id="sculpt-m-shadows" type="checkbox" checked />
             <span class="sculpt-label">Sun shadows</span>
@@ -488,6 +502,41 @@
           </details>
         </div>
       </div>
+      <div id="project-menu" aria-label="Project actions" hidden>
+        <button data-project="gallery">My sculptures</button>
+        <button data-project="new">New sculpture</button>
+        <hr>
+        <button data-project="rename">Rename</button>
+        <button data-project="duplicate">Duplicate</button>
+        <hr>
+        <button data-project="import">Import file…</button>
+        <button data-project="export">Export .sdfworld</button>
+      </div>
+      <input id="project-import" type="file" accept=".sdfworld" hidden />
+      <dialog id="project-gallery" aria-labelledby="gallery-title">
+        <header>
+          <div><h2 id="gallery-title">My sculptures</h2><p>Saved in this browser</p></div>
+          <button data-project="import">Import file</button>
+          <button data-project="new" class="primary">New sculpture</button>
+          <button data-project="close" aria-label="Close gallery">×</button>
+        </header>
+        <div class="gallery-tabs">
+          <button data-project="recent" aria-pressed="true">Recent</button>
+          <button data-project="examples" aria-pressed="false">Examples</button>
+        </div>
+        <div id="project-cards"></div>
+      </dialog>
+      <dialog id="project-prompt" aria-labelledby="prompt-title">
+        <form method="dialog">
+          <h2 id="prompt-title"></h2>
+          <p id="prompt-text"></p>
+          <input id="project-name" maxlength="80" aria-label="Sculpture name" autocomplete="off" />
+          <footer>
+            <button type="button" id="prompt-cancel">Cancel</button>
+            <button class="primary" value="ok" id="prompt-ok">OK</button>
+          </footer>
+        </form>
+      </dialog>
     </section>
     <canvas id="symmetry-overlay" aria-hidden="true" hidden></canvas>
     <div id="brush-cursor" aria-hidden="true" hidden></div>
@@ -566,7 +615,7 @@
         });
       })();
     </script>
-    <script type="module" src="./sculpt_ui.js?v=3"></script>
+    <script type="module" src="./pkg/sculpt_ui.js?v=4"></script>
     <script type="module">
       const overlay = document.getElementById('overlay');
       const overlayText = document.getElementById('overlay-text');
@@ -596,7 +645,11 @@
         const stamp = encodeURIComponent(version);
         const { default: init, start } = await import(asset(`./pkg/sdf_web.js?v=${stamp}`));
         await init({ module_or_path: asset(`./pkg/sdf_web_bg.wasm?v=${stamp}`) });
-        await start(asset(`./edit_worker.js?v=${stamp}`));
+        const workspace = await start(asset(`./edit_worker.js?v=${stamp}`));
+        if (workspace) {
+          const { installProjects } = await import(asset(`./pkg/projects.js?v=${stamp}`));
+          installProjects(workspace);
+        }
       } catch (error) {
         fail(error);
       }

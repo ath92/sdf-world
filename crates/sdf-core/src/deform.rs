@@ -1040,6 +1040,48 @@ impl DeformField {
         out
     }
 
+    /// Files cross a trust boundary that the in-process worker protocol does
+    /// not. Check keys before doing signed neighbor arithmetic and reject
+    /// pathological supports before a future Grab can resample them.
+    pub(crate) fn from_document_words(lattice: &[u32], recent: &[u32]) -> Result<Self, String> {
+        let data = lattice.get(6..).ok_or("Missing lattice header")?;
+        for brick in data.chunks_exact(3 + SAMPLE_COUNT * 3) {
+            if brick[..3]
+                .iter()
+                .any(|&v| (v as i32).unsigned_abs() >= 1 << 24)
+                || brick[3..]
+                    .iter()
+                    .any(|&v| !(0.0..=100_000.0).contains(&f32::from_bits(v).abs()))
+            {
+                return Err("Invalid displacement samples".into());
+            }
+        }
+        let base = Self::decode_lattice_words(lattice)?;
+        if !(DEFORM_SPACING..=1.0).contains(&base.spacing())
+            || base.lattice.fingerprint() != base.lattice_fingerprint
+        {
+            return Err("Invalid sculpt lattice".into());
+        }
+        let field = base.with_recent_words(recent)?;
+        for warp in field.recent() {
+            if !(0.001..=32.0).contains(&warp.radius)
+                || warp.radius > field.spacing() * 256.0
+                || warp.symmetry.origin().abs().max_element() > 1000.0
+                || match warp.kind {
+                    WarpKind::Grab { delta } => {
+                        delta.length() > warp.radius * MAX_GRAB_FRACTION + 1e-10
+                    }
+                    WarpKind::Pinch { normal, strength } => {
+                        !normal.is_normalized() || strength.abs() > MAX_PINCH_STRENGTH
+                    }
+                }
+            {
+                return Err("Invalid sculpt deformation".into());
+            }
+        }
+        Ok(field)
+    }
+
     /// Decode a [`Self::encode_lattice_words`] payload into a field whose
     /// recent-map stack is empty.
     ///

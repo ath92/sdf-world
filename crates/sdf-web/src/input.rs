@@ -554,6 +554,13 @@ impl Input {
         self.look_dy = 0.0;
     }
 
+    pub fn pending_sculpt_input(&self) -> bool {
+        !self.sculpt_events.is_empty()
+            || self.undo
+            || self.redo
+            || !self.symmetry_actions.is_empty()
+    }
+
     pub fn clear_sculpt_events(&mut self) {
         self.sculpt_events.clear();
     }

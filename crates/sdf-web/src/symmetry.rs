@@ -38,6 +38,36 @@ pub enum Action {
 }
 
 impl Settings {
+    pub fn snapshot(self) -> [f64; 6] {
+        [
+            self.enabled.into(),
+            self.axes.into(),
+            self.origin.x,
+            self.origin.y,
+            self.origin.z,
+            self.guides.into(),
+        ]
+    }
+
+    pub fn restore(v: &[f64]) -> Result<Self, String> {
+        let origin = Vec3::new(v[2], v[3], v[4]);
+        if !matches!(v[0], 0.0 | 1.0)
+            || !matches!(v[5], 0.0 | 1.0)
+            || !(0.0..=7.0).contains(&v[1])
+            || v[1].fract() != 0.0
+            || (v[0] == 1.0 && v[1] == 0.0)
+            || origin.abs().max_element() > 1000.0
+        {
+            return Err("Invalid symmetry settings".into());
+        }
+        Ok(Self {
+            enabled: v[0] == 1.0,
+            axes: v[1] as u8,
+            origin,
+            guides: v[5] == 1.0,
+        })
+    }
+
     pub fn apply(&mut self, action: Action) {
         match action {
             Action::Toggle => {

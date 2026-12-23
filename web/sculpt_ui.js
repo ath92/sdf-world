@@ -3,7 +3,7 @@
 const sculptUI = document.getElementById('sculpt-ui');
 
 function activePopoverTrigger() {
-  return [...sculptUI.querySelectorAll('button[aria-expanded="true"][aria-controls]')]
+  return [...sculptUI.querySelectorAll('button[aria-expanded="true"][aria-controls]:not(.project-trigger)')]
     .find(button => button.getClientRects().length > 0);
 }
 

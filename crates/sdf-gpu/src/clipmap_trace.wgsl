@@ -33,6 +33,7 @@ struct TraceParams {
     pipe_grid: vec4<f32>,
     pipe: CutPipeUniform,
     actors: array<vec4<f32>, 16>,
+    studio_color: vec4<f32>,
 };
 
 struct LevelDesc {
@@ -1370,10 +1371,14 @@ fn studio_background(dir: vec3<f32>) -> vec3<f32> {
     return mix(vec3<f32>(0.009, 0.008, 0.0075), vec3<f32>(0.085, 0.076, 0.068), t * t);
 }
 
-// Visible mint studio backdrop. Keep the neutral environment used for
+// Visible studio backdrop. Keep the neutral environment used for
 // material reflections so changing the UI doesn't tint authored materials.
 fn sculpt_backdrop(dir: vec3<f32>) -> vec3<f32> {
     let t = clamp(0.5 * (dir.y + 1.0), 0.0, 1.0);
+    if (params.studio_color.w > 0.5) {
+        let rgb = clamp(params.studio_color.rgb + vec3<f32>((t - 0.5) * 0.15), vec3<f32>(0.0), vec3<f32>(1.0));
+        return pow(rgb, vec3<f32>(2.2));
+    }
     return mix(vec3<f32>(0.35, 0.52, 0.45), vec3<f32>(0.64, 0.77, 0.70), t);
 }
 

@@ -44,6 +44,7 @@ pub mod render;
 pub mod revision;
 pub mod sampled_field;
 pub mod scene;
+pub mod sculpt_document;
 pub mod symmetry;
 pub mod tape;
 mod world_pages;

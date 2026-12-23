@@ -24,6 +24,7 @@ mod lod;
 mod mesh_csg;
 mod perf;
 mod preview_pacing;
+mod projects;
 mod scenes;
 mod shooter;
 mod symmetry;
@@ -182,7 +183,7 @@ const SPRAY_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 const STROKE_BATCH_SIZE: usize = 2;
 
 #[wasm_bindgen]
-pub async fn start(edit_worker_url: Option<String>) -> Result<(), JsValue> {
+pub async fn start(edit_worker_url: Option<String>) -> Result<JsValue, JsValue> {
     console_error_panic_hook::set_once();
     init_logging();
 
@@ -227,7 +228,7 @@ pub async fn start(edit_worker_url: Option<String>) -> Result<(), JsValue> {
         Err(error) => {
             hud.set_overlay(true, &error);
             log::error!("{error}");
-            return Ok(());
+            return Ok(JsValue::UNDEFINED);
         }
     };
     let edit_worker_url = (input::query_param("perf_edit_worker").as_deref() != Some("0"))
@@ -268,7 +269,7 @@ pub async fn start(edit_worker_url: Option<String>) -> Result<(), JsValue> {
         // inside rebuild(), where the new scene's bounds are known.
         if let Err(error) = app.rebuild(false) {
             app.fail(&error);
-            return Ok(());
+            return Ok(JsValue::UNDEFINED);
         }
     }
 
@@ -283,8 +284,8 @@ pub async fn start(edit_worker_url: Option<String>) -> Result<(), JsValue> {
     // Event listeners live for the page.
     Box::leak(Box::new(handlers));
 
-    start_loop(app);
-    Ok(())
+    start_loop(app.clone());
+    Ok(projects::Workspace(app).into())
 }
 
 fn init_logging() {
@@ -596,6 +597,7 @@ struct SculptTrace {
 }
 
 struct App {
+    project: projects::ProjectState,
     self_ref: std::rc::Weak<RefCell<App>>,
     next_frame_at: Option<Instant>,
     gpu: Gpu,
@@ -752,9 +754,7 @@ impl App {
         input.borrow_mut().set_sculpt_mode(scene.is_sculpt());
         web_sys::console::log_1(&JsValue::from_str("SDF World: press H to toggle the UI."));
 
-        populate_scene_select(&document, &hud.scene_select, false)?;
-        populate_scene_select(&document, &hud.sculpt_scene_select, true)?;
-        populate_scene_select(&document, &hud.sculpt_m_scene, true)?;
+        populate_scene_select(&document, &hud.scene_select)?;
         populate_quality_select(&document, &hud.quality_select)?;
         populate_quality_select(&document, &hud.sculpt_m_quality)?;
         for (index, landing) in three_uprights::LANDINGS.iter().enumerate() {
@@ -792,6 +792,7 @@ impl App {
                 / 1000.0,
         );
         Ok(Self {
+            project: projects::ProjectState::default(),
             self_ref: std::rc::Weak::new(),
             next_frame_at: None,
             gpu,
@@ -1116,6 +1117,7 @@ impl App {
             for action in &frame.symmetry_actions {
                 self.symmetry.apply(*action);
             }
+            self.project.changes += 1;
             self.sync_symmetry_ui();
             self.prepare_symmetry_preview();
         }
@@ -1402,6 +1404,9 @@ impl App {
                 .unwrap_or(0);
             self.debug = views[(index + 1) % views.len()];
             self.status = format!("debug view: {}", self.debug.label());
+        }
+        if moved && self.is_sculpt() {
+            self.project.changes += 1;
         }
         let sculpt_busy = self.sculpt_stroke
             || self.sculpt_deformation.is_some()
@@ -2120,6 +2125,9 @@ impl App {
                 self.fail(&error);
                 return false;
             }
+            if let Some(callback) = self.project.thumbnail.take() {
+                let _ = callback.call1(&JsValue::NULL, self.canvas.as_ref());
+            }
             self.last_camera = camera;
             self.last_output = output;
             if let Some(last) = self.last_present.replace(frame_started) {
@@ -2463,6 +2471,7 @@ impl App {
         if handles.is_empty() {
             return;
         }
+        self.project.model_edited();
         self.sculpt_redo.clear();
         for &handle in handles {
             self.sculpt_strokes.push(SculptStroke::Dab { handle });
@@ -2480,6 +2489,7 @@ impl App {
                 self.clear_sculpt_volume();
             }
             if active.last_warp.is_some() {
+                self.project.model_edited();
                 self.sculpt_redo.clear();
                 self.sculpt_strokes
                     .push(SculptStroke::Deformation(active.stroke));
@@ -3130,6 +3140,7 @@ impl App {
             self.status = "undo rejected: renderer is not streaming".into();
             return;
         }
+        self.project.model_edited();
         self.sculpt_strokes.pop();
         self.sculpt_redo.push(redo);
         self.status = "undo queued".into();
@@ -3195,6 +3206,7 @@ impl App {
             self.status = "redo rejected: renderer is not streaming".into();
             return;
         }
+        self.project.model_edited();
         self.sculpt_strokes.push(stroke);
         self.status = "redo queued".into();
     }
@@ -3750,6 +3762,9 @@ impl App {
         self.input.borrow_mut().clear_sculpt_events();
         self.sculpt_strokes.clear();
         self.sculpt_redo.clear();
+        if restored && self.is_sculpt() {
+            self.project.model_edited();
+        }
         self.status = if restored {
             format!("edit failed: {reason} · rebased on the published revision")
         } else {
@@ -3758,6 +3773,14 @@ impl App {
     }
 
     fn rebuild(&mut self, preserve_history: bool) -> Result<(), String> {
+        self.rebuild_project(preserve_history, None)
+    }
+
+    fn rebuild_project(
+        &mut self,
+        preserve_history: bool,
+        mut opening: Option<projects::Opening>,
+    ) -> Result<(), String> {
         let preserved_revision = if preserve_history {
             let revision = self
                 .renderer
@@ -3784,17 +3807,21 @@ impl App {
         self.sculpt_events.clear();
         self.sculpt_history_actions.clear();
         self.input.borrow_mut().clear_sculpt_events();
-        if !preserve_history {
-            self.sculpt_strokes.clear();
-            self.sculpt_redo.clear();
-        }
         self.last_brush_miss = None;
         let started = Instant::now();
         let scene = self.pending_scene.take().unwrap_or(self.scene);
         let quality = self.pending_quality.take().unwrap_or(self.quality);
         // The first build has no previous camera to keep, so treat it as a
         // scene change even though `self.scene` already names it.
-        let scene_changed = !self.built || scene != self.scene;
+        let scene_changed = opening.is_some() || !self.built || scene != self.scene;
+        let restored_view = opening.as_ref().and_then(|o| o.view);
+        let background = if scene_changed {
+            opening
+                .as_ref()
+                .map_or_else(|| projects::default_background(scene), |o| o.background)
+        } else {
+            self.project.background
+        };
         self.built = true;
         let (width, height) = self.quality_dims(quality);
 
@@ -3808,7 +3835,10 @@ impl App {
         // Keeping the same scene while changing the output size must not throw
         // away authored edits: rebuild from the composed list. Undo history is
         // dropped because the new renderer's revision 0 is the composed base.
-        if let Some(revision) = &preserved_revision {
+        if let Some(list) = opening.as_mut().and_then(|o| o.list.take()) {
+            loaded.node = list.to_node();
+            loaded.list = list;
+        } else if let Some(revision) = &preserved_revision {
             loaded.node = revision.scene.clone();
             loaded.list = revision.list.clone();
         } else if !scene_changed {
@@ -3867,7 +3897,9 @@ impl App {
         };
         let mut initial_surface_distance = None;
         let sculpt_focus = (sculpt && streaming).then(|| {
-            let camera = if scene_changed {
+            let camera = if let Some((camera, _)) = restored_view {
+                camera
+            } else if scene_changed {
                 let mut camera = OrbitCamera::default();
                 if let Some(pose) = pose {
                     camera.look_from(pose.eye, pose.target);
@@ -4057,6 +4089,7 @@ impl App {
         if sculpt {
             renderer.set_stream_focus(sculpt_focus);
             renderer.set_studio_background(true);
+            renderer.set_studio_color(background);
             if input::query_param("perf_incremental").as_deref() != Some("0") {
                 renderer.enable_incremental_baking();
             }
@@ -4107,6 +4140,8 @@ impl App {
         let previous_edits = self.edit_count();
         self.pending_stamps.clear();
         if !preserve_history {
+            self.sculpt_strokes.clear();
+            self.sculpt_redo.clear();
             self.session = if streaming {
                 Some(EditSession::from_edit_list(loaded.list.clone()))
             } else {
@@ -4125,7 +4160,10 @@ impl App {
             }
         }
         if sculpt && scene_changed {
-            self.symmetry = symmetry::Settings::default();
+            self.symmetry = restored_view
+                .map(|(_, settings)| settings)
+                .unwrap_or_default();
+            self.sculpt_picker = SculptPicker::default();
             self.sync_symmetry_ui();
             // The sculpt shelf starts in add mode with a soft, mid-sized brush.
             // Smooth tool variants still fall back to hard ops at 0% smoothness.
@@ -4220,6 +4258,7 @@ impl App {
                 Err(error) => log::warn!("edit worker could not start: {error:?}"),
             }
         }
+        self.project.background = background;
         self.scene = scene;
         self.hud.sync_scene_selects(scene);
         if sculpt {
@@ -4298,6 +4337,9 @@ impl App {
         }
         if !preserve_history {
             self.home = self.camera;
+        }
+        if let Some((camera, _)) = restored_view {
+            self.camera = camera;
         }
         self.lod_focus_picker = SculptPicker::default();
         self.lod_hold = false;
@@ -4642,15 +4684,8 @@ fn pick_pose<'a>(
     }
 }
 
-fn populate_scene_select(
-    document: &Document,
-    select: &HtmlSelectElement,
-    sculpt_only: bool,
-) -> Result<(), JsValue> {
+fn populate_scene_select(document: &Document, select: &HtmlSelectElement) -> Result<(), JsValue> {
     for (index, entry) in scenes::catalog().iter().enumerate() {
-        if sculpt_only && !entry.id.is_sculpt() {
-            continue;
-        }
         let option = document
             .create_element("option")?
             .dyn_into::<web_sys::HtmlOptionElement>()?;
@@ -4731,11 +4766,8 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
             .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
         closure.forget();
     }
-    for select in [
-        &hud.scene_select,
-        &hud.sculpt_scene_select,
-        &hud.sculpt_m_scene,
-    ] {
+    {
+        let select = &hud.scene_select;
         let source = select.clone();
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
@@ -5239,7 +5271,6 @@ struct Hud {
     brush_subtract: HtmlInputElement,
     viewer_ui: HtmlElement,
     sculpt_ui: HtmlElement,
-    sculpt_scene_select: HtmlSelectElement,
     sculpt_add: HtmlButtonElement,
     sculpt_subtract: HtmlButtonElement,
     sculpt_grab: HtmlButtonElement,
@@ -5259,7 +5290,6 @@ struct Hud {
     sculpt_m_grab: HtmlButtonElement,
     sculpt_m_undo: HtmlButtonElement,
     sculpt_m_redo: HtmlButtonElement,
-    sculpt_m_scene: HtmlSelectElement,
     sculpt_fold_brush: HtmlButtonElement,
     sculpt_fold_material: HtmlButtonElement,
     sculpt_fold_more: HtmlButtonElement,
@@ -5336,7 +5366,6 @@ impl Hud {
             brush_subtract: element(document, "brush-subtract")?,
             viewer_ui: element(document, "viewer-ui")?,
             sculpt_ui: element(document, "sculpt-ui")?,
-            sculpt_scene_select: element(document, "sculpt-scene")?,
             sculpt_add: element(document, "sculpt-add")?,
             sculpt_subtract: element(document, "sculpt-subtract")?,
             sculpt_grab: element(document, "sculpt-grab")?,
@@ -5354,7 +5383,6 @@ impl Hud {
             sculpt_m_grab: element(document, "sculpt-m-grab")?,
             sculpt_m_undo: element(document, "sculpt-m-undo")?,
             sculpt_m_redo: element(document, "sculpt-m-redo")?,
-            sculpt_m_scene: element(document, "sculpt-m-scene")?,
             sculpt_fold_brush: element(document, "sculpt-fold-brush")?,
             sculpt_fold_material: element(document, "sculpt-fold-material")?,
             sculpt_fold_more: element(document, "sculpt-fold-more")?,
@@ -5414,8 +5442,6 @@ impl Hud {
     fn sync_scene_selects(&self, scene: SceneId) {
         let index = scene.index().to_string();
         self.scene_select.set_value(&index);
-        self.sculpt_scene_select.set_value(&index);
-        self.sculpt_m_scene.set_value(&index);
     }
 
     /// Update the sculpt shelf's header chrome for the selected material.

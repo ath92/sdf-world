@@ -248,6 +248,7 @@ struct ClipTraceParams {
     pipe_grid: [f32; 4],
     pipe: crate::CutPipeUniform,
     actors: [[f32; 4]; MAX_SPHERE_ACTORS],
+    studio_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -873,6 +874,7 @@ pub struct ClipmapRenderer {
     skip_finest_levels: u32,
     /// Render the backdrop as a neutral studio sweep instead of daylight sky.
     studio_background: bool,
+    studio_color: [f32; 4],
     /// Soft CPU planning slice; preparation, bake, and publication are separate.
     stream_plan_budget_ms: f64,
     /// Dirty cells a pure edit may plan in one interactive step. Camera
@@ -1783,6 +1785,7 @@ impl ClipmapRenderer {
             stream_focus: None,
             skip_finest_levels: 0,
             studio_background: false,
+            studio_color: [0.0; 4],
             stream_plan_budget_ms: 2.0,
             stream_edit_cells: EDIT_PLAN_CELLS,
             edit_alias_coincident: true,
@@ -2217,6 +2220,14 @@ impl ClipmapRenderer {
     /// Use a neutral studio sweep behind the scene instead of the daylight sky.
     pub fn set_studio_background(&mut self, enabled: bool) {
         self.studio_background = enabled;
+    }
+
+    /// Optional display RGB midpoint. This only changes primary-ray misses.
+    pub fn set_studio_color(&mut self, rgb: Option<u32>) {
+        self.studio_color = rgb.map_or([0.0; 4], |rgb| {
+            let [_, r, g, b] = rgb.to_be_bytes();
+            [r, g, b, 255].map(|v| f32::from(v) / 255.0)
+        });
     }
 
     /// Add a soft fill light that follows the render camera.
@@ -6579,6 +6590,7 @@ impl ClipmapRenderer {
                 focus.z as f32,
                 self.skip_finest_levels as f32,
             ],
+            studio_color: self.studio_color,
             detail: [
                 self.detail_brick as f32,
                 (self.detail_brick / 7.0) as f32,

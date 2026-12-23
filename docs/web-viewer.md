@@ -28,7 +28,7 @@ python3 -m http.server 8080 --directory web
 Open <http://127.0.0.1:8080/>. The page must be served over HTTP(S); `file://`
 will not load the wasm module. The viewer loads `sculpt` (Clay Sphere) by
 default and opens directly with the Add brush selected, without a Start click
-or pointer capture. Choose another sculpture from the Scene picker. See
+or pointer capture. Open the project menu and choose **My sculptures → Examples**. See
 [Sculpt](#sculpt) for desktop and touch controls and brush behavior.
 
 Open `?scene=cake_world` or another world scene to use the world viewer. In
@@ -231,8 +231,7 @@ The browser opens the clay workspace by default (`?scene=sculpt`; aliases:
 `clay`, `zbrush`). It opens directly without a Start click or pointer capture. The
 scene starts as one large matte clay sphere with a streaming clipmap focused
 on the visible surface, a mint studio sweep instead of the daylight sky,
-and a floating brush dock. Use the **Scene** picker at the top to start fresh
-with one of these editable sculptures:
+and a floating brush dock. Use **My sculptures → Examples** in the top-left project menu to open an editable copy of a starting sculpture.
 
 | Scene | Direct link |
 | --- | --- |
@@ -241,8 +240,41 @@ with one of these editable sculptures:
 | Pip the Rover | `?scene=sculpt_rover` |
 | Snow Cone Cottage | `?scene=sculpt_snow_cone` |
 
-Switching scenes starts from the selected sculpture's authored state and clears
-the current strokes and undo history.
+### Local projects
+
+![My sculptures showing the four starting models](../artifacts/sculpt_gallery.png)
+
+Select the project name at the top left to rename, duplicate, import or export.
+**New sculpture** creates a fresh clay sphere. **My sculptures → Recent** lists
+local projects by last save. Each card's **⋯** menu includes Delete, which asks
+for confirmation. The four originals under **Examples** stay unchanged.
+
+The workspace autosaves silently after an edit settles. If saving fails, use
+**Export .sdfworld** to keep a copy. Reloading a saved project's URL reopens it in the same
+browser profile and origin. A plain scene URL always starts fresh. Clearing
+site data removes the library. Use **Export .sdfworld** to keep a backup or
+move to another browser. **Import file** creates an independent project. No
+project data is sent to a server.
+
+In **⋯ → More settings → Scene background**, choose a swatch or a custom color.
+**Reset** restores the starting model's backdrop. The background affects the
+viewport and gallery preview while preserving material reflections and lighting.
+
+A save includes the ordered dabs, palette, committed Grab fields, camera,
+symmetry settings and backdrop. Reopening starts a new undo history.
+The browser stores metadata and thumbnails separately from geometry in
+IndexedDB and commits both in one transaction. Revision checks reject stale
+writes from other tabs. If a save fails, export the current work before leaving.
+
+The v1 file contains `SDFWORLD`, a little-endian 32-bit JSON header length,
+a UTF-8 header, then the Rust `SDF1` word stream, optionally gzip-compressed.
+The scene ID selects a versioned starting model. Keep the v1 builders compatible
+when updating examples. The decoder limits the uncompressed payload to 256 MiB
+and the brush suffix to 4,096 dabs. The [project store](../web/project_store.js)
+owns storage and file I/O. The [portable codec](../crates/sdf-core/src/sculpt_document.rs)
+reconstructs the ordered list without GPU caches.
+
+### Brush controls
 
 Sculpt evaluates the published CSG material at each surface hit. Hard unions
 select one material and smooth unions blend materials with the CSG blend
@@ -1228,6 +1260,14 @@ viewer's `window.__sdfReady` bridge, reads the HUD, and writes a screenshot:
 python3 -m http.server 8080 --directory web &
 
 node scripts/web_smoke.mjs --out /tmp/sdf-sculpt.png
+```
+
+Use a separate test profile for the project smoke test. It creates local
+projects, checks the rendered surface after reload, verifies a file round trip
+and rejects a truncated import. Add `--touch` for the compact controls.
+
+```bash
+node scripts/web_smoke.mjs --sculpt-projects --out /tmp/sdf-projects.png
 ```
 
 The same script can exercise the Sculpt deformation brush in the browser. It

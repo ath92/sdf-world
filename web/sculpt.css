@@ -773,3 +773,199 @@
   z-index: 1;
   pointer-events: none;
 }
+
+/* Project controls share the materials and elevation of the brush dock. */
+#sculpt-ui .project-trigger {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-align: left;
+}
+#sculpt-ui .project-trigger[aria-expanded="true"] {
+  box-shadow: var(--sculpt-control-shadow);
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 7l5-5 5 5' fill='none' stroke='%234b3324' stroke-width='2'/%3E%3C/svg%3E") right 13px center no-repeat, var(--sculpt-cream);
+}
+.project-save-error {
+  color: #913c21;
+  padding: 5px 9px;
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+  border-radius: 20px;
+  background: #fff1de;
+}
+.project-save-error:empty { display: none; }
+#project-menu, .card-menu, #sculpt-ui dialog {
+  background: var(--sculpt-cream);
+  box-shadow: var(--sculpt-panel-shadow);
+  color: var(--sculpt-ink);
+  border: none;
+  border-radius: 24px;
+  pointer-events: auto;
+  overscroll-behavior: contain;
+}
+#project-menu {
+  position: absolute;
+  z-index: 4;
+  left: max(var(--sculpt-edge), env(safe-area-inset-left));
+  padding: 9px;
+  width: min(250px, 94vw);
+  overflow: auto;
+  max-height: calc(100dvh - 105px);
+}
+#project-menu hr { margin: 6px 5px; border: 0; border-top: 1px solid var(--sculpt-line); }
+#sculpt-ui :is(#project-menu, .card-menu) button,
+#sculpt-ui .gallery-tabs button, #sculpt-ui .card-more, #sculpt-ui #background-reset {
+  background: transparent;
+  box-shadow: none;
+  border-radius: 12px;
+}
+#sculpt-ui :is(#project-menu, .card-menu) button {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 43px;
+  padding: 10px 12px;
+  text-align: left;
+  font-size: 15px;
+}
+#sculpt-ui :is(#project-menu, .card-menu) button:is(:hover, :focus-visible),
+#sculpt-ui .card-more:hover, #sculpt-ui #project-menu button:first-child { background: #cde5d3; }
+#sculpt-ui :is(#project-menu, dialog) svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+#sculpt-ui dialog {
+  margin: auto;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 44px);
+  width: 980px;
+  padding: 26px 30px 32px;
+  border-radius: 32px;
+}
+#sculpt-ui dialog::backdrop { background: #24352e52; backdrop-filter: blur(2px); }
+#sculpt-ui dialog h2 { margin: 0; font-size: 32px; line-height: 1.15; letter-spacing: -0.035em; }
+#sculpt-ui dialog p { margin: 5px 0 0; color: var(--sculpt-muted); line-height: 1.4; overflow-wrap: anywhere; }
+#sculpt-ui dialog :is(header, footer) {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: flex-end;
+}
+#project-gallery header > div { margin-right: auto; }
+#sculpt-ui dialog :is(header, footer) button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px 17px;
+  border-radius: 24px;
+  min-height: 46px;
+}
+#sculpt-ui dialog button.primary { background: var(--sculpt-mint); box-shadow: var(--sculpt-selected-shadow); }
+#sculpt-ui dialog button[data-project="close"] { font-size: 25px; padding: 0; width: 46px; }
+.gallery-tabs { display: flex; gap: 22px; border-bottom: 1px solid var(--sculpt-line); margin: 14px 0 21px; }
+#sculpt-ui .gallery-tabs button {
+  padding: 8px 3px 11px;
+  flex: none;
+  color: var(--sculpt-muted);
+  font-size: 17px;
+  border-radius: 0;
+  border-bottom: 4px solid transparent;
+}
+#sculpt-ui .gallery-tabs button[aria-pressed="true"] {
+  color: var(--sculpt-ink);
+  border-color: #537f68;
+}
+#project-cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 17px; }
+#project-cards.examples .project-card strong { margin-right: 9px; }
+@media (min-width: 851px) {
+  #project-cards.examples { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  #project-cards.examples .project-card img { aspect-ratio: 1.05; }
+  #project-cards.examples .project-card strong { font-size: 15px; }
+}
+#project-cards article { position: relative; min-width: 0; }
+#sculpt-ui .project-card {
+  width: 100%;
+  overflow: hidden;
+  display: block;
+  text-align: left;
+  padding: 0 0 14px;
+  border-radius: 19px;
+  background: #fff8ec99;
+  box-shadow: 0 5px 8px #735c4030, 0 2px 3px #735c4026, inset 0 -2px 1px #b49b7636;
+}
+#sculpt-ui .project-card:hover { outline: 2px solid #78a88e; }
+.project-card img { width: 100%; aspect-ratio: 1.38; display: block; object-fit: cover; border-radius: 18px 18px 0 0; }
+.project-card strong, .project-card span { display: block; margin: 9px 43px 0 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.project-card strong { font-size: 17px; }
+.project-card span { margin-top: 3px; font-size: 14px; font-weight: 500; color: var(--sculpt-muted); }
+#sculpt-ui .card-more { position: absolute; bottom: 21px; right: 3px; width: 42px; height: 42px; letter-spacing: 1px; }
+.card-menu { position: absolute; z-index: 1; bottom: 58px; right: 6px; width: 168px; padding: 6px; border-radius: 18px; }
+#sculpt-ui .card-menu button { min-height: 38px; padding: 7px 10px; font-size: 14px; }
+#sculpt-ui .card-menu button:last-child { color: #a13723; }
+#sculpt-ui .gallery-empty { grid-column: 1/-1; margin: 42px auto; max-width: 360px; text-align: center; font-size: 16px; }
+#sculpt-ui #project-prompt { width: 415px; }
+#sculpt-ui #project-prompt h2 { font-size: 24px; }
+#project-name {
+  font: inherit;
+  font-size: 16px;
+  width: 100%;
+  padding: 12px;
+  margin-top: 16px;
+  background: #fffaf1;
+  border: 1px solid var(--sculpt-line);
+  border-radius: 12px;
+  color: inherit;
+  user-select: text;
+  -webkit-user-select: text;
+}
+#project-prompt footer { margin-top: 22px; }
+#sculpt-ui #background-reset { flex: none; padding: 0; text-decoration: underline; font-size: 13px; }
+.background-options { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 4px 0; }
+#sculpt-ui [data-background], .custom-background {
+  display: block;
+  flex: 0 1 32px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: var(--swatch);
+  box-shadow: inset 0 1px 3px #5e402840, inset 0 0 0 1px #5c483621;
+}
+#sculpt-ui [data-background][aria-pressed="true"] { outline: 2px solid #4b3324; outline-offset: 2px; }
+.custom-background {
+  cursor: pointer;
+  background: conic-gradient(#eba494,#e9d889,#9bd9ab,#9fc7ee,#c8a9eb,#eba494);
+  position: relative;
+  overflow: hidden;
+}
+.custom-background:focus-within { outline: 2px solid #397c64; }
+.custom-background input { opacity: 0; cursor: pointer; position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; }
+@media (max-width: 850px) {
+  #project-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #sculpt-ui dialog h2 { font-size: 25px; }
+}
+@media (max-width: 720px), (any-pointer: coarse) {
+  .project-save-error { position: absolute; left: 0; top: 100%; margin-top: 5px; font-size: 11px; }
+  #sculpt-ui dialog { padding: 19px 16px 21px; max-width: calc(100vw - 22px); border-radius: 25px; }
+  #sculpt-ui dialog header { flex-wrap: wrap; gap: 8px; justify-content: flex-start; }
+  #project-gallery header > div { flex-basis: calc(100% - 60px); }
+  #sculpt-ui dialog button[data-project="close"] { order: -1; }
+  #project-gallery header > div { order: -2; }
+  #sculpt-ui dialog header button:not([data-project="close"]) { flex: 1; padding-inline: 8px; font-size: 13px; }
+  #project-cards { gap: 13px; }
+  .project-card strong { font-size: 14px; margin: 9px 31px 0 9px; }
+  .project-card span { font-size: 12px; margin-left: 9px; }
+  #sculpt-ui .card-more { right: 0; width: 34px; bottom: 18px; letter-spacing: 0; }
+  .card-menu { left: 0; right: auto; bottom: 0; }
+  #project-cards article:nth-child(even) .card-menu { left: auto; right: 0; }
+}
+@media (max-width: 370px) {
+  #project-cards { grid-template-columns: 1fr; }
+}

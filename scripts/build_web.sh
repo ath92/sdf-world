@@ -49,6 +49,8 @@ fi
 echo "==> wasm-bindgen $artefact -> web/pkg"
 rm -rf web/pkg
 wasm-bindgen --target web --out-dir web/pkg "$artefact"
+# Ship the sculpt UI and gallery assets with the versioned browser bundle.
+cp -R web/sculpt_ui.js web/projects.js web/project_store.js web/examples web/pkg/
 
 # Cache-bust the module and wasm URLs. A normal reload otherwise reuses the old
 # cached bundle after a rebuild, leaving new HTML wired to old wasm behavior.
