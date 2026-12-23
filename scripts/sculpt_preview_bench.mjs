@@ -79,6 +79,8 @@ function summarize(trace) {
   const volume = (trace.previewMode ?? new URL(url).searchParams.get('sculpt_preview')) === 'volume';
   const liveEnqueues = samples.filter(s => s.kind === 'edit-enqueue' && s.start < release[2]);
   const commits = samples.filter(s => s.kind === 'edit-enqueue' && s.accepted && s.start >= release[2]);
+  let refillFrames = 0;
+  let handoffMs = null;
   if (volume) {
     const captures = samples.filter(s => s.kind === 'sculpt-volume-begin');
     assert(captures.length === 1 && captures[0].accepted,
@@ -92,12 +94,15 @@ function summarize(trace) {
     assert(!samples.some(s => s.kind === 'sculpt-volume-preview' && s.accepted === 0),
       'Volume rejected a warp during the measured stroke');
     const afterRelease = samples.filter(s => s.kind === 'present-submit' && s.start >= commit.end);
-    const handoff = afterRelease.findIndex(s => s.revision === commit.revision);
-    assert(handoff >= 0 && !afterRelease[handoff].previewId,
-      'Volume must retire on the first frame presenting the authored commit');
+    // Older traces had no refill marker and retired at publication.
+    const handoff = afterRelease.findIndex(s => s.revision === commit.revision && !s.deformationRefill);
+    assert(handoff >= 0 && afterRelease.slice(handoff).every(s => !s.previewId),
+      'Volume must retire on the first frame with the committed fine cells');
+    refillFrames = afterRelease.slice(0, handoff).filter(s => s.revision === commit.revision).length;
+    handoffMs = round(afterRelease[handoff].end - release[1]);
     const lastWarp = samples.findLast(s => s.kind === 'sculpt-volume-preview' && s.accepted);
     assert(lastWarp?.warped && afterRelease.slice(0, handoff).every(s => s.previewId === lastWarp.previewId),
-      'Final warp must stay visible while the commit is pending');
+      'Final warp must stay visible through publication and fine refill');
   }
   const motion = samples.filter(s => s.start >= start && s.end < end);
   const of = kind => motion.filter(s => s.kind === kind);
@@ -145,7 +150,7 @@ function summarize(trace) {
     pressToFirstMs: round(changes[0] - times[0][1]),
     medianPreviewToSubmitMs: median(updateLatencies), previewToSubmitP95Ms: p95(updateLatencies),
     medianMoveToSubmitMs: median(inputLatencies), moveToSubmitP95Ms: p95(inputLatencies),
-    liveEnqueues: liveEnqueues.length, commits: commits.length,
+    liveEnqueues: liveEnqueues.length, commits: commits.length, refillFrames, handoffMs,
     captureRegions: samples.find(s => s.kind === 'sculpt-volume-begin')?.captureRegions ?? null,
     persistentMiB: round(samples.find(s => s.kind === 'sculpt-volume-begin')?.persistentBytes / 1048576),
     gpuTraceP95Ms: p95(samples.filter(s => s.kind === 'gpu-trace' && presentedFrames.has(s.frame)).map(s => s.gpuMs)),
@@ -390,7 +395,8 @@ try {
     const commit = samples.find(s => s.kind === 'edit-enqueue' && s.accepted && s.start >= window.grabRelease);
     const stream = samples.filter(s => s.kind === 'stream').at(-1);
     return commit && stream?.revision === commit.revision && !stream.pending &&
-      !stream.queuedRevisions && !stream.cameraPending && !stream.detailRemaining;
+      !stream.queuedRevisions && !stream.cameraPending && !stream.detailRemaining &&
+      samples.some(s => s.kind === 'present-submit' && s.revision === commit.revision && !s.previewId);
   })()`, 20000, 'committed fine-region refill');
   const data = await evaluate(`({
     times, longTasks, gpuDone: window.gpuDone, samples: window.__sdfPerf.snapshot(),

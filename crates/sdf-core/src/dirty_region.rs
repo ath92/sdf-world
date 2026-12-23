@@ -78,7 +78,8 @@ pub fn project_dirty_regions(
     Ok(projected)
 }
 
-fn project_box(domain: &BrickmapDomain, influence: &Aabb) -> Option<DirtyCellBox> {
+/// Project a single validated influence without building a disjoint box list.
+pub(crate) fn project_box(domain: &BrickmapDomain, influence: &Aabb) -> Option<DirtyCellBox> {
     let margin = domain.h() * PRUNE_MARGIN_H;
     let brick = domain.brick_size();
     let origin = domain.origin();

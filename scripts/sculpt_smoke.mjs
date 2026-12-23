@@ -77,6 +77,7 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
       window.__sdfPerf.snapshot().some(s => s.kind === 'stream' && s.publishedEdit) &&
       window.__sdfPerf.snapshot().filter(s => s.kind === 'stream').at(-1)?.queuedRevisions === 0 &&
       window.__sdfPerf.snapshot().filter(s => s.kind === 'stream').at(-1)?.pending === 0 &&
+      !window.__sdfPerf.snapshot().filter(s => s.kind === 'present-submit').at(-1)?.previewId &&
       window.__sdfPerf.snapshot().filter(s => s.kind === 'present-submit').at(-1)?.revision >=
       Math.max(...window.__sdfPerf.snapshot().filter(s => s.kind.endsWith('-enqueue') && s.accepted)
         .map(s => s.revision))`, 8000);
@@ -90,7 +91,7 @@ export async function sculptSmoke({ send, waitFor, state, width, height, out, ar
       const edits = samples.filter(s => s.kind === 'edit-enqueue' && s.accepted);
       assert.equal(edits.length, 1, 'a successful volume drag must enqueue one commit');
       assert(samples.some(s => s.kind === 'present-submit' && s.revision === edits[0].revision && !s.previewId),
-        'volume preview must retire when the final revision is presented');
+        'volume preview must retire once the final revision has refilled');
     }
     traces.push({ name, release, samples });
   }

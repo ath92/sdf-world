@@ -518,8 +518,8 @@ struct ActiveDeformation {
     stroke: DeformationStroke,
 }
 
-/// One captured volume can outlive its gesture until the authored revision is
-/// published. The uniform warp is independent of the session's applied warp.
+/// One captured volume can outlive its gesture through the authored revision's
+/// fine refill. The uniform warp is independent of the session's applied warp.
 #[derive(Default)]
 struct SculptVolumePreview {
     displayed_warp: Option<Warp>,
@@ -2139,6 +2139,14 @@ impl App {
                         ("frame", frame as f64),
                         ("revision", renderer.revision_number() as f64),
                         (
+                            "deformationRefill",
+                            f64::from(
+                                renderer
+                                    .stream()
+                                    .is_some_and(|s| s.deformation_refill_pending()),
+                            ),
+                        ),
+                        (
                             "previewId",
                             self.sculpt_volume.as_ref().map_or(0.0, |preview| {
                                 if preview.displayed_warp.is_none()
@@ -2382,17 +2390,23 @@ impl App {
         }
     }
 
-    /// Once the real deformation is on the published stack it replaces the
-    /// captured volume for the next render, even if an undo has already queued.
+    /// Coarse publication is enough to pick from the new scene, but showing
+    /// it inside the brush would lose detail until the fine bricks arrive.
     fn retire_sculpt_volume(&mut self) {
-        if let Some(revision) = self.sculpt_volume.as_ref().and_then(|p| p.commit_revision) {
-            if self
-                .renderer
-                .as_ref()
-                .is_some_and(|r| r.revision_number() >= revision)
-            {
-                self.clear_sculpt_volume();
-            }
+        let Some(commit) = self.sculpt_volume.as_ref().and_then(|p| p.commit_revision) else {
+            return;
+        };
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let published = renderer.revision_number();
+        if published > commit
+            || (published == commit
+                && !renderer
+                    .stream()
+                    .is_some_and(|s| s.deformation_refill_pending()))
+        {
+            self.clear_sculpt_volume();
         }
     }
 
@@ -2564,7 +2578,9 @@ impl App {
     }
 
     fn sculpt_capture_ready(&self) -> bool {
-        self.sculpt_volume.is_none()
+        self.sculpt_volume
+            .as_ref()
+            .is_none_or(|p| p.commit_revision.is_some())
             && self.session.as_ref().is_some_and(|session| {
                 self.renderer
                     .as_ref()
@@ -2629,6 +2645,11 @@ impl App {
                 0.0
             };
             let support = radius.max(travel / MAX_GRAB_FRACTION);
+            // A new gesture may reuse the atlas as soon as its source is
+            // published, even if the previous Grab is still masking L0 holes.
+            if stable {
+                self.clear_sculpt_volume();
+            }
             let accepted = stable
                 && self.actors.is_none()
                 && self.shooter.is_empty()
@@ -2805,7 +2826,7 @@ impl App {
             .renderer
             .as_mut()
             .expect("the sculpt renderer was checked")
-            .queue_revision(revision);
+            .queue_revision(revision.clone());
         self.queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
             perf.edit(
@@ -2833,6 +2854,10 @@ impl App {
         }
         if queued && volume_preview {
             if self.update_sculpt_volume_warp(warp, timestamp) {
+                self.renderer
+                    .as_mut()
+                    .expect("the sculpt renderer was checked")
+                    .retain_sculpt_volume_for_commit(revision);
                 self.sculpt_volume
                     .as_mut()
                     .expect("the volume was captured")
@@ -2848,7 +2873,6 @@ impl App {
     /// recent target; additive/subtractive gestures place sphere dabs from the
     /// live cursor, like the world brush.
     fn paint_sculpt(&mut self, frame: &input::FrameInput, now: Instant) -> bool {
-        self.retire_sculpt_volume();
         self.sculpt_events
             .extend(frame.sculpt_events.iter().copied());
         if self.session.is_none() {
