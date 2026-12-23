@@ -442,7 +442,7 @@ Sculpt publishes expensive Add and Subtract edits coarse-first. The more
 edits a brick has to revisit, the sooner this helps. The fine-cell threshold
 starts at 32,768 and falls to 4,096 after 64 edits, with a floor of 3,072
 (262,144 divided by the edit count, clamped to 3,072–32,768). This keeps
-the default 25 cm brush on Clay Sphere at full resolution. Use
+a 25 cm brush on Clay Sphere at full resolution. Use
 `perf_progressive_cells=N` to hold it fixed. When the camera is settled,
 the edit reaches the threshold and L1 also needs an update, the transaction
 publishes the fallback levels while marking the affected L0 cells unresolved.

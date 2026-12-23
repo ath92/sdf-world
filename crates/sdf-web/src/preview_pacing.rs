@@ -1,8 +1,8 @@
 //! Sculpt preview thresholds and feedback for the browser's planner and timer.
 
 /// A fine brick can revisit the authored history for occupancy, active edits
-/// and bounds. Budget one 64³ level's worth of cell/edit pairs. Keep the
-/// default 25 cm brush atomic on Clay Sphere even in a long session. Below
+/// and bounds. Budget one 64³ level's worth of cell/edit pairs. Keep a
+/// 25 cm brush atomic on Clay Sphere even in a long session. Below
 /// this floor a coarse pass and its fine refill cost more than a single bake.
 pub(crate) fn sculpt_edit_min_cells(edits: usize) -> usize {
     (64 * 64 * 64 / edits.max(1)).clamp(3_072, 32_768)
