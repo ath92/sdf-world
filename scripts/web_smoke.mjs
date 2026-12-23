@@ -414,6 +414,47 @@ if (sculpt && !await waitFor(`(() => {
   throw new Error('expected Sculpt to open with Add selected, without Start or pointer capture');
 }
 
+// A stationary view should progress from complete parent coverage to a
+// populated L0, then keep those same bricks through a centre-ray zoom.
+if (args.has('sculpt-refinement')) {
+  if (!sculpt || query.get('perf') !== '1') throw Error('Use a sculpt URL with perf=1');
+  const evaluate = async expression => {
+    const result = await send('Runtime.evaluate', { expression, returnByValue: true });
+    if (result.exceptionDetails) throw Error(result.exceptionDetails.text);
+    return result.result.value;
+  };
+  const settled = `(() => {
+    const step = __sdfPerf.snapshot().findLast(s => s.kind === 'stream');
+    return !!step && !step.cameraPending && !step.pending && step.fineBricks > 0;
+  })()`;
+  if (!await waitFor(settled, 30000)) throw Error('Fine coverage did not settle');
+  const samples = await evaluate('__sdfPerf.snapshot()');
+  const steps = samples.filter(s => s.kind === 'stream');
+  const build = samples.find(s => s.kind === 'build');
+  const first = samples.find(s => s.kind === 'present-submit');
+  const last = steps.at(-1);
+  if (!build || !first || !steps.some(s => s.cameraPending && s.atlasInUse > 0 &&
+      s.fineBricks < last.fineBricks) || last.end <= first.end || !last.regionPublications) {
+    throw Error('Expected progressive refinement after the first frame');
+  }
+  for (const deltaY of [650, -650]) {
+    const start = await evaluate('performance.now()');
+    await send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel', x: width / 2, y: height / 2, deltaX: 0, deltaY,
+    });
+    if (!await waitFor(`__sdfPerf.snapshot().some(s => s.kind === 'stream' && s.start > ${start}) && ${settled}`)) {
+      throw Error('Zoom did not settle');
+    }
+  }
+  const history = await evaluate('__sdfPerf.snapshot()');
+  if (history.some(s => s.kind === 'stream-error' || s.failed ||
+      (s.kind === 'stream' && s.start > last.end && s.fineBricks !== last.fineBricks))) {
+    throw Error('Stream error or fine residency changed during centre-ray zoom');
+  }
+  console.log(JSON.stringify({ fineBricks: last.fineBricks, firstSubmitMs: first.end - build.start,
+    refinedMs: last.end - build.start, publications: last.regionPublications }));
+}
+
 if (args.has('sculpt-symmetry')) {
   const { symmetrySmoke } = await import('./sculpt_symmetry_smoke.mjs');
   try {

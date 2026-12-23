@@ -103,7 +103,7 @@ pub(crate) struct Perf {
     clock: Performance,
     pub tick_ms: Option<i32>,
     pub edit_plan_ms: Option<f64>,
-    pub camera_plan_ms: f64,
+    pub camera_plan_ms: Option<f64>,
     probe_camera: bool,
     pub last_frame_end: Option<f64>,
 }
@@ -150,7 +150,7 @@ impl Perf {
                 .and_then(|value| value.parse().ok())
                 .filter(|value| (0..=100).contains(value)),
             edit_plan_ms: plan_budget("perf_edit_ms"),
-            camera_plan_ms: plan_budget("perf_camera_ms").unwrap_or(crate::CAMERA_PLAN_MS),
+            camera_plan_ms: plan_budget("perf_camera_ms"),
             probe_camera: query_param("perf_camera_probe").as_deref() == Some("1"),
             last_frame_end: None,
         })
@@ -346,6 +346,12 @@ impl Perf {
                 ),
                 ("pending", step.pending as f64),
                 ("atlasInUse", step.atlas_in_use as f64),
+                (
+                    "fineBricks",
+                    renderer
+                        .stream()
+                        .map_or(0.0, |s| s.resident_count(0) as f64),
+                ),
                 ("cameraPending", f64::from(step.camera_pending)),
                 ("cameraRetargets", step.stream.camera_retargets as f64),
                 (

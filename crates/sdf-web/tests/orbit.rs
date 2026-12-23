@@ -32,9 +32,7 @@ fn off_center_pick_stays_at_the_press_pixel_and_depth() {
 #[test]
 fn sculpt_zoom_keeps_the_visible_surface_in_the_finest_window() {
     use sdf_core::clipmap::{Clipmap, ClipmapConfig};
-    use sdf_core::examples::{
-        SCULPT_FOCUS_BIAS, SCULPT_RADIUS, SCULPT_SCALE, SCULPT_STREAM_BASE_EXTENT,
-    };
+    use sdf_core::examples::{SCULPT_RADIUS, SCULPT_SCALE, SCULPT_STREAM_BASE_EXTENT};
     use sdf_core::{Node, Ray};
 
     let scene = Node::sphere(SCULPT_RADIUS);
@@ -46,32 +44,25 @@ fn sculpt_zoom_keeps_the_visible_surface_in_the_finest_window() {
     };
     // Surface distances from the original study, scaled with the scene; the
     // first is the opening pose's surface distance.
-    for distance in [4.40588, 1.63, 0.67, 0.13, 0.01].map(|d| d * SCULPT_SCALE) {
+    for distance in
+        [4.40588, 1.63, 0.67, 0.13, 0.01, 8.335, 24.0, 4.40588].map(|d| d * SCULPT_SCALE)
+    {
         camera.look_from(Vec3::Z * (SCULPT_RADIUS + distance), Vec3::ZERO);
         let ray = Ray::new(camera.eye(), camera.forward());
         let (hit_depth, hit) = scene.trace_deformed(&ray).unwrap();
-        let focus = camera.sculpt_focus(config.base_extent, Some(hit_depth), false);
+        let focus = camera.sculpt_focus(Some(hit_depth));
         let stack = Clipmap::around(config, focus).unwrap();
         assert!(
             stack.level(0).unwrap().aabb().contains(hit),
             "surface outside L0 at {distance} m"
         );
-        if distance >= config.base_extent * SCULPT_FOCUS_BIAS {
-            // Keep the overview's existing focus and residency footprint.
-            assert!(focus.distance(ray.at(config.base_extent * SCULPT_FOCUS_BIAS)) < 1e-10);
-        } else {
-            assert!(focus.distance(hit) < 1e-10);
-        }
-        let experimental = camera.sculpt_focus(config.base_extent, Some(hit_depth), true);
-        assert!(experimental.distance(hit) < 1e-10);
+        assert!(focus.distance(hit) < 1e-10);
     }
 
-    // Without a center-ray hit, don't push the focus behind a close orbit target.
-    camera.look_from(Vec3::Z * (0.1 * SCULPT_SCALE), Vec3::ZERO);
-    assert!(
-        camera
-            .sculpt_focus(config.base_extent, None, false)
-            .distance(camera.target)
-            < 1e-10
-    );
+    // A missed pick should anchor the stack to the target, even far away.
+    for depth in [0.2, 48.0] {
+        let target = Vec3::new(1.0, 2.0, -3.0);
+        camera.look_from(target + Vec3::Z * depth, target);
+        assert_eq!(camera.sculpt_focus(None), target);
+    }
 }

@@ -4,7 +4,6 @@
 //! the eye direction comes from `yaw`/`pitch` and sits `distance` from `target`.
 //! WASD/QE translate the pivot so flying keeps the view direction.
 
-use sdf_core::examples::SCULPT_FOCUS_BIAS;
 use sdf_core::{Aabb, Camera, Quat, Vec3};
 
 #[derive(Clone, Copy, Debug)]
@@ -56,22 +55,11 @@ impl OrbitCamera {
         (self.target - self.eye()).normalize()
     }
 
-    /// Anchor the sculpt clipmap in front of the camera without moving its
-    /// finest window past the visible surface as the user zooms in.
-    /// Experimental fine windows stay centered on the surface at any distance.
-    pub fn sculpt_focus(
-        &self,
-        base_extent: f64,
-        surface_distance: Option<f64>,
-        surface_centered: bool,
-    ) -> Vec3 {
-        let surface_depth = surface_distance.unwrap_or(self.distance);
-        let depth = if surface_centered {
-            surface_depth
-        } else {
-            surface_depth.min(base_extent * SCULPT_FOCUS_BIAS)
-        };
-        self.eye() + self.forward() * depth
+    /// Keep the fine stack on the visible surface at every zoom. When
+    /// looking through a gap, stay at the orbit target rather than following
+    /// the eye into empty space.
+    pub fn sculpt_focus(&self, surface_distance: Option<f64>) -> Vec3 {
+        surface_distance.map_or(self.target, |depth| self.eye() + self.forward() * depth)
     }
 
     /// Camera right/up basis vectors in world space.

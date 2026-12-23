@@ -603,7 +603,8 @@ struct App {
     autopilot: f64,
     actors: Option<ActorDemo>,
     shooter: Shooter,
-    stream_budget: usize,
+    stream_budget: Option<usize>,
+    refinement_pacing: PreviewPacing,
     camera_work_pending: bool,
     turn_quality_enabled: bool,
     turn_quality_until: Option<Instant>,
@@ -800,8 +801,8 @@ impl App {
             shooter: Shooter::new(),
             stream_budget: input::query_param("stream_budget")
                 .and_then(|value| value.parse::<usize>().ok())
-                .filter(|budget| *budget > 0)
-                .unwrap_or(DEFAULT_STREAM_BUDGET),
+                .filter(|budget| *budget > 0),
+            refinement_pacing: PreviewPacing::default(),
             camera_work_pending: false,
             turn_quality_enabled: input::query_param("perf_turn_scale").as_deref() != Some("0"),
             turn_quality_until: None,
@@ -1391,7 +1392,13 @@ impl App {
             .as_ref()
             .and_then(ClipmapRenderer::stream)
             .is_some_and(|stream| stream.has_pending_work() || stream.queued_revisions() > 0);
-        if self.streaming && (moved || stream_working || self.camera_work_pending) {
+        // A stationary refill can wait for a free presentation slot. Avoid
+        // queuing bakes in front of the user's next brush capture.
+        let pause_refill = self.is_sculpt()
+            && !moved
+            && (self.live_volume_preview() || (!sculpt_busy && !self.gpu.can_present()));
+        if self.streaming && !pause_refill && (moved || stream_working || self.camera_work_pending)
+        {
             self.advance_stream(None);
         }
         self.sync_edit_failure();
@@ -1494,14 +1501,7 @@ impl App {
                 .published_revision()
                 .and_then(|revision| self.lod_focus_picker.trace(revision, ray));
             self.lod_surface_distance = hit.map(|(distance, _)| distance);
-            let base_extent = if self.scene.is_sculpt_example() {
-                SCULPT_EXAMPLE_STREAM_BASE_EXTENT
-            } else {
-                SCULPT_STREAM_BASE_EXTENT
-            };
-            let focus =
-                self.camera
-                    .sculpt_focus(base_extent, self.lod_surface_distance, experimental);
+            let focus = self.camera.sculpt_focus(self.lod_surface_distance);
             renderer.set_stream_focus(Some(focus));
             // A published edit can move the ray hit with a stationary camera.
             // Wake the stream if the new focus needs a recenter.
@@ -1533,10 +1533,33 @@ impl App {
         self.camera_work_pending = true;
     }
 
-    /// Return to the ordinary viewer timer when the drag pauses.
+    /// A captured volume previews the drag without mutating the scene.
+    /// Pause unrelated startup and camera refills until the pointer releases.
+    fn live_volume_preview(&self) -> bool {
+        self.sculpt_deformation
+            .as_ref()
+            .is_some_and(|active| active.volume_preview && !active.released)
+    }
+
+    fn refining_sculpt(&self) -> bool {
+        self.streaming
+            && self.is_sculpt()
+            && !self.sculpt_stroke
+            && (self
+                .sculpt_volume
+                .as_ref()
+                .is_some_and(|v| v.commit_revision.is_some())
+                || (self.camera_work_pending
+                    && !self.lod_hold
+                    && self.lod_last_activity.elapsed() >= Duration::from_millis(100)))
+    }
+
+    /// Compensate for planning time during a drag, commit or idle refill.
     fn next_preview_delay(&mut self, presented: bool) -> i32 {
         let pause = Duration::from_millis(100);
-        let pacing = if let Some(dabs) = &mut self.sculpt_dabs {
+        let pacing = if self.refining_sculpt() {
+            &mut self.refinement_pacing
+        } else if let Some(dabs) = &mut self.sculpt_dabs {
             if self
                 .next_spray
                 .is_none_or(|next| self.last.saturating_duration_since(next) > pause)
@@ -1784,6 +1807,13 @@ impl App {
     }
 
     fn advance_stream(&mut self, between_frames: Option<Duration>) {
+        if between_frames.is_some()
+            && self.is_sculpt()
+            && (self.live_volume_preview() || !self.gpu.can_present())
+        {
+            return;
+        }
+        let refining = self.refining_sculpt() && between_frames.is_none();
         self.sculpt_trace = None;
         let sculpt_edits = if self.is_sculpt() {
             self.total_edits()
@@ -1816,11 +1846,33 @@ impl App {
         } else {
             self.last
         };
+        let refill_ms = self
+            .refinement_pacing
+            .plan_budget_ms(callback_start.elapsed().as_secs_f64() * 1000.0);
+        if self.scene.is_sculpt() && between_frames.is_none() {
+            let camera_ms = self
+                .perf
+                .as_ref()
+                .and_then(|perf| perf.camera_plan_ms)
+                .unwrap_or(if refining { refill_ms } else { CAMERA_PLAN_MS });
+            renderer.set_camera_work_budget(Some(camera_ms));
+        }
         let plan_ms = self
             .perf
             .as_ref()
             .and_then(|perf| perf.edit_plan_ms)
             .or_else(|| {
+                // Accelerate only the captured gesture's own final revision.
+                let committing = self.sculpt_volume.as_ref().and_then(|v| v.commit_revision);
+                if refining && committing.is_some() {
+                    let stream = renderer.stream()?;
+                    let next = stream
+                        .pending_revision()
+                        .or_else(|| stream.next_queued_revision());
+                    if next.map(|r| r.number) == committing {
+                        return Some(refill_ms);
+                    }
+                }
                 // A short pick leaves time to finish a dab before submitting
                 // this frame. Keep the ordinary budget for background refill.
                 if let Some(dabs) = &self.sculpt_dabs {
@@ -1841,7 +1893,10 @@ impl App {
             .unwrap_or(EDIT_PLAN_MS);
         renderer.set_stream_plan_budget_ms(plan_ms);
         let (budget, result) = if let Some(cap) = between_frames {
-            let budget = self.stream_budget.min(DEFAULT_STREAM_BUDGET);
+            let budget = self
+                .stream_budget
+                .unwrap_or(DEFAULT_STREAM_BUDGET)
+                .min(DEFAULT_STREAM_BUDGET);
             (
                 budget,
                 renderer.stream_step_between_frames(
@@ -1853,7 +1908,13 @@ impl App {
                 ),
             )
         } else {
-            let budget = self.stream_budget;
+            // Idle refills may visit more cells, still bounded by the
+            // callback deadline. Keep the smaller cap during navigation.
+            let budget = self.stream_budget.unwrap_or(if refining {
+                4 * DEFAULT_STREAM_BUDGET
+            } else {
+                DEFAULT_STREAM_BUDGET
+            });
             (
                 budget,
                 renderer.stream_step_interactive(eye, forward, fov, budget),
@@ -1915,6 +1976,7 @@ impl App {
 
     fn can_schedule_background_stream(&self) -> bool {
         self.stream_fence.is_some()
+            && !self.live_volume_preview()
             && self.streaming
             && self
                 .renderer
@@ -3857,8 +3919,6 @@ impl App {
         } else {
             self.camera.eye()
         };
-        // Focus the sculpt clipmap toward the visible surface, capped at its
-        // depth so a close camera cannot push the finest window behind it.
         let sculpt_base_extent = if scene.is_sculpt_example() {
             SCULPT_EXAMPLE_STREAM_BASE_EXTENT
         } else {
@@ -3892,11 +3952,7 @@ impl App {
                 .node
                 .trace_deformed(&Ray::new(camera.eye(), camera.forward()));
             initial_surface_distance = hit.map(|(distance, _)| distance);
-            camera.sculpt_focus(
-                sculpt_base_extent,
-                initial_surface_distance,
-                extra_levels > 0,
-            )
+            camera.sculpt_focus(initial_surface_distance)
         });
         let (clipmap_config, focus) = match &world {
             Some(world) => (
@@ -3971,7 +4027,7 @@ impl App {
         let capacity = atlas_capacity(atlas_side);
 
         let plan_started = Instant::now();
-        let deferred_levels = if extra_levels > 0 {
+        let distance_hold = if extra_levels > 0 {
             self.lod
                 .distance_held_levels(initial_surface_distance, extra_levels) as usize
         } else {
@@ -3985,12 +4041,16 @@ impl App {
             };
             let clipmap =
                 Clipmap::around(config, focus).map_err(|error| format!("clipmap: {error}"))?;
-            match ClipmapPlan::plan_with_deferred_levels(
-                &loaded.node,
-                clipmap,
-                capacity,
-                deferred_levels,
-            ) {
+            // Start with complete parent coverage. The streaming planner
+            // fills unresolved regional cells under its normal frame budget.
+            // Only explicit distance gates should keep those cells on hold.
+            let deferred = if sculpt && streaming {
+                clipmap.region_levels()
+            } else {
+                0
+            };
+            match ClipmapPlan::plan_with_deferred_levels(&loaded.node, clipmap, capacity, deferred)
+            {
                 Ok(plan) => break plan,
                 Err(_) if levels > 1 && extra_levels == 0 => levels -= 1,
                 Err(error) => return Err(format!("clipmap plan: {error}")),
@@ -4092,11 +4152,12 @@ impl App {
         renderer.set_camera_work_budget(Some(
             self.perf
                 .as_ref()
-                .map_or(CAMERA_PLAN_MS, |perf| perf.camera_plan_ms),
+                .and_then(|perf| perf.camera_plan_ms)
+                .unwrap_or(CAMERA_PLAN_MS),
         ));
-        renderer.set_skip_finest_levels(deferred_levels as u32);
+        renderer.set_skip_finest_levels(distance_hold as u32);
         if let Some(stream) = renderer.stream_mut() {
-            stream.set_distance_held_levels(deferred_levels);
+            stream.set_distance_held_levels(distance_hold);
             stream.set_prefer_small_regional_recenters(stream.clipmap().region_levels() > 1);
             stream.set_prioritize_edit_regions(
                 input::query_param("perf_brush_region_priority").as_deref() != Some("0"),
@@ -4193,7 +4254,8 @@ impl App {
         self.built = true;
         self.scene_field = Some(loaded.node);
         self.streaming = streaming;
-        self.camera_work_pending = extra_levels > 0;
+        self.camera_work_pending = sculpt && streaming;
+        self.refinement_pacing = PreviewPacing::default();
         self.edit_worker = None;
         if let Some(worker_url) = self.edit_worker_url.as_deref().filter(|_| streaming) {
             let edit_workers = input::query_param("perf_edit_workers")
@@ -4320,7 +4382,7 @@ impl App {
         }
         self.lod_focus_picker = SculptPicker::default();
         self.lod_hold = false;
-        self.lod_distance_hold = deferred_levels as u32;
+        self.lod_distance_hold = distance_hold as u32;
         self.update_idle_lod(Instant::now(), true);
         if let Some(demo) = &mut self.actors {
             demo.reset(Instant::now());

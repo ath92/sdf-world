@@ -21,6 +21,7 @@ const { values: args } = parseArgs({
   options: {
     ...Object.fromEntries(flags.map(name => [name, { type: 'string' }])),
     'gpu-done': { type: 'boolean' },
+    'wait-for-refinement': { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
   },
 });
@@ -37,6 +38,7 @@ if (args.help) {
   --move-ms N        Target time between moves (17 ms)
   --press-ms N       Pause between press and movement (100 ms)
   --gpu-done         Also measure GPU queue completion callbacks (adds overhead)
+  --wait-for-refinement  Start after the initial fine windows finish streaming
   --prior N          Alternating 10 px Grabs before measurement (0)
   --symmetry AXES    Enabled reflection axes, e.g. X or XYZ (off)
   --out PATH         Save raw perf trace
@@ -194,7 +196,7 @@ const symmetry = (args.symmetry ?? '').toUpperCase();
 assert(/^[XYZ]*$/.test(symmetry) && new Set(symmetry).size === symmetry.length, 'Invalid symmetry axes');
 const url = new URL(args.url ?? 'http://127.0.0.1:8080/');
 url.searchParams.set('perf', '1');
-if (args.scene || !url.searchParams.has('scene')) {
+if (args.scene || (!url.searchParams.has('scene') && !url.searchParams.has('model'))) {
   url.searchParams.set('scene', args.scene ?? 'example:sculpt_snow_cone');
 }
 
@@ -307,6 +309,12 @@ try {
   await waitFor('!document.getElementById("sculpt-ui").hidden && window.__sdfFrames > 2',
     30000, 'sculpt workspace');
   await sleep(900);
+  if (args['wait-for-refinement']) {
+    await waitFor(`(() => {
+      const step = __sdfPerf.snapshot().findLast(s => s.kind === 'stream');
+      return !step?.cameraPending && !step?.pending && !step?.queuedRevisions;
+    })()`, 30000, 'initial fine-region refill');
+  }
   await evaluate('document.getElementById("sculpt-grab").click()');
   if (symmetry) {
     await evaluate(`(() => {

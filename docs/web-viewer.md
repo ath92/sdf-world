@@ -109,17 +109,74 @@ panel at the top right. Portrait viewports fill the screen with a portrait
 projection at the selected render height. Rotating the screen keeps the camera,
 edits, and undo history.
 
-## Sculpt LOD experiments
+## Sculpt detail and progressive loading
+
+The streaming sculpt editor centers its fine windows on the first surface
+under the middle of the viewport. If that ray misses, it uses the orbit
+target. Zooming along the same ray keeps the fine bricks over that surface.
+Panning or orbiting to a different area can still replace them.
+
+Opening a sculpture first builds the complete coarser levels. The renderer
+samples those levels wherever finer cells are unresolved, including during
+the first frame. The regional planner fills the fine windows in batches,
+even with the camera still. A live GPU Grab pauses stationary background
+refinement. Releasing it queues the edit and resumes refinement against the
+published sculpture. The atlas size and number of levels are unchanged.
+
+Run this regression check on a served build with a separate Chrome profile.
+It checks for a coarse first frame, fine-region publication, and stable L0
+residency on a zoom in and out. The timings are CPU submissions measured
+from the start of the scene build.
+
+```sh
+node scripts/web_smoke.mjs --port 9222 --sculpt-refinement \
+  --url 'http://127.0.0.1:8080/?model=microphone&perf=1' \
+  --width 1280 --height 720 --out /tmp/microphone.png
+```
+
+### Surface focus measurements
+
+Two headless Chrome WebGPU runs per build at 1280 × 720 compared the previous
+forward offset with surface focus and progressive startup. Each Grab used
+90 moves, a size setting of 40 and a pull of 75% of the projected brush
+radius. The cottage scales the effective radius by eight. Times below are
+means of two runs and end at CPU submission, before display. The first
+committed frame may still use the captured preview. Handoff is the first
+frame that can replace it with refined geometry under the brush.
+
+| Scene | Distinct previews/s, before → after | Release to commit, ms | Release to handoff, ms |
+| --- | ---: | ---: | ---: |
+| Clay Sphere | 55.3 → 56.3 | 45 → 35 | 82 → 46 |
+| Microphone | 42.7 → 41.8 | 64 → 109 | 64 → 212 |
+| Snow Cone Cottage | 55.7 → 55.4 | 1,157 → 509 | 1,607 → 2,381 |
+
+The microphone opened with 5,039 parent bricks. One startup check measured
+476 ms to first submission and 2,426 ms to full refinement. All 15,276
+fine bricks stayed resident on zoom in and out. Waiting for full refinement
+before the Grab gave 41.3 previews/s and a 118 ms commit, so the extra
+commit time persists once startup finishes.
+
+On clay, two sequences of 48 additions followed by eight Grabs each gave
+a median release time of 38.5 → 45.5 ms and p95 of 57.2 → 52.9 ms. Two
+80-edit runs alternating groups of Add and Subtract gave median submission
+times of 35.8 → 40.0 ms for Add and 35.6 → 40.2 ms for Subtract.
+
+```sh
+node scripts/sculpt_preview_bench.mjs --port 9222 \
+  --url 'http://127.0.0.1:8080/?model=microphone' --size 40 --moves 90 --pull-percent 75
+# Repeat with --wait-for-refinement to separate startup from the drag.
+node scripts/sculpt_addition_bench.mjs --port 9222 --url http://127.0.0.1:8080/ \
+  --modes grab,history --adds 48 --grabs 8 --history-edits 80
+```
+
+### Optional LOD controls
 
 Open the sculpt viewer with `?lod_controls=1` to expose **LOD streaming**
 under **More settings (⋯)** and compare geometry detail on an existing sculpture.
 **Baseline detail** adds a finer level (half the original level-0 sample spacing). **Extra finest level** adds another level
 with half the resulting spacing, either always enabled or only while idle.
-The smaller fine windows follow the centre of the visible surface; outer
-windows retain the original coverage. The original LOD uses its ordinary
-forward focus offset at overview distances and caps the offset at the visible
-surface during close zooms, keeping the finest window over the surface. The
-finest sample spacing applies within its window. Use **Show LOD colors** (or `?debug=level`)
+Outer windows retain the original coverage. The finest sample spacing applies
+within its window. Use **Show LOD colors** (or `?debug=level`)
 to inspect actual coverage across the sculpture.
 
 Click **Apply LOD settings**. Changes to the stack rebuild the atlas from the
@@ -166,7 +223,7 @@ Useful for sharing a view and for captures:
 &lod_extra_distance=0     extra level load distance in metres (0 = unlimited)
 &lod_idle_ms=150|400|1000   interaction cooldown for idle detail (default 400)
 &autopilot=8       fly forward at N m/s (demo/profiling)
-&stream_budget=512 camera planner work units per streaming step
+&stream_budget=512 override camera work units per step (normally 512, up to 2048 during sculpt refinement)
 &perf_edit_cells=N override dirty cells one interactive edit may plan per step (default: 8192)
 &perf=1            record browser performance samples and User Timing spans
 &perf_pacing=0     disable the default between-frame stream step for comparison
@@ -487,9 +544,10 @@ by up to 1 ms per callback. The frame timer aims for a 60 Hz cadence by
 subtracting callback time from the target period and waiting 8–16 ms.
 When the GPU queue fills, the viewer skips enqueueing another preview and
 backs off. It shortens the delay gradually after successful presentations.
-The ordinary 16 ms delay resumes on release or after a pause of 100 ms
-since the last preview or the next scheduled dab. Other edits retain the
-2 ms slice.
+The timer also adapts while a captured Grab commits and its fine cells refill,
+and while an idle sculpture refines after 100 ms without input. The captured
+commit gets the same 2–8 ms planning allowance. Unrelated edits retain the
+2 ms slice. The ordinary 16 ms delay resumes when this work settles.
 
 Use `perf_hold_l0_until_release=0` to allow refill during a drag. Combine it
 with `perf_progressive=0` for atomic publication. The two threshold overrides
@@ -804,8 +862,9 @@ console.table(samples.filter(s => s.kind === 'stream' && (s.pending || s.publish
   classifier is active. The default browser path uses CPU planning.
 - A pure foreground edit may plan more cells in one step than camera streaming:
   `perf_edit_cells` (default 8192) caps its dirty cells, while the edit
-  deadline still limits CPU time. Camera work and the between-frame extra step
-  keep `stream_budget` (default 512). Lower `perf_edit_cells` to compare with
+  deadline still limits CPU time. Navigation and between-frame steps normally
+  get 512 work units. Stationary sculpt refinement can use up to 2048 units
+  and a 2–8 ms adaptive deadline. Lower `perf_edit_cells` to compare with
   the old, more gradually published edit pacing.
 - `cursor-pick` measures the brush ring and `pick` measures a dab. For both,
   `traceMs` is the CPU pick time, `hit` reports a surface hit, and `reused`
@@ -824,9 +883,9 @@ console.table(samples.filter(s => s.kind === 'stream' && (s.pending || s.publish
 With `perf=1`, explicit `perf_tick_ms` and `perf_edit_ms` values independently
 pin the timer and planning slice, including during Grab. Use
 `perf_tick_ms=16&perf_edit_ms=2` to disable both adaptations.
-Other controls include `perf_camera_ms` (default 4),
-`perf_edit_cells` (default 8192), or `stream_budget` (default 512, camera
-work). Keep scene, pose and output resolution fixed.
+Other controls include `perf_camera_ms` (normally 4 during navigation),
+`perf_edit_cells` (default 8192), or `stream_budget` (camera work limit).
+Keep scene, pose and output resolution fixed.
 The edit and camera deadlines are cooperative and can be exceeded by work
 that runs between deadline checks. For headless capture, pass `--perf-out
 /tmp/sdf-perf.json` to the smoke script and add `perf=1` to its URL.
