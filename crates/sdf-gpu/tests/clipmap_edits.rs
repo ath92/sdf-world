@@ -1445,14 +1445,29 @@ fn gpu_incremental_bake_preserves_surface_materials_and_history() {
                     let a = full.read_frame().unwrap();
                     let b = cached.read_frame().unwrap();
                     if a.gbuffer != b.gbuffer {
-                        let x=&a.gbuffer;
-                        let y=&b.gbuffer;
-                        eprintln!("hits changed {} depths changed {} normals changed {} pixels changed {} max diff {}",
-                        x.hit.iter().zip(&y.hit).filter(|(a,b)|a!=b).count(),
-                        x.depth.iter().zip(&y.depth).filter(|(a,b)|a!=b).count(),
-                        x.normal.iter().zip(&y.normal).filter(|(a,b)|a!=b).count(),
-                        a.image.pixels.iter().zip(&b.image.pixels).filter(|(a,b)|a!=b).count(),
-                        x.depth.iter().zip(&y.depth).map(|(a,b)|(a-b).abs()).fold(0.0f32,f32::max));
+                        let x = &a.gbuffer;
+                        let y = &b.gbuffer;
+                        eprintln!(
+                            "hits changed {} depths changed {} normals changed {} pixels changed {} max diff {}",
+                            x.hit.iter().zip(&y.hit).filter(|(a, b)| a != b).count(),
+                            x.depth.iter().zip(&y.depth).filter(|(a, b)| a != b).count(),
+                            x.normal
+                                .iter()
+                                .zip(&y.normal)
+                                .filter(|(a, b)| a != b)
+                                .count(),
+                            a.image
+                                .pixels
+                                .iter()
+                                .zip(&b.image.pixels)
+                                .filter(|(a, b)| a != b)
+                                .count(),
+                            x.depth
+                                .iter()
+                                .zip(&y.depth)
+                                .map(|(a, b)| (a - b).abs())
+                                .fold(0.0f32, f32::max)
+                        );
                     }
                     assert!(
                         a.gbuffer == b.gbuffer,

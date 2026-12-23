@@ -1238,9 +1238,7 @@ impl App {
                 match (mode, frame.walking) {
                     (input::DragMode::Orbit, _) if stroke_owns_pointer => {}
                     (input::DragMode::Orbit, true) => self.camera.look(dx, dy),
-                    (input::DragMode::Orbit, false) => {
-                        self.camera.orbit(dx, dy, self.orbit_pivot)
-                    }
+                    (input::DragMode::Orbit, false) => self.camera.orbit(dx, dy, self.orbit_pivot),
                     (input::DragMode::Pan, false) => {
                         self.camera.pan(dx, dy, frame.viewport_height.max(1.0));
                     }

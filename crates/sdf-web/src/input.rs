@@ -230,9 +230,9 @@ impl Input {
                         let press = self.sculpt_events.iter().rposition(|event| {
                             matches!(event, SculptEvent::Press(_) | SculptEvent::Release(..))
                         });
-                        if let Some(index) = press
-                            .filter(|&index| matches!(self.sculpt_events[index], SculptEvent::Press(_)))
-                        {
+                        if let Some(index) = press.filter(|&index| {
+                            matches!(self.sculpt_events[index], SculptEvent::Press(_))
+                        }) {
                             self.sculpt_events.truncate(index);
                             self.drag = None;
                         } else {
@@ -250,7 +250,10 @@ impl Input {
                 if self.sculpt_mode {
                     if let Some(PointerGesture::Pinch { second }) = &self.gesture {
                         // A third finger turns orbit/pinch into a pan gesture.
-                        let second = TouchContact { id: second.id, position: second.position };
+                        let second = TouchContact {
+                            id: second.id,
+                            position: second.position,
+                        };
                         self.gesture = Some(PointerGesture::Pan3 {
                             second,
                             third: TouchContact { id, position },
@@ -984,7 +987,11 @@ pub fn install(
                         .and_then(|target| target.dyn_into::<Element>().ok())
                         .is_some_and(|element| {
                             let id = element.id();
-                            id.contains("-symmetry-offset-") || matches!(id.as_str(), "sculpt-lod-bias-distance" | "sculpt-lod-extra-distance")
+                            id.contains("-symmetry-offset-")
+                                || matches!(
+                                    id.as_str(),
+                                    "sculpt-lod-bias-distance" | "sculpt-lod-extra-distance"
+                                )
                         })
                     {
                         return;

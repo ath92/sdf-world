@@ -29,8 +29,7 @@ use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_cap
 use sdf_core::clipmap_stream::{ClipmapStream, PlanBudget, PlanTimings, StreamView};
 use sdf_core::edit::EditOp;
 use sdf_core::examples::{
-    SCULPT_FOCUS_BIAS, SCULPT_RADIUS, SCULPT_SCALE, SCULPT_STREAM_BASE_EXTENT,
-    SCULPT_STREAM_LEVELS,
+    SCULPT_FOCUS_BIAS, SCULPT_RADIUS, SCULPT_SCALE, SCULPT_STREAM_BASE_EXTENT, SCULPT_STREAM_LEVELS,
 };
 use sdf_core::platform::{Clock, Instant, Platform};
 use sdf_core::revision::{EditSession, RevisionRef};

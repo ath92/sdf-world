@@ -6153,16 +6153,7 @@ impl ClipmapRenderer {
             let fade = f64::from(u8::from(self.lod_fade.is_some()));
             let mut constants = vec![("ENABLE_LOD_FADE", fade)];
             constants.extend(self.pinned_constants());
-            Self::create_trace_pipeline(
-                &self.device,
-                &self.trace_layout,
-                "sdf-clipmap-trace",
-                self.atlas_side,
-                self.macro_occupancy,
-                self.hit_material_sampling,
-                &constants,
-                None,
-            )
+            self.create_trace_pipeline("sdf-clipmap-trace", &constants, None)
         })
     }
 
@@ -6290,16 +6281,7 @@ impl ClipmapRenderer {
                 constants.push(("ENABLE_SPHERE_ACTORS", 1.0));
             }
             constants.extend(self.pinned_constants());
-            Self::create_trace_pipeline(
-                &self.device,
-                &self.trace_layout,
-                "sdf-clipmap-present",
-                self.atlas_side,
-                self.macro_occupancy,
-                self.hit_material_sampling,
-                &constants,
-                None,
-            )
+            self.create_trace_pipeline("sdf-clipmap-present", &constants, None)
         });
         self.render_inner(camera, settings, debug, pipeline, options)
     }
@@ -6338,16 +6320,7 @@ impl ClipmapRenderer {
     ) -> Result<ClipmapTraceWork, String> {
         let mut constants = vec![("COUNT_TRACE_WORK", 1.0)];
         constants.extend(self.pinned_constants());
-        let pipeline = Self::create_trace_pipeline(
-            &self.device,
-            &self.trace_layout,
-            "sdf-clipmap-trace-work",
-            self.atlas_side,
-            self.macro_occupancy,
-            self.hit_material_sampling,
-            &constants,
-            None,
-        );
+        let pipeline = self.create_trace_pipeline("sdf-clipmap-trace-work", &constants, None);
         self.render_inner(
             camera,
             settings,
@@ -6380,61 +6353,57 @@ impl ClipmapRenderer {
             ("ENABLE_LOD_FADE", fade),
         ];
         constants.extend(self.pinned_constants());
-        Self::create_trace_pipeline(
-            &self.device,
-            &self.trace_layout,
+        self.create_trace_pipeline(
             "sdf-sculpt-preview-trace",
-            self.atlas_side,
-            self.macro_occupancy,
-            self.hit_material_sampling,
             &constants,
             Some(&volume.trace_layout),
         )
     }
 
     fn create_trace_pipeline(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
+        &self,
         label: &str,
-        atlas_side: u32,
-        macro_occupancy: bool,
-        hit_material_sampling: bool,
         constants: &[(&str, f64)],
         sculpt_layout: Option<&wgpu::BindGroupLayout>,
     ) -> wgpu::ComputePipeline {
         let mut constants = constants.to_vec();
-        let bricks = atlas_side / 8;
+        let bricks = self.atlas_side / 8;
         if bricks.is_power_of_two()
             && std::env::var("SDF_TRACE_SPECIALIZE_ATLAS").as_deref() != Ok("0")
         {
             constants.push(("ATLAS_BRICK_SHIFT", f64::from(bricks.trailing_zeros())));
         }
-        if macro_occupancy {
+        if self.macro_occupancy {
             constants.push(("MACRO_OCCUPANCY", 1.0));
         }
-        let source = trace_shader_source(hit_material_sampling, sculpt_layout.is_some());
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let mut layouts = vec![layout];
+        let source = trace_shader_source(self.hit_material_sampling, sculpt_layout.is_some());
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let mut layouts = vec![&self.trace_layout];
         layouts.extend(sculpt_layout);
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(label),
-            bind_group_layouts: &layouts,
-            push_constant_ranges: &[],
-        });
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &constants,
-                ..Default::default()
-            },
-            cache: None,
-        })
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &layouts,
+                push_constant_ranges: &[],
+            });
+        self.device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    ..Default::default()
+                },
+                cache: None,
+            })
     }
 
     fn render_inner(

@@ -32,7 +32,10 @@ fn normal_points_outward_on_a_sphere() {
         (Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.0, -1.0)),
     ] {
         let normal = surface_normal(&base, point);
-        assert!((normal.length() - 1.0).abs() < 1e-9, "unit normal: {normal:?}");
+        assert!(
+            (normal.length() - 1.0).abs() < 1e-9,
+            "unit normal: {normal:?}"
+        );
         assert!(
             normal.distance(expected) < 1e-6,
             "normal at {point:?}: {normal:?} vs {expected:?}"
@@ -91,9 +94,15 @@ fn cut_at_half_strength_dents_a_half_radius_deep() {
     let field = folded(&base, EditOp::Subtract, centre, radius);
     // The dent bottoms out at strength * radius below the original surface.
     let bottom = point - normal * (strength * radius);
-    assert!(field(bottom).abs() < 1e-9, "dent bottom must lie on the surface");
+    assert!(
+        field(bottom).abs() < 1e-9,
+        "dent bottom must lie on the surface"
+    );
     assert!(field(bottom + normal * 0.01) > 0.0, "the cap is removed");
-    assert!(field(bottom - normal * 0.01) < 0.0, "below the dent stays solid");
+    assert!(
+        field(bottom - normal * 0.01) < 0.0,
+        "below the dent stays solid"
+    );
 }
 
 #[test]
