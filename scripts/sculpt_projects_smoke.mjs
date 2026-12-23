@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 
-export async function projectsSmoke({ send, waitFor, width, height, out, args, exceptions, consoleLines }) {
+export async function projectsSmoke({ send, socket, waitFor, width, height, out, args, exceptions, consoleLines }) {
   const evaluate = async expression => {
     const { result, exceptionDetails } = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
@@ -32,7 +32,7 @@ export async function projectsSmoke({ send, waitFor, width, height, out, args, e
   await click('#project-menu [data-project="gallery"]');
   await wait('document.querySelector("#project-gallery").open');
   await click('[data-project="examples"]');
-  await pause(350);
+  await wait('document.querySelectorAll(".examples img").length === 4 && [...document.querySelectorAll(".examples img")].every(i => i.naturalWidth > 0)');
   await capture('-examples.png');
   const squareCorners = `Array.from(document.querySelectorAll(".project-card img")).every(img => {
     const s = getComputedStyle(img);
@@ -146,10 +146,31 @@ export async function projectsSmoke({ send, waitFor, width, height, out, args, e
     } })).data;
   };
   const rendered = await centerPatch();
+  // Simulate Pages retiring a cached release while a saved project reopens.
+  const stale = args.has('stale-release');
+  let manifests = 0;
+  const intercept = event => {
+    const { method, params } = JSON.parse(event.data);
+    if (method !== 'Fetch.requestPaused') return;
+    const { requestId } = params;
+    if (++manifests === 1) send('Fetch.fulfillRequest', { requestId, responseCode: 404 });
+    else send('Fetch.continueRequest', { requestId });
+  };
+  if (stale) {
+    socket.addEventListener('message', intercept);
+    await send('Fetch.enable', { patterns: [{ urlPattern: '*/pkg/build.json' }] });
+  }
   await send('Page.reload', { ignoreCache: true });
   await pause(400);
   await wait(opened + ' && document.querySelector(".project-trigger").textContent === "Mirror study"');
   assert.equal(await evaluate(id), original);
+  if (stale) {
+    await send('Fetch.disable');
+    socket.removeEventListener('message', intercept);
+    assert.equal(manifests, 2, 'expected a single retry after the missing manifest');
+    assert.equal(await evaluate('new URL(location.href).searchParams.has("_sdf_refresh")'), false);
+  }
+  assert.equal(await evaluate('document.querySelector("#js-error-log")?.textContent ?? ""'), '');
   const reopened = await centerPatch();
   if (rendered !== reopened) {
     writeFileSync(out + '.before.png', Buffer.from(rendered, 'base64'));

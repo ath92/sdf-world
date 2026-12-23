@@ -1272,6 +1272,9 @@ node scripts/web_smoke.mjs --out /tmp/sdf-sculpt.png
 Use a separate test profile for the project smoke test. It creates local
 projects, checks the rendered surface after reload, verifies a file round trip
 and rejects a truncated import. Add `--touch` for the compact controls.
+On a versioned Pages deployment, add `--stale-release` to simulate a missing
+build manifest during reload. The test checks that the app retries once and
+reopens the same saved sculpture without leaving an error on screen.
 
 ```bash
 node scripts/web_smoke.mjs --sculpt-projects --out /tmp/sdf-projects.png

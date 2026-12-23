@@ -1,4 +1,5 @@
 import { BrowserProjects, packModel, unpackModel, projectFile, readProject } from './project_store.js';
+import exampleThumbnails from './example_thumbnails.js';
 
 const examples = {
   sculpt: 'Clay Sphere',
@@ -255,7 +256,7 @@ export function installProjects(workspace, store = new BrowserProjects()) {
         image.src = URL.createObjectURL(item.thumbnail);
         urls.push(image.src);
       } else {
-        image.src = new URL('./examples/' + item.scene + '.webp', import.meta.url).href;
+        image.src = exampleThumbnails[item.scene];
       }
       const name = document.createElement('strong');
       name.textContent = item.name;

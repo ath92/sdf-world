@@ -383,7 +383,7 @@ if (sculpt && !await waitFor(`(() => {
 if (args.has('sculpt-projects') || args.has('example-thumbnail')) {
   const { projectsSmoke } = await import('./sculpt_projects_smoke.mjs');
   try {
-    await projectsSmoke({ send, waitFor, width, height, out, args, exceptions, consoleLines });
+    await projectsSmoke({ send, socket, waitFor, width, height, out, args, exceptions, consoleLines });
   } finally {
     await send('Page.close');
     socket.close();

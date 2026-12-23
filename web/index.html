@@ -609,14 +609,15 @@
           show(args.map(describe).join(' '));
         };
         window.addEventListener('error', (event) => {
-          show(`Error: ${event.message || 'resource failed to load'}${event.filename ? ` (${event.filename}:${event.lineno})` : ''}`);
+          const resource = event.target?.src || event.target?.href;
+          const reason = event.message || (resource ? `Could not load ${resource}` : 'Unknown error');
+          show(`Error: ${reason}${event.filename ? ` (${event.filename}:${event.lineno})` : ''}`);
         }, true);
         window.addEventListener('unhandledrejection', (event) => {
           show(`Unhandled rejection: ${describe(event.reason)}`);
         });
       })();
     </script>
-    <script type="module" src="./pkg/sculpt_ui.js?v=4"></script>
     <script type="module">
       const overlay = document.getElementById('overlay');
       const overlayText = document.getElementById('overlay-text');
@@ -627,7 +628,21 @@
         overlayText.textContent = String(error && error.message ? error.message : error);
       };
 
+      // Pages replaces the versioned directory on every deploy. A cached
+      // index can outlive that directory. Retry only during asset loading,
+      // before the viewer accepts input, and never loop on a broken build.
+      const page = new URL(location.href);
+      const retried = page.searchParams.has('_sdf_refresh');
+      if (retried) {
+        page.searchParams.delete('_sdf_refresh');
+        history.replaceState(history.state, '', page);
+      }
+      let loadingAssets = true;
       try {
+        // A failed same-origin stylesheet can still have an empty CSSStyleSheet.
+        for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
+          if (!link.sheet?.cssRules.length) throw new Error(`Could not load ${link.href}`);
+        }
         // Resolve asset URLs against document.baseURI explicitly. The Pages
         // deploy points <base href> at a versioned release directory, but
         // WebKit (iOS Safari) resolves module imports against the document URL
@@ -640,19 +655,26 @@
         // cached old wasm/js pair after rebuilding.
         const build = await fetch(asset('./pkg/build.json'), { cache: 'no-store' });
         if (!build.ok) {
-          throw new Error('browser bundle is missing pkg/build.json; run scripts/build_web.sh');
+          throw new Error(`Could not load ${build.url} (HTTP ${build.status})`);
         }
         const { version } = await build.json();
         const stamp = encodeURIComponent(version);
-        const { default: init, start } = await import(asset(`./pkg/sdf_web.js?v=${stamp}`));
+        const [{ default: init, start }, { installProjects }] = await Promise.all([
+          import(asset(`./pkg/sdf_web.js?v=${stamp}`)),
+          import(asset(`./pkg/projects.js?v=${stamp}`)),
+          import(asset('./pkg/sculpt_ui.js?v=4')),
+        ]);
         await init({ module_or_path: asset(`./pkg/sdf_web_bg.wasm?v=${stamp}`) });
+        loadingAssets = false;
         const workspace = await start(asset(`./edit_worker.js?v=${stamp}`));
-        if (workspace) {
-          const { installProjects } = await import(asset(`./pkg/projects.js?v=${stamp}`));
-          installProjects(workspace);
-        }
+        if (workspace) installProjects(workspace);
       } catch (error) {
-        fail(error);
+        if (loadingAssets && !retried && document.querySelector('base[href]')) {
+          page.searchParams.set('_sdf_refresh', Date.now());
+          location.replace(page);
+        } else {
+          fail(error);
+        }
       }
     </script>
   </body>

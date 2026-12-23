@@ -49,8 +49,20 @@ fi
 echo "==> wasm-bindgen $artefact -> web/pkg"
 rm -rf web/pkg
 wasm-bindgen --target web --out-dir web/pkg "$artefact"
-# Ship the sculpt UI and gallery assets with the versioned browser bundle.
-cp -R web/sculpt_ui.js web/projects.js web/project_store.js web/examples web/pkg/
+cp web/sculpt_ui.js web/projects.js web/project_store.js web/pkg/
+# Keep the four small previews in the loaded module graph. An open tab can
+# still show Examples after Pages removes its release directory.
+python3 - <<'PY'
+import base64, json, pathlib
+
+images = {
+    p.stem: "data:image/webp;base64," + base64.b64encode(p.read_bytes()).decode()
+    for p in sorted(pathlib.Path("web/examples").glob("*.webp"))
+}
+pathlib.Path("web/pkg/example_thumbnails.js").write_text(
+    "export default " + json.dumps(images) + ";\n"
+)
+PY
 
 # Cache-bust the module and wasm URLs. A normal reload otherwise reuses the old
 # cached bundle after a rebuild, leaving new HTML wired to old wasm behavior.
