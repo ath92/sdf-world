@@ -136,6 +136,55 @@ pub(crate) fn pack(field: &DeformField, consts: &mut Vec<f32>) -> Result<u32, St
     Ok(((address / 4) as u32) << 8)
 }
 
+/// Validate the worker's standalone field arena before a shader can follow
+/// its offsets. The sparse table uses dense, one-based brick indices.
+pub(crate) fn record_addresses(words: &[f32]) -> Option<Vec<u32>> {
+    let mut fields = Vec::new();
+    let mut end = 0usize;
+    while end < words.len() {
+        let start = end.max(1).next_multiple_of(4);
+        let header = words.get(start..start + HEADER_WORDS)?;
+        let recent = header[0] as usize;
+        let capacity = header[1] as usize;
+        if recent > 10
+            || header[0] != recent as f32
+            || capacity > words.len() / 4
+            || header[1] != capacity as f32
+            || (capacity != 0 && !capacity.is_power_of_two())
+            || !header[8].is_finite()
+            || header[8] <= 0.
+        {
+            return None;
+        }
+        let table = start + HEADER_WORDS + recent * WARP_WORDS;
+        for warp in words
+            .get(start + HEADER_WORDS..table)?
+            .chunks_exact(WARP_WORDS)
+        {
+            if !warp[11].is_finite() || !(0.0..=7.0).contains(&warp[11]) || warp[3] == 0. {
+                return None;
+            }
+        }
+        let data = table + capacity * 4;
+        let mut count = 0;
+        let mut max_index = 0;
+        for entry in words.get(table..data)?.chunks_exact(4) {
+            let index = entry[3] as usize;
+            if entry[3] != index as f32 {
+                return None;
+            }
+            count += usize::from(index != 0);
+            max_index = max_index.max(index);
+        }
+        if max_index != count || count > (words.len() - data) / BRICK_WORDS {
+            return None;
+        }
+        end = data + count * BRICK_WORDS;
+        fields.push((start / 4) as u32);
+    }
+    Some(fields)
+}
+
 /// CPU interpreter for verifying the packed data independently of field.map().
 #[allow(dead_code)]
 pub(crate) fn map(consts: &[f32], registers: u32, point: Vec3) -> Vec3 {

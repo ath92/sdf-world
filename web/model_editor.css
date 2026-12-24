@@ -34,6 +34,7 @@
 .part-guide [data-handle] { pointer-events:visiblePainted; cursor:grab; touch-action:none; }
 .part-guide [data-handle]:hover { stroke:#f2690a; fill:#ffdda0; }
 .part-guide text { font:bold 12px var(--sans); text-anchor:middle; stroke:none; fill:#592f15; }
+.part-linked { fill:#fff6e6; stroke:var(--orange); stroke-width:2; opacity:.58; pointer-events:none; }
 .part-halo { fill:none; stroke:#ff922b; stroke-dasharray:5 5; stroke-width:2; }
 #model-editor .me-chat { inset-inline:0; margin-inline:auto; bottom:calc(var(--sculpt-bottom) + var(--sculpt-dock-height) + 12px); width:min(358px, 100vw - 2 * var(--edge)); border-radius:27px; padding:7px; z-index:2; }
 #sculpt-ui[data-modeling] .me-chat { bottom:var(--sculpt-bottom); }

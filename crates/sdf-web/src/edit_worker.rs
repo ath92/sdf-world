@@ -74,6 +74,7 @@ pub struct BrowserEditWorker {
     field_lattices: Vec<HashSet<u64>>,
     generated_base_len: usize,
     launched: Instant,
+    overdue_since: Option<Instant>,
     warmup_start: Option<f64>,
     all_ready: bool,
     pending: Option<PendingPlan>,
@@ -163,6 +164,7 @@ impl BrowserEditWorker {
             field_lattices: vec![HashSet::new(); worker_count],
             generated_base_len,
             launched: Instant::now(),
+            overdue_since: None,
             warmup_start: perf.map(Perf::now),
             all_ready: false,
             pending: None,
@@ -187,6 +189,7 @@ impl BrowserEditWorker {
         self.generated_base_len = count;
         self.all_ready = false;
         self.launched = Instant::now();
+        self.overdue_since = None;
         self.warmup_start = perf.map(Perf::now);
         true
     }
@@ -208,7 +211,16 @@ impl BrowserEditWorker {
         if !self.all_ready {
             let all_ready = self.slots.iter().all(|slot| slot.mailbox.borrow().ready);
             if !all_ready {
-                if self.launched.elapsed() > TIMEOUT {
+                // A cold WebGPU pipeline can block the main thread past
+                // the deadline. Let queued ready messages run before
+                // terminating the pool for the rest of the session.
+                if self.launched.elapsed() > TIMEOUT
+                    && self
+                        .overdue_since
+                        .get_or_insert_with(Instant::now)
+                        .elapsed()
+                        > Duration::from_millis(250)
+                {
                     self.fallback(stream, perf, "worker startup timed out");
                 }
                 return;

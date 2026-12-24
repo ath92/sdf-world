@@ -65,20 +65,43 @@ fn operand_gradient(s: OperandSample, p0: vec3<f32>) -> vec3<f32> {
     ) / (min(p + 0.5, vec3<f32>(7.0)) - max(p - 0.5, vec3<f32>(0.0)));
 }
 
+fn instance_rows(index: u32) -> mat3x3<f32> {
+    let r = sculpt_params.regions[index];
+    return mat3x3<f32>(r.warp.xyz, r.motion.xyz, r.scale.xyz);
+}
+
+fn instance_ray(index: u32, ro: vec3<f32>, rd: vec3<f32>) -> OperandRay {
+    let r = sculpt_params.regions[index];
+    let rows = instance_rows(index);
+    return operand_ray(0u, ro * rows + vec3<f32>(r.warp.w,r.motion.w,r.scale.w), rd * rows);
+}
+
 fn selection_field(field: u32, ro: vec3<f32>, rd: vec3<f32>, lo: f32, hi: f32) -> Hit {
     let grid = sculpt_params.regions[field];
-    let rows = mat3x3<f32>(grid.warp.xyz, grid.motion.xyz, grid.scale.xyz);
-    var origin = ro;
-    var direction = rd;
+    var moving: OperandRay;
     if (field == 0u) {
-        origin = ro * rows + vec3<f32>(grid.warp.w, grid.motion.w, grid.scale.w);
-        direction = rd * rows;
+        moving = instance_ray(0u,ro,rd);
+    } else {
+        moving = operand_ray(field,ro,rd);
     }
-    let moving = operand_ray(field, origin, direction);
-    // 0 = ordinary, 1 = M intersect B, 2 = M minus B, 3 = B minus M.
-    let op = select(0u, sculpt_params.flags.z, field == 0u);
+    // Low three bits: 0 ordinary, 1 M intersect B, 2 M minus B, 3 B minus M, 4 smooth union.
+    let flags = select(0u, sculpt_params.flags.z, field == 0u);
+    let op = flags & 7u;
+    let k = sculpt_params.regions[3].grid.x;
+    let copies = 1u + (flags >> 3u);
     var mask: OperandRay;
     var span = moving.span;
+    // Reflected instances share the local grid and scale. Skip copies
+    // whose boxes the ray misses, and account for rays missing copy zero.
+    var active_copies = 0u;
+    for (var j=1u; j<copies; j++) {
+        let box = instance_ray(j,ro,rd).span;
+        if (min(hi,box.y) > max(lo,box.x)) {
+            active_copies |= (1u << j);
+            if (span.y <= span.x) { span = box; }
+            span = vec2<f32>(min(span.x,box.x),max(span.y,box.y));
+        }
+    }
     var voxel = moving.voxel;
     var safety = grid.disk.w;
     if (op != 0u) {
@@ -86,6 +109,10 @@ fn selection_field(field: u32, ro: vec3<f32>, rd: vec3<f32>, lo: f32, hi: f32) -
         voxel = min(voxel, mask.voxel);
         safety = min(safety, sculpt_params.regions[2].disk.w);
         if (op == 3u) { span = mask.span; }
+        if (op == 4u && mask.span.y > mask.span.x) {
+            if (span.y <= span.x) { span = mask.span; }
+            span = vec2<f32>(min(span.x,mask.span.x), max(span.y,mask.span.y));
+        }
         if (op == 1u) { span = vec2<f32>(max(span.x,mask.span.x), min(span.y,mask.span.y)); }
     }
     var t = max(span.x, lo);
@@ -95,35 +122,54 @@ fn selection_field(field: u32, ro: vec3<f32>, rd: vec3<f32>, lo: f32, hi: f32) -
     var prev_t = t;
     var prev_d = 0.0;
     for (var i = 0u; i < 1024u && t < end; i++) {
-        let m = operand_sample(moving, t, bias);
-        var sign = select(1.0, -1.0, op == 3u);
-        var d = sign * m.d;
+        var m = operand_sample(moving, t, bias);
+        var winner = 0u;
         var step = m.advance;
+        // Apply the Boolean once to the union, even for overlapping cutters.
+        for (var bits=active_copies; bits!=0u; bits &= bits-1u) {
+            let j = firstTrailingBit(bits);
+            let other = operand_sample(instance_ray(j,ro,rd),t,bias);
+            step = min(step,other.advance);
+            if (other.d < m.d) { m=other; winner=j; }
+        }
+        let moving_sign = select(1.0, -1.0, op == 3u);
+        let mask_sign = select(1.0, -1.0, op == 2u);
+        var d = moving_sign * m.d;
         var b: OperandSample;
-        var use_mask = false;
+        var weight = 0.0;
         if (op != 0u) {
             b = operand_sample(mask, t, bias);
             // Never march past a page boundary in either coordinate system.
             step = min(step, b.advance);
-            let mask_sign = select(1.0, -1.0, op == 2u);
-            if (mask_sign*b.d > d) {
-                d = mask_sign*b.d;
-                sign = mask_sign;
-                use_mask = true;
+            let other = mask_sign * b.d;
+            if (k > 0.0) {
+                // Derivative of the shared polynomial with respect to B.
+                let join = op == 4u;
+                weight = clamp(0.5 + 0.5 * select(other-d,d-other,join)/k, 0.0, 1.0);
+                if (join) { d = smooth_min(d, other, k); }
+                else { d = smooth_max(d, other, k); }
+            } else if (other > d) {
+                d = other;
+                weight = 1.0;
             }
         }
         if (abs(d) < UNIFORM_DISTANCE) {
             if (d <= epsilon) {
                 let ht = field_crossing(prev_t, prev_d, t, d, epsilon);
-                var normal: vec3<f32>;
-                if (use_mask) {
-                    normal = operand_gradient(b, b.q + (ht-t)*mask.delta);
-                } else {
-                    normal = operand_gradient(m, m.q + (ht-t)*moving.delta);
-                    if (field == 0u) { normal = rows * normal; }
+                var normal = vec3<f32>(0.0);
+                if (weight > 0.0 && b.base.w > 0.0) {
+                    normal = weight * mask_sign * operand_gradient(b, b.q + (ht-t)*mask.delta);
+                }
+                if (weight < 1.0 && m.base.w > 0.0) {
+                    var delta = moving.delta;
+                    if (winner != 0u) { delta = instance_ray(winner,ro,rd).delta; }
+                    var grad = operand_gradient(m, m.q + (ht-t)*delta);
+                    // Undo the inverse uniform scale before mixing world gradients.
+                    if (field == 0u) { grad = instance_rows(winner) * grad * (moving.voxel/grid.grid.w); }
+                    normal += (1.0-weight) * moving_sign * grad;
                 }
                 return Hit(true, ht, ro + rd * ht,
-                    select(-rd, sign*normalize(normal), dot(normal,normal) > 1e-20),
+                    select(-rd, normalize(normal), dot(normal,normal) > 1e-20),
                     i+1u, d, 0u, EMPTY, voxel, 0.0, false, vec3<f32>(0.0), -voxel);
             }
             prev_t = t;

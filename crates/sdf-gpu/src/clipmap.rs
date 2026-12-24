@@ -794,11 +794,21 @@ impl ClassifyMode {
     }
 }
 
+/// Display-only snapshot for an accepted model transform. Never used as
+/// input to a later gesture or as the source of a new selection bake.
+pub struct CommittedPreview {
+    cache: Selection,
+    rebuilt: bool,
+}
+
 // Keep the old world and its restoration map paired while the next
 // revision and its selection atlas are being prepared independently.
 struct SelectionHandoff {
     target: RevisionRef,
+    release: Option<CommittedPreview>,
+    skip_wait: bool,
     reuse_all: bool,
+    ordered_footprint: Option<Aabb>,
     next: Option<Selection>,
     waiting_since: Option<Instant>,
 }
@@ -821,6 +831,7 @@ pub struct ClipmapRenderer {
     trace_bind_group: wgpu::BindGroup,
     sculpt_volume: Option<crate::sculpt_volume::SculptVolume>,
     selection: Option<Selection>,
+    committed_preview: Option<CommittedPreview>,
     selection_handoff: Option<SelectionHandoff>,
     bake_params: Vec<wgpu::Buffer>,
     trace_params: wgpu::Buffer,
@@ -1723,6 +1734,7 @@ impl ClipmapRenderer {
             trace_bind_group,
             sculpt_volume: None,
             selection: None,
+            committed_preview: None,
             selection_handoff: None,
             bake_params,
             trace_params,
@@ -2444,27 +2456,35 @@ impl ClipmapRenderer {
 
     pub fn begin_selection_handoff(&mut self, target: RevisionRef, rigid: bool) {
         self.cancel_selection_handoff();
+        let cache = self.selection.as_ref().filter(|_| rigid);
+        let ordered_footprint = cache.and_then(Selection::ordered_footprint);
+        let release = self
+            .selection
+            .as_ref()
+            .and_then(|s| self.committed_pose(&s.id, s.pose.clone()?, target.clone()));
         self.selection_handoff = Some(SelectionHandoff {
+            release,
+            skip_wait: false,
             target,
-            reuse_all: rigid
-                && self
-                    .selection
-                    .as_ref()
-                    .is_some_and(Selection::fixed_footprint),
+            reuse_all: ordered_footprint.is_some() || cache.is_some_and(Selection::fixed_footprint),
+            ordered_footprint,
             next: None,
             waiting_since: None,
         });
     }
 
-    pub fn selection_handoff_request(&self, id: &str) -> Option<(u64, u32)> {
+    pub fn selection_handoff_request(&self, id: &str) -> Option<(&RevisionRef, u32)> {
         let handoff = self.selection_handoff.as_ref()?;
         let cache = self.selection.as_ref()?;
-        (!handoff.reuse_all && handoff.next.is_none() && self.selection_ready(id))
-            .then_some((handoff.target.number, cache.local_count))
+        (!handoff.skip_wait
+            && !handoff.reuse_all
+            && handoff.next.is_none()
+            && self.selection_ready(id))
+        .then_some((&handoff.target, cache.local_count))
     }
 
     pub fn stage_selection(&mut self, id: &str, number: u64, words: &[u32]) -> bool {
-        if self.selection_handoff_request(id).map(|p| p.0) != Some(number) {
+        if self.selection_handoff_request(id).map(|p| p.0.number) != Some(number) {
             return false;
         }
         let handoff = self.selection_handoff.as_mut().unwrap();
@@ -2477,7 +2497,7 @@ impl ClipmapRenderer {
             self.selection.as_ref().map(|old| (old, &self.queue)),
         ) else {
             // A failed worker request cannot hold the committed scene hostage.
-            self.cancel_selection_handoff();
+            handoff.skip_wait = true;
             return false;
         };
         self.stats.persistent_bytes += next.bytes;
@@ -2494,6 +2514,7 @@ impl ClipmapRenderer {
             .as_ref()
             .and_then(ClipmapStream::pending_revision);
         if !pending.is_some_and(|r| Arc::ptr_eq(r, &handoff.target))
+            || handoff.skip_wait
             || handoff.reuse_all
             || handoff.next.as_ref().is_some_and(Selection::ready)
         {
@@ -2507,6 +2528,14 @@ impl ClipmapRenderer {
             .elapsed()
             .as_secs_f64()
             > 3.
+    }
+
+    /// The selection worker may have been cancelled. Its replacement cache
+    /// is optional, but the committed pose must still reach publication.
+    pub fn stop_waiting_for_selection(&mut self) {
+        if let Some(handoff) = &mut self.selection_handoff {
+            handoff.skip_wait = true;
+        }
     }
 
     pub fn discard_selection(&mut self) {
@@ -2567,8 +2596,12 @@ impl ClipmapRenderer {
         })
     }
 
-    pub fn set_selection_pose(&mut self, id: &str, pose: sdf_core::Mat4) -> bool {
-        if !self.selection_ready(id) || !pose.inverse().is_finite() {
+    pub fn selection_covers(&self, id: &str, poses: &[sdf_core::Mat4]) -> bool {
+        self.selection_ready(id) && self.selection.as_ref().is_some_and(|s| s.covers(poses))
+    }
+
+    pub fn set_selection_pose(&mut self, id: &str, pose: Vec<sdf_core::Mat4>) -> bool {
+        if !self.selection_covers(id, &pose) || pose.iter().any(|p| !p.inverse().is_finite()) {
             return false;
         }
         self.clear_sculpt_volume();
@@ -2576,26 +2609,68 @@ impl ClipmapRenderer {
         true
     }
 
-    pub fn retain_selection_for_refill(&mut self, id: &str, pose: sdf_core::Mat4) {
-        if self.selection_ready(id)
-            && self
-                .stream()
-                .is_some_and(ClipmapStream::model_refill_pending)
-        {
-            self.selection.as_mut().unwrap().refill_pose = Some(pose);
+    pub fn committed_pose(
+        &self,
+        id: &str,
+        pose: Vec<sdf_core::Mat4>,
+        target: RevisionRef,
+    ) -> Option<CommittedPreview> {
+        if !self.selection_covers(id, &pose) {
+            return None;
         }
+        let mut cache = self.selection.clone()?;
+        cache.pose = Some(pose);
+        cache.revision = target;
+        // An ordered program evaluates the whole scene. Extend its trace
+        // region to protect a prior move while its fine cells are missing.
+        if let (Some(program), Some(bounds)) = (&mut cache.ordered, self.committed_bounds()) {
+            program.original = program.original.union(&bounds);
+        }
+        Some(CommittedPreview {
+            cache,
+            rebuilt: false,
+        })
+    }
+
+    pub fn restore_committed_preview(&mut self, mut preview: CommittedPreview) {
+        if !self
+            .published_revision()
+            .is_some_and(|r| Arc::ptr_eq(r, &preview.cache.revision))
+            || !self
+                .stream()
+                .is_some_and(ClipmapStream::has_unresolved_regions_excluding_held)
+        {
+            return;
+        }
+        self.prepare_sculpt_volume();
+        preview
+            .cache
+            .rebind(&self.device, self.sculpt_volume.as_ref().unwrap());
+        preview.rebuilt = true;
+        self.committed_preview = Some(preview);
+    }
+
+    fn committed_bounds(&self) -> Option<Aabb> {
+        self.committed_preview.as_ref()?.cache.ordered_bounds()
+    }
+
+    fn displayed_selection(&self) -> Option<&Selection> {
+        if let Some(live) = self
+            .selection
+            .as_ref()
+            .filter(|s| s.pose.is_some() && self.selection_ready(&s.id))
+        {
+            return Some(live);
+        }
+        if self.sculpt_volume.as_ref()?.capture.is_some() {
+            return None;
+        }
+        let cache = &self.committed_preview.as_ref()?.cache;
+        Arc::ptr_eq(self.published_revision()?, &cache.revision).then_some(cache)
     }
 
     pub fn selection_active(&self) -> bool {
-        self.selection.as_ref().is_some_and(|cache| {
-            (cache.pose.is_some()
-                || (cache.refill_pose.is_some()
-                    && self
-                        .sculpt_volume
-                        .as_ref()
-                        .is_some_and(|v| v.capture.is_none())))
-                && self.selection_ready(&cache.id)
-        })
+        self.displayed_selection().is_some()
     }
 
     /// Keep the published clipmap and its edit worker intact. Only rays in the
@@ -5220,14 +5295,23 @@ impl ClipmapRenderer {
             .map_err(|error| format!("clipmap publish: {error}"))?;
         let core_ms = core_started.elapsed().as_secs_f64() * 1000.0;
         if published.edited {
+            self.committed_preview = None;
             let next = self.selection_handoff.take().and_then(|h| {
+                if self
+                    .published_revision()
+                    .is_some_and(|r| Arc::ptr_eq(r, &h.target))
+                {
+                    self.committed_preview = h.release;
+                }
                 if !h.reuse_all {
                     return h.next;
                 }
                 let mut cache = self.selection.take()?;
+                if let Some(bounds) = h.ordered_footprint {
+                    cache.ordered.as_mut()?.original = bounds;
+                }
                 cache.revision = h.target;
                 cache.pose = None;
-                cache.refill_pose = None;
                 Some(cache)
             });
             self.discard_selection();
@@ -5243,14 +5327,16 @@ impl ClipmapRenderer {
                 }
             }
         }
-        if let Some(cache) = &mut self.selection {
-            if cache.refill_pose.is_some()
-                && !self
-                    .stream
-                    .as_ref()
-                    .is_some_and(ClipmapStream::model_refill_pending)
-            {
-                cache.refill_pose = None;
+        if let Some(preview) = &self.committed_preview {
+            let pending = self.stream.as_ref().is_some_and(|stream| {
+                if preview.rebuilt {
+                    stream.has_unresolved_regions_excluding_held()
+                } else {
+                    stream.model_refill_pending_in(preview.cache.ordered_bounds())
+                }
+            });
+            if !pending {
+                self.committed_preview = None;
             }
         }
         if published.edited && !self.sculpt_volume_active() {
@@ -6080,6 +6166,16 @@ impl ClipmapRenderer {
 
     pub fn stats(&self) -> ClipmapStats {
         let mut stats = self.stats.clone();
+        // A rigid handoff shares storage until the user selects another part.
+        if let Some(preview) = &self.committed_preview {
+            if !self
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.shares_storage(&preview.cache))
+            {
+                stats.persistent_bytes += preview.cache.bytes;
+            }
+        }
         stats.corpus_cache_entries = self.corpus_cache.len();
         stats.corpus_cache_cpu_bytes = self.corpus_cache.estimated_bytes() as u64;
         stats.stream_corpus_gpu_bytes = self.stream_bake.as_ref().map_or(0, |bake| {
@@ -6768,10 +6864,15 @@ impl ClipmapRenderer {
                 && !options.unblended_capture
                 && self.sculpt_volume_active()
         });
-        let selected = self.selection.as_ref().filter(|_| self.selection_active());
+        let selected = self.displayed_selection();
+        // Ordered previews are geometry-only. Reuse the material storage
+        // binding so the trace pipeline stays within WebGPU limits.
+        let program_bindings = selected
+            .and_then(|c| c.ordered.as_ref())
+            .map(|p| self.create_trace_bind_group_with(&p.buffer));
         if let Some(volume) = active_volume {
             let params = if let Some(cache) = selected {
-                cache.params(focus)
+                cache.params(focus, self.committed_bounds())
             } else {
                 let capture = volume.capture.as_ref().expect("active sculpt capture");
                 crate::sculpt_volume::Params::new(capture, focus, self.hit_material_sampling)
@@ -6965,7 +7066,11 @@ impl ClipmapRenderer {
                 .get_or_init(|| self.create_sculpt_trace_pipeline(volume, presentation));
                 pass.set_pipeline(pipeline);
                 if let Some(cache) = selected {
-                    pass.set_bind_group(0, &self.trace_bind_group, &[]);
+                    pass.set_bind_group(
+                        0,
+                        program_bindings.as_ref().unwrap_or(&self.trace_bind_group),
+                        &[],
+                    );
                     pass.set_bind_group(1, &cache.bindings, &[]);
                 } else {
                     let capture = volume.capture.as_ref().expect("active sculpt capture");
@@ -7491,7 +7596,11 @@ fn trace_shader_source(hit_material_sampling: bool, sculpt_volume: bool) -> Stri
         let source = format!(
             "{trace_source}\n{}\n{}\n{}",
             include_str!("sculpt_volume_params.wgsl"),
-            include_str!("sculpt_volume/selection.wgsl"),
+            concat!(
+                include_str!("sculpt_volume/selection.wgsl"),
+                "\n",
+                include_str!("sculpt_volume/ordered.wgsl")
+            ),
             include_str!("sculpt_volume_trace.wgsl")
         );
         return hit_material::append_shader(&source);

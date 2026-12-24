@@ -22,7 +22,7 @@ export function installModelEditor({version, busy, settled}) {
   const expanded = new Set();
   const messages = [];
   let workspace, project, revision, model, selected, modeling, pressPoint, serialized;
-  let tool = 'Move', axis = 2, proposal, pending, toast;
+  let tool = 'Move', axis = 2, instance = 0, proposal, pending, toast;
   const source = () => JSON.parse(workspace.shape_source() ?? 'null');
   const planner = geometry(version);
   let preparation;
@@ -50,7 +50,7 @@ export function installModelEditor({version, busy, settled}) {
           const start = performance.now();
           job.planning = true;
           try {
-            const plan = await planner.selection(next.source, id, next.spacing, next.reuse);
+            const plan = await planner.selection(workspace.selection_document(id, true), id, next.spacing, next.reuse);
             if (preparation === job) workspace.stage_selection(id, next.number, plan, start);
           } catch (error) {
             if (preparation !== job) return;
@@ -67,9 +67,9 @@ export function installModelEditor({version, busy, settled}) {
       job.planning = true;
       try {
         const start = performance.now();
-        const plan = await planner.selection(job.source, id, spacing);
+        const plan = await planner.selection(workspace.selection_document(id, false), id, spacing);
         if (preparation === job && plan.length) {
-          workspace.prepare_selection(id, job.source, plan, start);
+          workspace.prepare_selection(id, job.revision, plan, start);
         }
       } catch (error) {
         if (preparation === job) console.warn('Using sampled transform preview', error);
@@ -127,7 +127,8 @@ export function installModelEditor({version, busy, settled}) {
     }
     draw(model?.parts ?? [], 0);
   }
-  function select(id) {
+  function select(id, copy = id === selected ? instance : 0) {
+    instance = copy;
     // History can update the model between the periodic UI sync and a click.
     if (revision !== workspace.model_changes()) return sync(id);
     const path = pathTo(model, id), part = path.at(-1);
@@ -170,7 +171,9 @@ export function installModelEditor({version, busy, settled}) {
       field.append(number);
       values.append(field);
     });
-    gizmo({workspace, path, bounds:workspace.part_bounds(selected), tool, axis});
+    const copies = JSON.parse(workspace.part_handles(selected));
+    if (!copies[instance]) instance = 0;
+    gizmo({workspace, path, copies, instance, tool, axis});
   }
   function transformedSource(i,value) {
     const next = structuredClone(model);
@@ -228,7 +231,9 @@ export function installModelEditor({version, busy, settled}) {
     if (!pressPoint || !modeling || !model || e.pointerId !== pressPoint.pointerId) return;
     if (Math.hypot(e.clientX-pressPoint.clientX, e.clientY-pressPoint.clientY) < 5) {
       const rect = canvas.getBoundingClientRect();
-      select(workspace.pick_part(e.clientX-rect.left, e.clientY-rect.top));
+      const hit = workspace.pick_part(e.clientX-rect.left, e.clientY-rect.top);
+      if (hit) select(...JSON.parse(hit));
+      else select();
     }
     pressPoint = null;
   });
@@ -342,9 +347,11 @@ export function installModelEditor({version, busy, settled}) {
 
   setInterval(() => {
     if (workspace && !busy() && revision !== workspace.model_changes()) {
-      // Brush strokes don't change the source or the input being edited.
+      // Brush undo/redo changes the worker snapshot even when the part
+      // tree and the numeric input currently being edited stay identical.
       revision = workspace.model_changes();
       if (workspace.shape_source() !== serialized) sync();
+      else if (modeling && selected) prepareSelection();
     }
   },120);
 

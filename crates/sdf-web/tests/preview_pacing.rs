@@ -83,3 +83,40 @@ fn model_preview_backs_off_on_saturation_and_recovers_gradually() {
     }
     assert!(resolution.budget() > initial);
 }
+
+#[test]
+fn navigation_reacts_to_separate_stalls_and_restores_the_still_view() {
+    let mut quality = preview_pacing::NavigationResolution::default();
+    for ready in [false, false, true, false, false, true] {
+        assert_eq!(quality.height(540, true, ready, 16.7), 540);
+    }
+    assert_eq!(quality.height(540, true, false, 16.7), 432);
+    assert_eq!(quality.height(720, true, true, 16.7), 432);
+    assert_eq!(quality.height(720, false, true, 16.7), 720);
+    assert_eq!(quality.height(540, true, true, 16.7), 540);
+    for _ in 0..3 {
+        assert_eq!(quality.height(540, true, false, 16.7), 540);
+        for _ in 0..12 {
+            assert_eq!(quality.height(540, true, true, 16.7), 540);
+        }
+    }
+    for _ in 0..8 {
+        for ready in [false, true] {
+            assert_eq!(quality.height(320, true, ready, 16.7), 320);
+        }
+    }
+}
+
+#[test]
+fn navigation_backoff_handles_synchronous_present_stalls() {
+    let mut quality = preview_pacing::NavigationResolution::default();
+    // Ignore time before the first camera frame, then react to two slow presents.
+    assert_eq!(quality.height(720, true, true, 80.0), 720);
+    assert_eq!(quality.height(720, true, true, 40.0), 720);
+    assert_eq!(quality.height(720, true, true, 40.0), 540);
+    for _ in 0..20 {
+        quality.height(720, true, true, 35.0);
+    }
+    assert_eq!(quality.height(720, true, true, 35.0), 360);
+    assert_eq!(quality.height(720, false, true, 35.0), 720);
+}

@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "parts": [
+    {"id":"smooth_union","shape":"group","center":[-2.55,0,0],"parts":[
+      {"id":"base","shape":"sphere","center":[0,-0.61,0],"radius":1},
+      {"id":"join","shape":"sphere","center":[0,1.19,0],"radius":0.65,"blend":0.56}
+    ]},
+    {"id":"smooth_cut","shape":"group","parts":[
+      {"id":"block","shape":"box","half":[1.02,1.42,0.73],"round":0.16},
+      {"id":"scoop","shape":"sphere","center":[0.52,0.36,0.84],"mirror":"x","radius":0.42,"op":"cut","blend":0.21}
+    ]},
+    {"id":"smooth_intersection","shape":"group","center":[2.55,0,0],"parts":[
+      {"id":"column","shape":"box","half":[1,1.4,0.84],"round":0.14},
+      {"id":"trim","shape":"sphere","center":[0,0.31,0.32],"radius":1.28,"op":"intersect","blend":0.34}
+    ]}
+  ]
+}

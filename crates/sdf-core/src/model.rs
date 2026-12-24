@@ -145,6 +145,8 @@ fn limit_nesting(json: &str) -> Result<(), String> {
     Ok(())
 }
 
+mod ordered;
+pub use ordered::{OrderedExpr, OrderedSelection};
 mod selection;
 pub use selection::{ModelSelection, SelectionMask};
 
@@ -152,11 +154,11 @@ impl Model {
     /// The two-field fast path is available when no stationary mask remains.
     pub fn split_union(&self, id: &str) -> Option<(Node, Option<Node>, Mat4)> {
         let s = self.split_selection(id)?;
-        matches!(s.mask, SelectionMask::None).then_some((s.solid, s.rest, s.pose))
+        (matches!(s.mask, SelectionMask::None) && s.poses.len() == 1)
+            .then(|| (s.solid, s.rest, s.poses[0]))
     }
 
-    /// World placement of an unmirrored part with an optional parent-space
-    /// gizmo override. Uniform scale is about the part's own origin.
+    /// Legacy single-pose callers cannot express linked instances.
     pub fn part_pose(
         &self,
         id: &str,
@@ -165,37 +167,8 @@ impl Model {
         rotation: Option<f64>,
         scale: f64,
     ) -> Option<Mat4> {
-        fn find<'a>(parts: &'a [Part], id: &str) -> Option<(Mat4, &'a Part)> {
-            for part in parts {
-                if !part.mirror.is_empty() {
-                    continue;
-                }
-                if part.id == id {
-                    return Some((Mat4::IDENTITY, part));
-                }
-                if let Shape::Group { parts } = &part.shape {
-                    if let Some((parent, local)) = find(parts, id) {
-                        return Some((part.pose().to_mat4() * parent, local));
-                    }
-                }
-            }
-            None
-        }
-        if axis >= 3 || !scale.is_finite() || scale <= 0. {
-            return None;
-        }
-        let (parent, part) = find(&self.parts, id)?;
-        let mut pose = part.pose();
-        if let Some(v) = translation {
-            pose.translation[axis] = v;
-        }
-        if let Some(v) = rotation {
-            let mut r = part.rotate;
-            r[axis] = v;
-            pose.rotation = Part::rotation(r);
-        }
-        pose.scale = Vec3::splat(scale);
-        pose.is_finite().then(|| parent * pose.to_mat4())
+        let poses = self.part_poses(id, axis, translation, rotation, scale)?;
+        (poses.len() == 1).then(|| poses[0])
     }
 
     pub fn from_json(json: &str) -> Result<Self, String> {

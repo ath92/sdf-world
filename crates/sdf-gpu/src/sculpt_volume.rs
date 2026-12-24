@@ -1,6 +1,7 @@
 //! A per-gesture captured scene field, evaluated on the GPU and then sampled
 //! using the latest analytic inverse warp. No streaming atlas slots change.
 
+pub(crate) mod ordered;
 pub(crate) mod selection;
 use bytemuck::{Pod, Zeroable};
 use sdf_core::{Aabb, Node, Vec3, Warp, WarpKind, revision::RevisionRef};

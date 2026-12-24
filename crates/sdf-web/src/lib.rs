@@ -618,6 +618,8 @@ struct App {
     camera_work_pending: bool,
     turn_quality_enabled: bool,
     turn_quality_until: Option<Instant>,
+    navigation_until: Option<Instant>,
+    navigation_resolution: preview_pacing::NavigationResolution,
     edit_worker_url: Option<String>,
     edit_worker: Option<BrowserEditWorker>,
     perf: Option<Perf>,
@@ -818,6 +820,8 @@ impl App {
             camera_work_pending: false,
             turn_quality_enabled: input::query_param("perf_turn_scale").as_deref() != Some("0"),
             turn_quality_until: None,
+            navigation_until: None,
+            navigation_resolution: Default::default(),
             edit_worker_url,
             edit_worker: None,
             perf,
@@ -1406,11 +1410,25 @@ impl App {
             .as_ref()
             .and_then(ClipmapRenderer::stream)
             .is_some_and(|stream| stream.has_pending_work() || stream.queued_revisions() > 0);
-        // A stationary refill can wait for a free presentation slot. Avoid
-        // queuing bakes in front of the user's next brush capture.
+        // A model bake can take longer than a display frame even for a
+        // handful of bricks. Keep the published stack and any live pose
+        // visible during navigation, including gaps between input events.
+        // Leave brush transactions and large-world streaming on their own
+        // schedules. Never lose the last focus change on pointer release.
+        let model_work = self.is_sculpt()
+            && self.project.model.is_some()
+            && (!sculpt_busy || self.project.pending_base.is_some());
+        if !model_work {
+            self.navigation_until = None;
+        } else if moved && self.autopilot == 0. {
+            self.navigation_until = Some(now + TURN_QUALITY_HOLD);
+            self.camera_work_pending = true;
+        }
+        let wait_for_slot = model_work || (!moved && !sculpt_busy);
         let pause_refill = self.is_sculpt()
-            && !moved
-            && (self.live_volume_preview() || (!sculpt_busy && !self.gpu.can_present()));
+            && (self.navigating()
+                || (!moved && self.live_volume_preview())
+                || (wait_for_slot && !self.gpu.can_present()));
         if self.streaming && !pause_refill && (moved || stream_working || self.camera_work_pending)
         {
             self.advance_stream(None);
@@ -1908,7 +1926,6 @@ impl App {
             return;
         }
         let refining = self.refining_sculpt() && between_frames.is_none();
-        self.sculpt_trace = None;
         let sculpt_edits = if self.is_sculpt() {
             self.total_edits()
         } else {
@@ -1961,6 +1978,11 @@ impl App {
             .as_ref()
             .and_then(|perf| perf.edit_plan_ms)
             .or_else(|| {
+                // The released pose remains visible. Amortize the GPU cost of
+                // a dispatch across more bricks while the camera is idle.
+                if self.project.pending_base.is_some() && self.project.drag.is_none() {
+                    return Some(refill_ms);
+                }
                 // Accelerate only the captured gesture's own final revision.
                 let committing = self.sculpt_volume.as_ref().and_then(|v| v.commit_revision);
                 if refining && committing.is_some() {
@@ -2019,6 +2041,16 @@ impl App {
                 renderer.stream_step_interactive(eye, forward, fov, budget),
             )
         };
+        // Staging bricks cannot change the image until they publish. A
+        // new preview sample, camera or revision also invalidates the key.
+        if self.project.pending_base.is_none()
+            || !renderer.selection_active()
+            || result
+                .as_ref()
+                .map_or(true, |s| s.published.is_some() || s.failed.is_some())
+        {
+            self.sculpt_trace = None;
+        }
         if between_frames.is_none() {
             self.camera_work_pending = result.as_ref().is_ok_and(|step| step.camera_pending);
             if let Ok(step) = &result {
@@ -2073,8 +2105,18 @@ impl App {
         }
     }
 
+    fn navigating(&self) -> bool {
+        self.navigation_until.is_some_and(|until| self.last < until)
+    }
+
+    fn allow_background_stream(&self) -> bool {
+        // A released model already gets one larger batch per idle frame.
+        self.project.pending_base.is_none() && !self.navigating()
+    }
+
     fn can_schedule_background_stream(&self) -> bool {
         self.stream_fence.is_some()
+            && self.allow_background_stream()
             && !self.live_volume_preview()
             && self.streaming
             && self
@@ -2089,6 +2131,10 @@ impl App {
     }
 
     fn run_background_stream(&mut self, next_frame_at: Instant) {
+        // Worker replies can arrive independently of the scheduled callback.
+        if !self.allow_background_stream() {
+            return;
+        }
         let Some(fence) = &self.stream_fence else {
             return;
         };
@@ -2120,6 +2166,7 @@ impl App {
 
     fn present_scene(&mut self, frame_started: Instant, output: ViewOutput) -> bool {
         if self.project.model_mode
+            && (!self.navigating() || self.project.drag.is_some())
             && self.gpu.can_present()
             && self.stream_fence.as_ref().is_none_or(StreamFence::ready)
         {
@@ -2131,8 +2178,17 @@ impl App {
             {
                 if ready {
                     if let Some(drag) = &mut self.project.drag {
-                        if let Some(pose) = drag.when_ready.take() {
-                            drag.pending = Some(pose);
+                        if let Some((projects::ModelSample::Pose(id, poses), stamp)) =
+                            drag.when_ready.take()
+                        {
+                            if self
+                                .renderer
+                                .as_ref()
+                                .is_some_and(|r| r.selection_covers(&id, &poses))
+                            {
+                                drag.pending =
+                                    Some((projects::ModelSample::Pose(id, poses), stamp));
+                            }
                         }
                     }
                 }
@@ -2176,7 +2232,29 @@ impl App {
                 perf.gpu_spans(renderer);
             }
         }
-        if !self.gpu.can_present() {
+        let ready = self.gpu.can_present();
+        let (width, height) = output.size;
+        let target = if self
+            .turn_quality_until
+            .is_some_and(|until| frame_started < until)
+        {
+            height.min(TURN_TRACE_HEIGHT)
+        } else {
+            height
+        };
+        // A released preview or a partially refined view can still be
+        // expensive to trace. Scale only the moving image, never the bricks.
+        let moving_pose = self
+            .project
+            .drag
+            .as_ref()
+            .and_then(|d| d.moving_until)
+            .is_some_and(|until| frame_started < until);
+        let moving_view = self.turn_quality_enabled && (self.navigating() || moving_pose);
+        let trace_height =
+            self.navigation_resolution
+                .height(target, moving_view, ready, self.interval_ms);
+        if !ready {
             if let Some(perf) = self.perf.as_ref() {
                 let now = perf.now();
                 perf.span("frame-backpressure", now, now, &[]);
@@ -2184,16 +2262,8 @@ impl App {
             return true;
         }
         self.gpu.resize_to_canvas(self.canvas);
-        let (width, height) = output.size;
-        let trace_size = if height > TURN_TRACE_HEIGHT
-            && self
-                .turn_quality_until
-                .is_some_and(|until| frame_started < until)
-        {
-            (
-                (width * TURN_TRACE_HEIGHT / height).max(1),
-                TURN_TRACE_HEIGHT,
-            )
+        let trace_size = if trace_height < height {
+            ((width * trace_height / height).max(1), trace_height)
         } else {
             (width, height)
         };
@@ -2236,7 +2306,9 @@ impl App {
             && shot_spheres.is_none()
             && actors.is_none()
             && pipe.is_none()
-            && (self.project.drag.is_some() || !renderer.sculpt_volume_active()))
+            && (self.project.drag.is_some()
+                || (self.project.pending_base.is_some() && renderer.selection_active())
+                || !renderer.sculpt_volume_active()))
         .then(|| SculptTrace {
             camera,
             aspect: output.aspect,
@@ -2281,6 +2353,21 @@ impl App {
                     ("frame", (self.frame_count + 1) as f64),
                     ("traceWidth", f64::from(trace_size.0)),
                     ("traceHeight", f64::from(trace_size.1)),
+                    ("activePose", f64::from(renderer.selection_active())),
+                    (
+                        "basePending",
+                        f64::from(self.project.pending_base.is_some()),
+                    ),
+                    (
+                        "refining",
+                        f64::from(
+                            renderer
+                                .stream()
+                                .is_some_and(|s| s.has_unresolved_regions_excluding_held()),
+                        ),
+                    ),
+                    ("revision", renderer.revision_number() as f64),
+                    ("navigating", f64::from(self.navigating())),
                 ],
             );
         }
@@ -3950,6 +4037,7 @@ impl App {
             .as_ref()
             .and_then(|renderer| renderer.published_revision_ref());
         if let Some(pending) = self.project.pending_base.take() {
+            log::warn!("model forced rebuild: {reason}");
             // The full rebuild needs no simultaneous old and new atlas slots.
             // Preserve the accepted edit and history even under slot pressure.
             if let (Some(target), Some(current)) =
@@ -3957,10 +4045,16 @@ impl App {
             {
                 let mut staged = current.clone();
                 let revision = staged.freeze();
+                let preview = self.renderer.as_ref().and_then(|renderer| {
+                    pending.rebuild_preview(renderer, &target, revision.clone())
+                });
                 if self
                     .build_scene(true, None, Some((target, revision)))
                     .is_ok()
                 {
+                    if let (Some(renderer), Some(preview)) = (&mut self.renderer, preview) {
+                        renderer.restore_committed_preview(preview);
+                    }
                     self.session = Some(staged);
                     return;
                 }
@@ -4542,6 +4636,7 @@ impl App {
         self.scene_field = Some(loaded.node);
         self.streaming = streaming;
         self.camera_work_pending = sculpt && streaming;
+        self.navigation_until = None;
         self.refinement_pacing = PreviewPacing::default();
         self.restart_edit_worker(
             scene,

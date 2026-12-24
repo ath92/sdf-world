@@ -3,7 +3,7 @@ import examples from './shape_examples.js';
 const $ = id => document.getElementById('shape-' + id);
 const json = model => typeof model === 'string' ? model : JSON.stringify(model);
 const views = { front: 'Front', side: 'Right', top: 'Top', 'three-quarter': 'Three-quarter' };
-const titles = { elephant: 'Baby elephant', rover: 'Rover study', microphone: 'RØDE microphone' };
+const titles = { blends: 'Smooth Booleans', elephant: 'Baby elephant', rover: 'Rover study', microphone: 'RØDE microphone' };
 export function shapeExample(id) {
   if (!Object.hasOwn(examples, id)) throw new Error('Unknown shape example.');
   // Match the reference side of the microphone. Other models use automatic framing.
@@ -48,7 +48,9 @@ export function geometry(version) {
   }
   return {
     cancel,
-    selection: (model, id, spacing, reuse = 0) => call('shape_selection', json(model), id, spacing, reuse),
+    selection: (model, id, spacing, reuse = 0) => model instanceof Uint32Array
+      ? call('shape_project_selection', model, id, spacing, reuse)
+      : call('shape_selection', json(model), id, spacing, reuse),
     layout: async model => JSON.parse(await call('shape_layout', json(model))),
     probe: async (model, view, x, y, span = 12) => JSON.parse(await call('shape_probe', json(model), view, x, y, span)),
     parameters: async model => JSON.parse(await call('shape_parameters', json(model))),

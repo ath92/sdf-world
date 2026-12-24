@@ -103,3 +103,41 @@ impl ModelResolution {
         }
     }
 }
+
+/// Only change the ray count after repeated misses within one navigation
+/// gesture. A bake already in flight can block the first frame, even when
+/// rendering the moving view itself is cheap.
+#[derive(Default)]
+pub(crate) struct NavigationResolution {
+    limit: Option<u32>,
+    misses: u8,
+    good: u8,
+    submitted: bool,
+}
+
+impl NavigationResolution {
+    pub fn height(&mut self, height: u32, active: bool, ready: bool, interval_ms: f64) -> u32 {
+        if !active {
+            *self = Self::default();
+            return height;
+        }
+        // Some browsers block in present instead of reporting a full queue.
+        // Count at most one miss per submitted frame, even on repeated polls.
+        if self.submitted && (!ready || interval_ms > 25.0) {
+            self.good = 0;
+            self.misses += 1;
+            if self.misses == 2 {
+                let current = self.limit.unwrap_or(height).min(height);
+                self.limit = Some((current * 4 / 5).clamp(360, 540));
+                self.misses = 0;
+            }
+        } else if ready {
+            self.good = self.good.saturating_add(1);
+            if self.good >= 12 {
+                self.misses = 0;
+            }
+        }
+        self.submitted = ready;
+        self.limit.unwrap_or(height).min(height)
+    }
+}

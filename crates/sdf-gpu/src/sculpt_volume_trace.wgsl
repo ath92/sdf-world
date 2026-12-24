@@ -138,9 +138,16 @@ fn trace_sculpt_preview(ro: vec3<f32>, rd: vec3<f32>, limit: f32, counters: ptr<
     var intervals: array<vec2<f32>, 8>;
     var count = sculpt_params.flags.z;
     let selection = sculpt_params.flags.w == 2u;
+    let ordered = selection && (sculpt_params.flags.z & 7u) == 5u;
     var moved = miss(0u);
     var end = limit;
-    if (selection) {
+    if (ordered) {
+        let r = sculpt_params.regions[0];
+        let span = intersect_aabb(ro, rd, r.grid.xyz, r.disk.xyz);
+        let clipped = vec2<f32>(max(span.x,0.0),min(span.y,limit));
+        count = select(0u,1u,clipped.y > clipped.x);
+        intervals[0] = clipped;
+    } else if (selection) {
         // The moving term includes any mask. Union its nearest hit with
         // the stationary remainder, using the world outside the patch.
         moved = selection_field(0u, ro, rd, 0.0, limit);
@@ -186,7 +193,9 @@ fn trace_sculpt_preview(ro: vec3<f32>, rd: vec3<f32>, limit: f32, counters: ptr<
         }
         if (hi <= lo) { break; }
         var hit: Hit;
-        if (selection) {
+        if (ordered) {
+            hit = trace_ordered(ro, rd, lo, hi);
+        } else if (selection) {
             hit = selection_field(1u, ro, rd, lo, hi);
         } else {
             hit = trace_sculpt_sphere(ro, rd, lo, hi);

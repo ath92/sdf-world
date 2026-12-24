@@ -1,16 +1,19 @@
 //! Selection-time sparse fields. The first map is in part-local coordinates,
 //! the second replaces only the part's old footprint in the world clipmap.
-//! Hard Booleans add a signed stationary mask. Each 64³ page table uses
-//! 16 atlas slices. Only the moving solid and mask need interior labels.
+//! Hard and smooth operations add a signed mask. Each 64³ page table uses
+//! 16 atlas slices. Blends retain a band of distances around each surface.
 use super::{FORMAT, Params, RegionParams, SculptVolume, trace_bindings};
 use bytemuck::Zeroable;
 use sdf_core::{
-    Aabb, Mat4, Node, Vec3,
+    Aabb, Edit, EditOp, Mat4, Node, Vec3,
     brickmap::{BRICK_GRID, BrickmapDomain, CellPlanner},
     model::{Model, SelectionMask},
     revision::RevisionRef,
 };
 use wgpu::util::DeviceExt;
+
+// One inverse transform per region. The first three regions also carry grid metadata.
+pub(crate) const MAX_INSTANCES: usize = 8;
 
 // Four scalar fields share an RGBA16Float slot, with independent page
 // references. Copy a partial last slot intact when reusing local geometry.
@@ -18,14 +21,92 @@ const CHANNELS: u32 = 4;
 const BRICKS_PER_SLAB: u32 = CHANNELS * 256;
 const MAX_BRICKS: usize = 64 * BRICKS_PER_SLAB as usize;
 const MAX_WORDS: usize = 4 * 1024 * 1024;
-// Four tape offsets, up to three grids, combination mode and interior count.
+// Four tape offsets, up to three grids, mode, interior count, blend radius and its scale policy.
 // Keep in sync with bake_selection in sculpt_volume_bake.wgsl.
-const HEADER: usize = 30;
+const HEADER: usize = 32;
 const UNION: u32 = 0;
 const INTERSECT: u32 = 1;
 const EXCLUDE: u32 = 2;
 const CARVE: u32 = 3;
+const JOIN: u32 = 4;
+const SCALE_RESERVE: f64 = 2.;
 const RECORD: usize = 6;
+
+#[derive(Clone, Copy, Default)]
+struct Blend {
+    radius: f64,
+    scales: bool,
+}
+
+impl Blend {
+    // At a smooth minimum's zero crossing, contributing operands are
+    // in [0,k]. Max uses [-k,0]. Subtraction reverses the tool's sign.
+    // The part owning k scales it along with its own geometry. Reserve
+    // extra coverage on the opposite field for interactive scaling.
+    fn band(self, mode: u32, field: usize) -> [f64; 2] {
+        if self.radius == 0. || field == 1 {
+            return [0.; 2];
+        }
+        let local = field == 0;
+        let width = self.radius
+            * if self.scales == local {
+                1.
+            } else {
+                SCALE_RESERVE
+            };
+        if mode == JOIN || (mode == CARVE && local) || (mode == EXCLUDE && !local) {
+            [0., width]
+        } else {
+            [-width, 0.]
+        }
+    }
+
+    fn covers(self, scale: f64) -> bool {
+        self.radius == 0.
+            || if self.scales {
+                scale <= SCALE_RESERVE + 1e-8
+            } else {
+                scale >= 1. / SCALE_RESERVE - 1e-8
+            }
+    }
+}
+
+// Bound a sublevel set of the model evaluator. Inflating just the world
+// AABB by k can truncate an ellipsoid's band along its stretched axes.
+pub(super) fn band_bounds(node: &Node, k: f64) -> Aabb {
+    if k == 0. {
+        return node.aabb();
+    }
+    match node {
+        Node::Primitive(p) => p.aabb().expand(k),
+        Node::Transform { child, transform } => {
+            band_bounds(child, k).transform(&transform.to_mat4())
+        }
+        Node::Mirror { symmetry, child } => symmetry.mirrored_bounds(band_bounds(child, k)),
+        Node::Union(children) => children
+            .iter()
+            .fold(Aabb::empty(), |b, c| b.union(&band_bounds(c, k))),
+        Node::Intersection(children) => children
+            .iter()
+            .fold(Aabb::infinite(), |b, c| b.intersection(&band_bounds(c, k))),
+        Node::Difference { a, .. } | Node::SmoothDifference { a, .. } => band_bounds(a, k),
+        Node::SmoothUnion { a, b, k: radius } => {
+            let limit = k + 0.25 * radius;
+            band_bounds(a, limit).union(&band_bounds(b, limit))
+        }
+        Node::SmoothIntersection { a, b, .. } => band_bounds(a, k).intersection(&band_bounds(b, k)),
+        Node::Repeat { cell, count, child } => {
+            let size = Vec3::from_array(count.map(|n| f64::from(n - 1) * 0.5)) * *cell;
+            let bounds = band_bounds(child, k);
+            Aabb {
+                min: bounds.min - size,
+                max: bounds.max + size,
+            }
+        }
+        // Unsupported operators must never silently clip the influence region.
+        _ => Aabb::infinite(),
+    }
+}
 
 /// Expensive interval descent and tape compilation run in the geometry worker.
 /// The first four words share the range interpreter's header convention.
@@ -35,29 +116,130 @@ pub fn plan_selection(
     spacing: f64,
     reuse: u32,
 ) -> Result<Vec<u32>, String> {
+    plan_with_edits(model, id, spacing, reuse, &[])
+}
+
+/// Keep the authoritative model separate from world-space brush history.
+/// A selection cache must represent the entire revision or decline it.
+pub fn plan_project_selection(
+    project: &sdf_core::sculpt_document::SculptDocument,
+    id: &str,
+    spacing: f64,
+    reuse: u32,
+) -> Result<Vec<u32>, String> {
+    let model = project.model.as_ref().ok_or("Selection needs a model")?;
+    let list = &project.list;
+    let edits = list
+        .edits()
+        .get(model.part_ids().count()..)
+        .ok_or("Missing model base")?;
+    if list.has_explicit_materials() {
+        return Ok(Vec::new());
+    }
+    if list.has_deformation() {
+        validate_request(spacing, reuse)?;
+        // The entire model predates the first stroke. All of its roots
+        // must therefore share a single inverse map. Dabs can have later maps.
+        let roots = &list.edits()[..model.part_ids().count()];
+        let Some(Node::Deform { field, .. }) = roots.first().map(|root| &root.node) else {
+            return Ok(Vec::new());
+        };
+        if !roots.iter().all(|edit| {
+            matches!(&edit.node, Node::Deform { field: f, .. }
+            if std::sync::Arc::ptr_eq(f, field))
+        }) {
+            return Ok(Vec::new());
+        }
+        return Ok(
+            super::ordered::plan_deformed(model, id, spacing, edits, Some(field))
+                .unwrap_or_default(),
+        );
+    }
+    plan_with_edits(model, id, spacing, reuse, edits)
+}
+
+fn validate_request(spacing: f64, reuse: u32) -> Result<(), String> {
     if reuse as usize > MAX_BRICKS {
         return Err("Invalid local brick count".into());
     }
     if !(spacing > 0. && spacing.is_finite()) {
         return Err("Invalid selection spacing".into());
     }
-    let Some(selection) = model.split_selection(id) else {
-        return Ok(Vec::new());
+    Ok(())
+}
+
+fn plan_with_edits(
+    model: &Model,
+    id: &str,
+    spacing: f64,
+    reuse: u32,
+    edits: &[Edit],
+) -> Result<Vec<u32>, String> {
+    validate_request(spacing, reuse)?;
+    // The static path distributes constraints into recursive mask trees.
+    // Send complex masks to the iterative spatial compiler before building
+    // those trees. Simple additions append to a flat union.
+    const MAX_MASK_DEPTH: usize = 64;
+    let Some(selection) = model
+        .split_selection(id)
+        .filter(|_| {
+            edits
+                .iter()
+                .filter(|e| e.op != EditOp::Union)
+                .nth(MAX_MASK_DEPTH)
+                .is_none()
+        })
+        .and_then(|s| s.with_world_edits(edits))
+    else {
+        return Ok(super::ordered::plan(model, id, spacing, edits).unwrap_or_default());
     };
+    if selection.poses.len() > MAX_INSTANCES {
+        return Ok(Vec::new());
+    }
+    let mut blend = Blend::default();
     let (mode, mask) = match &selection.mask {
         SelectionMask::None => (UNION, None),
         SelectionMask::Intersect(n) => (INTERSECT, Some(n)),
         SelectionMask::Exclude(n) => (EXCLUDE, Some(n)),
         SelectionMask::Carve(n) => (CARVE, Some(n)),
+        SelectionMask::Smooth {
+            op,
+            stationary,
+            moving_first,
+            scales,
+        } => {
+            blend = Blend {
+                radius: op.blend(),
+                scales: *scales,
+            };
+            let mode = match op {
+                EditOp::SmoothUnion { .. } => JOIN,
+                EditOp::SmoothIntersect { .. } => INTERSECT,
+                EditOp::SmoothSubtract { .. } if *moving_first => EXCLUDE,
+                EditOp::SmoothSubtract { .. } => CARVE,
+                _ => return Ok(Vec::new()),
+            };
+            (mode, Some(stationary))
+        }
     };
-    let local = selection.solid.aabb();
-    let mask_bounds = mask.map(Node::aabb);
+    // Avoid coarsening large smooth subtrees to fit a wide distance band.
+    if blend.radius > 0.
+        && selection.solid.primitive_count() + mask.map_or(0, Node::primitive_count) > 64
+    {
+        if let Some(words) = super::ordered::plan(model, id, spacing, edits) {
+            return Ok(words);
+        }
+    }
+    let local = band_bounds(&selection.solid, blend.band(mode, 0)[1]);
+    let mask_bounds = mask.map(|n| band_bounds(n, blend.band(mode, 2)[1]));
     // For B - M the moving operand can reveal any part of B. The world
     // must be replaced across B, even when M is dragged completely away.
     let world = if mode == CARVE {
         mask_bounds.unwrap()
     } else {
-        local.transform(&selection.pose)
+        selection.poses.iter().fold(Aabb::empty(), |bounds, pose| {
+            bounds.union(&local.transform(pose))
+        })
     };
     let mut h = spacing;
     for bounds in [Some(local), Some(world), mask_bounds]
@@ -75,6 +257,7 @@ pub fn plan_selection(
         let mut plan = Plan {
             reuse,
             mode,
+            blend,
             ..Default::default()
         };
         if plan.field((reuse == 0).then_some(&selection.solid), local, h, 0)?
@@ -94,6 +277,7 @@ pub fn plan_selection(
 struct Plan {
     reuse: u32,
     mode: u32,
+    blend: Blend,
     grids: [[u32; 8]; 3],
     interiors: Vec<u32>,
     records: Vec<[u32; RECORD]>,
@@ -134,8 +318,17 @@ impl Plan {
         let hi = ((extent / size).ceil().as_uvec3() - 1).to_array();
         let mut planner = CellPlanner::new(scene, domain).map_err(|e| e.to_string())?;
         let cells = if self.mode != UNION && field != 1 {
+            let mut band = self.blend.band(self.mode, field);
+            if self.blend.radius > 0. {
+                // Leave room for interpolation, gradient samples and hit tolerance.
+                band[0] -= 2. * h;
+                band[1] += 2. * h;
+                if band[1].max(-band[0]) > 94. * h {
+                    return Ok(false);
+                }
+            }
             let (cells, interior) = planner
-                .signed_cells_in_box([0; 3], hi)
+                .signed_band_in_box([0; 3], hi, band)
                 .map_err(|e| e.to_string())?;
             self.interiors
                 .extend(interior.into_iter().map(|k| k | ((field as u32) << 18)));
@@ -206,7 +399,12 @@ impl Plan {
             self.reuse,
         ];
         words.extend(self.grids.into_iter().flatten());
-        words.extend([self.mode, self.interiors.len() as u32]);
+        words.extend([
+            self.mode,
+            self.interiors.len() as u32,
+            (self.blend.radius as f32).to_bits(),
+            u32::from(self.blend.scales),
+        ]);
         words.extend(self.records.into_iter().flatten());
         words.extend(self.interiors);
         words.extend(self.instructions);
@@ -215,6 +413,8 @@ impl Plan {
     }
 }
 
+// Cloning a ready cache shares GPU handles. Pose and bounds are independent.
+#[derive(Clone)]
 pub(crate) struct Selection {
     pub id: String,
     pub revision: RevisionRef,
@@ -223,12 +423,12 @@ pub(crate) struct Selection {
     pub count: u32,
     pub local_count: u32,
     pub reused: u32,
-    texture: wgpu::Texture,
-    pub pose: Option<Mat4>,
-    /// Keep the committed surface visible during a progressive L0 refill.
-    pub refill_pose: Option<Mat4>,
+    texture: Option<wgpu::Texture>,
+    pub ordered: Option<super::ordered::Program>,
+    pub pose: Option<Vec<Mat4>>,
     grids: [RegionParams; 3],
     mode: u32,
+    blend: Blend,
     pending: Option<wgpu::BindGroup>,
     baked: u32,
 }
@@ -245,7 +445,13 @@ fn validate_plan(words: &[u32]) -> Option<u32> {
     let mode = words[28];
     let maps = if mode == UNION { 2 } else { 3 };
     let start = end.checked_add(words[29] as usize)?;
-    if mode > CARVE
+    let k = f32::from_bits(words[30]);
+    if mode > JOIN
+        || !k.is_finite()
+        || k < 0.
+        || words[31] > 1
+        || (mode == JOIN && k == 0.)
+        || (mode == UNION && k != 0.)
         || (words[29] > 0 && (mode == UNION || count == 0))
         || words
             .get(end..start)?
@@ -277,10 +483,46 @@ fn validate_plan(words: &[u32]) -> Option<u32> {
 }
 
 impl Selection {
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        self.bindings == other.bindings
+            && self.ordered.as_ref().map(|p| &p.buffer) == other.ordered.as_ref().map(|p| &p.buffer)
+    }
+
+    /// The geometry storage survives a same-device renderer rebuild. Only
+    /// the sampler and trace uniforms belong to the replacement renderer.
+    pub fn rebind(&mut self, device: &wgpu::Device, volume: &SculptVolume) {
+        self.bindings = if let Some(texture) = &self.texture {
+            trace_bindings(
+                device,
+                &volume.trace_layout,
+                &volume.params,
+                &texture.create_view(&Default::default()),
+                &volume.sampler,
+            )
+        } else {
+            volume.bindings.clone()
+        };
+    }
+
+    pub fn ordered_bounds(&self) -> Option<Aabb> {
+        Some(
+            self.ordered
+                .as_ref()?
+                .original
+                .union(&self.ordered_footprint()?),
+        )
+    }
+
     /// A carving mask covers the entire stationary target. Moving the tool
     /// changes neither that footprint nor any of the three cached fields.
     pub fn fixed_footprint(&self) -> bool {
         self.mode == CARVE
+    }
+
+    // Snapshot the release, before another gesture replaces the live pose.
+    // The two program tables remain valid for every rigid pose.
+    pub fn ordered_footprint(&self) -> Option<Aabb> {
+        Some(self.ordered.as_ref()?.posed_bounds(self.pose.as_ref()?))
     }
 
     pub fn new(
@@ -291,6 +533,26 @@ impl Selection {
         words: &[u32],
         previous: Option<(&Self, &wgpu::Queue)>,
     ) -> Option<Self> {
+        if words.get(1) == Some(&super::ordered::MAGIC) {
+            let program = super::ordered::Program::new(device, words)?;
+            return Some(Self {
+                id,
+                revision,
+                grids: [RegionParams::zeroed(); 3],
+                mode: super::ordered::MODE,
+                bindings: volume.bindings.clone(),
+                blend: Blend::default(),
+                count: 0,
+                local_count: 0,
+                reused: 0,
+                texture: None,
+                pending: None,
+                bytes: program.buffer.size(),
+                ordered: Some(program),
+                baked: 0,
+                pose: None,
+            });
+        }
         let count = validate_plan(words)?;
         let mode = words[28];
         let maps = if mode == UNION { 2 } else { 3 };
@@ -353,7 +615,7 @@ impl Selection {
             let mut encoder = device.create_command_encoder(&Default::default());
             for (z, depth) in [(0, 16), (pages, 8 * reused.div_ceil(BRICKS_PER_SLAB))] {
                 let origin = wgpu::Origin3d { x: 0, y: 0, z };
-                let mut src = old.texture.as_image_copy();
+                let mut src = old.texture.as_ref()?.as_image_copy();
                 let mut dst = texture.as_image_copy();
                 src.origin = origin;
                 dst.origin = origin;
@@ -405,21 +667,34 @@ impl Selection {
             revision,
             grids,
             mode,
+            blend: Blend {
+                radius: f32::from_bits(words[30]) as f64,
+                scales: words[31] != 0,
+            },
             bindings,
             count,
             local_count,
             reused,
-            texture,
+            texture: Some(texture),
+            ordered: None,
             pending: (count > 0).then_some(pending),
             baked: 0,
             bytes: u64::from(depth) * 128 * 128 * 8,
             pose: None,
-            refill_pose: None,
         })
     }
 
+    pub fn covers(&self, poses: &[Mat4]) -> bool {
+        if let Some(program) = &self.ordered {
+            return poses.len() == program.copies
+                && (0.5 - 1e-8..=2. + 1e-8).contains(&poses[0].x_axis.truncate().length());
+        }
+        (1..=MAX_INSTANCES).contains(&poses.len())
+            && self.blend.covers(poses[0].x_axis.truncate().length())
+    }
+
     pub fn ready(&self) -> bool {
-        self.pending.is_none()
+        self.pending.is_none() && (self.ordered.is_none() || self.baked > 0)
     }
 
     pub fn bake(
@@ -428,6 +703,11 @@ impl Selection {
         queue: &wgpu::Queue,
         volume: &SculptVolume,
     ) -> u32 {
+        if self.ordered.is_some() {
+            // Uploaded directly. Notify the editor on its usual bake tick.
+            self.baked = 1;
+            return 0;
+        }
         let Some(bindings) = &self.pending else {
             return 0;
         };
@@ -453,20 +733,43 @@ impl Selection {
         count
     }
 
-    pub fn params(&self, focus: Vec3) -> Params {
+    pub fn params(&self, focus: Vec3, previous: Option<Aabb>) -> Params {
         let mut params = Params::zeroed();
-        params.flags = [0, 0, self.mode, 2];
+        let poses = self.pose.as_ref().unwrap();
+        // Keep x/y free for the common hit material flags.
+        params.flags = [0, 0, self.mode | ((poses.len() as u32 - 1) << 3), 2];
         params.regions[..3].copy_from_slice(&self.grids);
-        let inverse =
-            self.pose.or(self.refill_pose).unwrap().inverse() * Mat4::from_translation(focus);
-        let object = &mut params.regions[0];
-        object.warp = inverse.row(0).as_vec4().to_array();
-        object.motion = inverse.row(1).as_vec4().to_array();
-        object.scale = inverse.row(2).as_vec4().to_array();
+        let scale = if self.blend.scales {
+            poses[0].x_axis.truncate().length()
+        } else {
+            1.
+        };
+        params.regions[3].grid[0] = (self.blend.radius * scale) as f32;
+        for (region, pose) in params.regions.iter_mut().zip(poses) {
+            let inverse = pose.inverse() * Mat4::from_translation(focus);
+            region.warp = inverse.row(0).as_vec4().to_array();
+            region.motion = inverse.row(1).as_vec4().to_array();
+            region.scale = inverse.row(2).as_vec4().to_array();
+        }
         for grid in &mut params.regions[1..3] {
             for (axis, d) in focus.to_array().into_iter().enumerate() {
                 grid.grid[axis] -= d as f32;
             }
+        }
+        if let Some(program) = &self.ordered {
+            let bounds = program
+                .original
+                .union(&program.posed_bounds(poses))
+                .union(&previous.unwrap_or_else(Aabb::empty));
+            let region = &mut params.regions[0];
+            region.grid = (bounds.min - focus)
+                .extend(poses[0].x_axis.truncate().length())
+                .as_vec4()
+                .to_array();
+            region.disk = (bounds.max - focus)
+                .extend(program.spacing)
+                .as_vec4()
+                .to_array();
         }
         params
     }
@@ -476,6 +779,48 @@ impl Selection {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn sculpted_microphone_keeps_local_pages_and_replans_the_world() {
+        use sdf_core::{Symmetry, sculpt_document};
+        let model =
+            Model::from_json(include_str!("../../../../web/models/microphone.json")).unwrap();
+        let mut list = model.compile().unwrap();
+        let h = 0.125 / 7.;
+        let base = plan_selection(&model, "gain_control", h, 0).unwrap();
+        let count = validate_plan(&base).unwrap();
+        let local = base[HEADER..HEADER + count as usize * RECORD]
+            .chunks_exact(RECORD)
+            .filter(|r| r[0] >> 18 == 0)
+            .count() as u32;
+        let symmetry = Symmetry::new(1, Vec3::new(0.1, 0., 0.)).unwrap();
+        let center = Vec3::new(0.32, 0., 2.);
+        list.push(EditOp::Union, Node::mirrored_sphere(symmetry, center, 0.2));
+        list.push(
+            EditOp::Subtract,
+            Node::mirrored_sphere(symmetry, center, 0.13),
+        );
+        let mut doc = sculpt_document::SculptDocument {
+            scene: "sculpt",
+            model: Some(model),
+            list,
+        };
+        let plan = plan_project_selection(&doc, "gain_control", h, local).unwrap();
+        assert!(validate_plan(&plan).is_some());
+        assert_eq!(plan[3], local);
+        assert_eq!(plan[28], EXCLUDE);
+        assert_eq!(plan[7], base[7]);
+        assert!(local > 0);
+        // The same 129-dab document that used to be refused can still
+        // share the local atlas. All additions live in a flat union.
+        for _ in 2..129 {
+            doc.list
+                .push(EditOp::Union, Node::translate(center, Node::sphere(0.2)));
+        }
+        let plan = plan_project_selection(&doc, "gain_control", h, local).unwrap();
+        assert!(validate_plan(&plan).is_some());
+        assert_eq!(plan[3], local);
+    }
 
     #[test]
     fn microphone_plan_has_distinct_local_and_restoration_pages() {
@@ -518,6 +863,7 @@ mod tests {
             Model::from_json(include_str!("../../../../web/models/microphone.json")).unwrap();
         for (id, mode) in [
             ("front_and_back_even", CARVE),
+            ("wrap_left_0_even", CARVE),
             ("metal_screen_trim", INTERSECT),
             ("thumb_dish", CARVE),
             ("dial", EXCLUDE),
@@ -542,6 +888,46 @@ mod tests {
             assert_eq!(fresh[3], local);
             assert_eq!(fresh[28], mode);
         }
+    }
+
+    #[test]
+    fn smooth_model_uses_signed_bands_for_each_operand() {
+        let model = Model::from_json(include_str!("../../../../web/models/blends.json")).unwrap();
+        for (id, mode, scales) in [
+            ("join", JOIN, true),
+            ("base", JOIN, false),
+            ("scoop", CARVE, true),
+            ("block", EXCLUDE, false),
+            ("column", INTERSECT, false),
+            ("trim", INTERSECT, true),
+        ] {
+            let mut words = plan_selection(&model, id, 0.125 / 7., 0).unwrap();
+            let n = validate_plan(&words).unwrap();
+            assert!(n > 0);
+            assert_eq!(words[28], mode);
+            assert_eq!(words[31], u32::from(scales));
+            assert_eq!(words[7], (0.125_f32 / 7.).to_bits(), "{id}");
+            let blend = Blend {
+                radius: f32::from_bits(words[30]) as f64,
+                scales,
+            };
+            assert!(blend.radius > 0.);
+            assert!(blend.covers(1.));
+            assert_eq!(blend.covers(0.45), scales);
+            assert_eq!(blend.covers(2.2), !scales);
+            assert_eq!(blend.band(mode, 0)[1] > 0., matches!(mode, JOIN | CARVE));
+            assert_eq!(blend.band(mode, 2)[1] > 0., matches!(mode, JOIN | EXCLUDE));
+            words[30] = f32::NAN.to_bits();
+            assert!(validate_plan(&words).is_none());
+        }
+    }
+
+    #[test]
+    fn band_of_a_stretched_sphere_reaches_past_its_original_bounds() {
+        let solid = Node::scale(Vec3::new(4., 1., 1.), Node::sphere(1.));
+        let p = Vec3::new(4.6, 0., 0.);
+        assert!(solid.eval(p) < 0.2 && solid.aabb().expand(0.2).max.x < p.x);
+        assert!(band_bounds(&solid, 0.2).max.x > p.x);
     }
 
     #[test]

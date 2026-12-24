@@ -35,7 +35,7 @@ fn bake_selection(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wo
     // All interior pages are disjoint from sampled slots. Fill the sparse
     // list once, using the lanes of the first batch without allocating bricks.
     if (sculpt_params.flags.x == 0u) {
-        let start = 30u + hit_materials[0] * 6u;
+        let start = 32u + hit_materials[0] * 6u;
         let lane = gid.x * 64u + gid.y * 8u + gid.z;
         for (var i = lane; i < hit_materials[29]; i += groups.x * 256u) {
             let page = selection_page(hit_materials[start + i]);
@@ -52,7 +52,7 @@ fn bake_selection(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_wo
     for (var channel = 0u; channel < 4u; channel++) {
         let index = first_index + channel;
         if (index >= hit_materials[0]) { break; }
-        let record = 30u + index * 6u;
+        let record = 32u + index * 6u;
         let key = hit_materials[record];
         let region = sculpt_params.regions[key >> 18u];
         let cell = vec3<u32>(key & 63u, (key >> 6u) & 63u, (key >> 12u) & 63u);

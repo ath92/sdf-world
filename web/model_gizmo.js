@@ -1,5 +1,3 @@
-import { parentAxis } from './model_parts.js';
-
 const axes = ['X', 'Y', 'Z'];
 const dot = (a, b) => a.reduce((sum, n, i) => sum + n * b[i], 0);
 const clamp = (x, min, max) => Math.min(max, Math.max(min, x));
@@ -7,7 +5,7 @@ const clamp = (x, min, max) => Math.min(max, Math.max(min, x));
 // Project with the same basis as Workspace.pick_part. Only redraw when the
 // presented camera or edit changes. Keep handles usable on tiny features.
 export function installGizmo(svg, commit, preview) {
-  let state, frame, lastCamera, drag, handles;
+  let state, frame, lastCamera, drag, handles, updateCopies;
   const label = svg.nextElementSibling;
   function update(next) {
     cancelAnimationFrame(frame);
@@ -24,18 +22,19 @@ export function installGizmo(svg, commit, preview) {
       drag.dirty = false;
       preview(drag.i, drag.value, drag.timestamp);
     }
-    const { workspace, bounds, path, tool, axis } = state;
+    const { workspace, copies, instance, path, tool, axis } = state;
+    const active = copies[instance];
     const c = workspace.model_camera();
     const key = [innerWidth, innerHeight, ...c].join();
     if (key === lastCamera) return;
     lastCamera = key;
     const right = c.slice(3, 6), up = c.slice(6, 9), forward = c.slice(9, 12);
-    const center = [0,1,2].map(i => (bounds[i] + bounds[i+3]) / 2 - c[i]);
+    const center = active.center.map((n,i) => n - c[i]);
     const depth = dot(center, forward);
     if (depth <= 0) return svg.replaceChildren();
     const unit = c[12] / depth;
     const x = innerWidth/2 + dot(center,right)*unit, y = innerHeight/2 - dot(center,up)*unit;
-    const radius = clamp(Math.max(...[0,1,2].map(i => bounds[i+3]-bounds[i])) * unit/2 + 10, 44, 160);
+    const radius = clamp(active.size * unit/2 + 10, 44, 160);
     let shapes = '';
     handles = [];
     function handle(i, dx, dy, end) {
@@ -46,7 +45,7 @@ export function installGizmo(svg, commit, preview) {
     if (tool === 'Move') {
       shapes = `<circle r="${radius}" class="part-halo"/>`;
       for (let i=0; i<3; i++) {
-        const v = parentAxis(path, i);
+        const v = active.axes[i];
         const vx = dot(v, right) - dot(center,right)*dot(v,forward)/depth;
         const vy = -dot(v, up) + dot(center,up)*dot(v,forward)/depth;
         const length = Math.hypot(vx,vy);
@@ -62,7 +61,7 @@ export function installGizmo(svg, commit, preview) {
         handles.at(-1).unit *= length;
       }
     } else if (tool === 'Rotate') {
-      const r = Math.max(54,radius), angle = path.at(-1).rotate[axis]*Math.PI/180 - Math.PI/4;
+      const r = Math.max(54,radius), angle = (active.reflected ? -1 : 1)*path.at(-1).rotate[axis]*Math.PI/180 - Math.PI/4;
       const dx = r*Math.cos(angle), dy = r*Math.sin(angle);
       handle(axis,dx,dy,`<circle r="${r}" fill="none"/><circle r="${r}" fill="none" stroke="transparent" stroke-width="26"/>
         <path d="M0 0L${dx} ${dy}"/><circle cx="${dx}" cy="${dy}" r="10"/>`);
@@ -71,7 +70,25 @@ export function installGizmo(svg, commit, preview) {
       shapes = `<rect x="${-r}" y="${-r}" width="${2*r}" height="${2*r}" rx="7" class="part-halo"/>`;
       handle(0,r,-r,`<path d="M0 0 L${r} ${-r}"/><rect x="${r-9}" y="${-r-9}" width="18" height="18" rx="4"/>`);
     }
-    svg.innerHTML = `<g transform="translate(${x} ${y})"><g class="part-guide">${shapes}<circle r="6"/></g></g>`;
+    // A linked copy is a visual guide only. Do not steal pointer events
+    // from the active axes when the two projections overlap.
+    const linked = copies.filter(copy => copy !== active);
+    svg.innerHTML = linked.map(() => `<g class="part-linked" aria-hidden="true">
+      <circle class="part-halo"/><circle r="4"/></g>`).join('') + `<g transform="translate(${x} ${y})"><g class="part-guide">${shapes}<circle r="6"/></g></g>`;
+    const markers = svg.querySelectorAll('.part-linked');
+    updateCopies = (axis = 0, offset = 0, factor = 1) => {
+      markers.forEach((g, i) => {
+        const copy = linked[i];
+        const p = copy.center.map((v,j) => v-c[j]+copy.axes[axis][j]*offset);
+        const z = dot(p, forward);
+        g.style.display = z > 0 ? '' : 'none';
+        if (z <= 0) return;
+        const u = c[12]/z;
+        g.setAttribute('transform', `translate(${innerWidth/2+dot(p,right)*u} ${innerHeight/2-dot(p,up)*u})`);
+        g.firstElementChild.setAttribute('r', clamp(copy.size*u/2+10,44,160)*factor);
+      });
+    };
+    updateCopies();
   }
   svg.onpointerdown = e => {
     const target = e.target.closest('[data-handle]');
@@ -89,16 +106,18 @@ export function installGizmo(svg, commit, preview) {
     let transform, suffix = '';
     if (tool === 'Move') {
       drag.value = path.at(-1).center[i] + along/unit;
+      updateCopies(i, along/unit);
       const length = Math.hypot(dx,dy);
       transform = `translate(${along*dx/length} ${along*dy/length})`;
     } else if (tool === 'Scale') {
       drag.value = Math.max(.01, 1 + along/Math.hypot(dx,dy));
+      updateCopies(i, 0, drag.value);
       transform = 'scale(' + drag.value + ')';
       suffix = '×';
     } else {
       const a = Math.atan2(e.clientY-y, e.clientX-x) - Math.atan2(startY-y,startX-x);
       const degrees = Math.atan2(Math.sin(a),Math.cos(a))*180/Math.PI;
-      drag.value = path.at(-1).rotate[i] + degrees;
+      drag.value = path.at(-1).rotate[i] + (state.copies[state.instance].reflected ? -degrees : degrees);
       transform = 'rotate(' + degrees + ')';
       suffix = '°';
     }

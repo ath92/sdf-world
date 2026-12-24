@@ -41,14 +41,29 @@ struct PendingSelection {
     latest_scale: f64,
 }
 
+impl PendingBase {
+    pub(super) fn rebuild_preview(
+        &self,
+        renderer: &ClipmapRenderer,
+        model: &Model,
+        revision: sdf_core::RevisionRef,
+    ) -> Option<sdf_gpu::CommittedPreview> {
+        // A newer accepted release may have overtaken the failed revision.
+        // Reconstruct from the document, never a transient drag sample.
+        let selection = self.selection.as_ref()?;
+        renderer.committed_pose(&selection.id, selection.pose(model, 1.)?, revision)
+    }
+}
+
 impl PendingSelection {
-    fn pose(&self, model: &Model, factor: f64) -> Option<sdf_core::Mat4> {
-        model.part_pose(&self.id, 0, None, None, self.latest_scale * factor)
+    fn pose(&self, model: &Model, factor: f64) -> Option<Vec<sdf_core::Mat4>> {
+        model.part_poses(&self.id, 0, None, None, self.latest_scale * factor)
     }
 }
 
 #[derive(Default)]
 pub(super) struct ModelDrag {
+    pub moving_until: Option<Instant>,
     pub pending: Option<(ModelSample, f64)>,
     // Keep the most recent pose even if the user stops moving while we bake.
     pub when_ready: Option<(ModelSample, f64)>,
@@ -56,7 +71,7 @@ pub(super) struct ModelDrag {
 
 pub(super) enum ModelSample {
     Source(String),
-    Pose(String, sdf_core::Mat4),
+    Pose(String, Vec<sdf_core::Mat4>),
 }
 
 impl ProjectState {
@@ -147,6 +162,19 @@ impl App {
                 return;
             }
         };
+        // Deformed poses can be expensive to trace. Let the same GPU
+        // pressure signal as navigation pace rays while the pose moves.
+        if cached
+            && self
+                .renderer
+                .as_ref()
+                .and_then(|r| r.published_revision())
+                .is_some_and(|r| r.list.has_deformation())
+        {
+            if let Some(drag) = self.project.drag.as_mut() {
+                drag.moving_until = Some(Instant::now() + TURN_QUALITY_HOLD);
+            }
+        }
         self.sculpt_trace = None;
         if let (Some(perf), Some(start)) = (&self.perf, start) {
             perf.span(
@@ -231,13 +259,6 @@ impl App {
                 self.status = reason;
                 self.project.model_edited();
             }
-        } else if let (Some(s), Some(renderer), Some(model)) =
-            (pending.selection, &mut self.renderer, &self.project.model)
-        {
-            // The new object atlas already incorporates any committed scale.
-            if let Some(pose) = model.part_pose(&s.id, 0, None, None, 1.) {
-                renderer.retain_selection_for_refill(&s.id, pose);
-            }
         }
     }
 
@@ -301,7 +322,7 @@ impl App {
             let bounds = change.old_aabb.unwrap().union(&change.new_aabb.unwrap());
             let renderer = self.renderer.as_mut().ok_or("No renderer")?;
             let cached = selection.is_some_and(|(id, scale)| {
-                next.part_pose(id, 0, None, None, scale)
+                next.part_poses(id, 0, None, None, scale)
                     .is_some_and(|pose| renderer.set_selection_pose(id, pose))
             });
             if (cached
@@ -468,16 +489,29 @@ impl Workspace {
         let list = &app.renderer.as_ref()?.published_revision()?.list;
         let hit =
             sdf_core::inspection::probe_ray(app.project.model.as_ref()?, list, &ray).ok()??;
-        hit.contributions.into_iter().next().map(|(id, _)| id)
+        let (id, _) = hit.contributions.into_iter().next()?;
+        let instance = app
+            .project
+            .model
+            .as_ref()?
+            .hit_instance(&id, hit.position.into())?;
+        Some(serde_json::json!([id, instance]).to_string())
     }
 
-    pub fn part_bounds(&self, id: &str) -> Result<Vec<f64>, JsValue> {
+    /// One center, size and three world-space translation axes per linked copy.
+    pub fn part_handles(&self, id: &str) -> Result<String, JsValue> {
         let app = self.0.borrow();
         let model = app.project.model.as_ref().ok_or("No model")?;
-        let bounds = model.isolate(id)?.compile()?.to_node().aabb();
-        let mut result = bounds.min.to_array().to_vec();
-        result.extend(bounds.max.to_array());
-        Ok(result)
+        let handles = model.part_handles(id).ok_or("Unknown part")?;
+        let values: Vec<_> = handles.into_iter().map(|(bounds,frame)| {
+            serde_json::json!({
+                "center": bounds.center().to_array(),
+                "size": bounds.size().max_element(),
+                "axes": [frame.x_axis.truncate().to_array(),frame.y_axis.truncate().to_array(),frame.z_axis.truncate().to_array()],
+                "reflected": frame.determinant()<0.,
+            })
+        }).collect();
+        Ok(serde_json::Value::Array(values).to_string())
     }
 
     /// Camera basis and focal length in CSS pixels, matching pick_ray.
@@ -510,14 +544,7 @@ impl Workspace {
         let Some(r) = renderer.published_revision() else {
             return 0.;
         };
-        if !app
-            .project
-            .model
-            .as_ref()
-            .is_some_and(|m| m.part_ids().count() == r.list.len())
-            || r.list.has_explicit_materials()
-            || r.list.has_deformation()
-        {
+        if app.project.model.is_none() || r.list.has_explicit_materials() {
             return -1.;
         }
         renderer.level_frame(0).map_or(-1., |(_, brick)| brick / 7.)
@@ -527,14 +554,10 @@ impl Workspace {
         let mut app = self.0.borrow_mut();
         // Keep showing a committed release until the world catches up, even
         // when the user has selected something else in the meantime.
-        let pending = app.project.pending_base.as_mut();
-        let publishing = pending.is_some();
-        if let Some(p) = pending {
-            p.selection = None;
-        }
+        let publishing = app.project.pending_base.is_some();
         if let Some(renderer) = &mut app.renderer {
             if publishing {
-                renderer.cancel_selection_handoff();
+                renderer.stop_waiting_for_selection();
             } else {
                 renderer.discard_selection();
             }
@@ -549,26 +572,50 @@ impl Workspace {
             .is_some_and(|r| r.selection_ready(id))
     }
 
-    /// The authored model may already be several gestures ahead. Prepare
-    /// the footprint for the exact revision about to enter the world atlas.
+    /// Brush history is deliberately absent from shape_source(). Pair the
+    /// exact worker input with either the published or the incoming revision.
+    pub fn selection_document(&self, id: &str, incoming: bool) -> Result<Vec<u32>, JsValue> {
+        let app = self.0.borrow();
+        let renderer = app.renderer.as_ref().ok_or("No renderer")?;
+        let model = app.project.model.as_ref().ok_or("No model")?;
+        let (model, revision) = if incoming {
+            let pending = app
+                .project
+                .pending_base
+                .as_ref()
+                .ok_or("No pending model")?;
+            let (target, _) = renderer
+                .selection_handoff_request(id)
+                .ok_or("Selection changed")?;
+            (pending.in_flight.as_ref().map_or(model, |p| &p.0), target)
+        } else {
+            (
+                model,
+                renderer.published_revision().ok_or("No published model")?,
+            )
+        };
+        Ok(sculpt_document::encode_project(
+            "sculpt",
+            &revision.list,
+            Some(model),
+        )?)
+    }
+
     pub fn selection_handoff(&self, id: &str) -> Option<String> {
         let app = self.0.borrow();
         let renderer = app.renderer.as_ref()?;
-        let (number, local) = renderer.selection_handoff_request(id)?;
+        let (target, local) = renderer.selection_handoff_request(id)?;
         let pending = app.project.pending_base.as_ref()?;
         let selected = pending.selection.as_ref()?;
-        let model = pending
-            .in_flight
-            .as_ref()
-            .map(|p| &p.0)
-            .or(app.project.model.as_ref())?;
         let spacing = renderer.level_frame(0)?.1 / 7.;
         let reuse = if selected.queued_scale == 1. {
             local
         } else {
             0
         };
-        Some(serde_json::json!({"number":number,"source":model.to_json(),"spacing":spacing,"reuse":reuse}).to_string())
+        Some(
+            serde_json::json!({"number":target.number,"spacing":spacing,"reuse":reuse}).to_string(),
+        )
     }
 
     pub fn stage_selection(&self, id: &str, number: f64, data: &[u32], started: f64) {
@@ -591,8 +638,8 @@ impl Workspace {
         }
     }
 
-    pub fn prepare_selection(&self, id: String, source: &str, data: &[u32], started: f64) -> bool {
-        if self.selection_spacing() <= 0. || self.shape_source().as_deref() != Some(source) {
+    pub fn prepare_selection(&self, id: String, changes: u32, data: &[u32], started: f64) -> bool {
+        if self.selection_spacing() <= 0. || self.model_changes() != changes {
             return false;
         }
         let mut app = self.0.borrow_mut();
@@ -643,7 +690,7 @@ impl Workspace {
         };
         let scale = base_scale * if tool == "Scale" { value } else { 1. };
         let Some(pose) = app.project.model.as_ref().and_then(|model| {
-            model.part_pose(
+            model.part_poses(
                 id,
                 axis,
                 (tool == "Move").then_some(value),
@@ -653,7 +700,15 @@ impl Workspace {
         }) else {
             return false;
         };
-        let ready = app.renderer.as_ref().is_some_and(|r| r.selection_ready(id));
+        let ready = app
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.selection_covers(id, &pose));
+        // Retiring a previous Grab during fine refill would also clear
+        // the new pose. Hand ownership to Model on the first sample.
+        if app.project.drag.is_none() {
+            app.clear_sculpt_volume();
+        }
         let drag = app.project.drag.get_or_insert_with(ModelDrag::default);
         let sample = Some((ModelSample::Pose(id.to_owned(), pose), timestamp));
         if ready {
@@ -908,6 +963,19 @@ pub fn shape_fit(
         serde_json::json!({"model": result.model, "before": result.before, "after": result.after})
             .to_string(),
     )
+}
+
+#[wasm_bindgen]
+pub fn shape_project_selection(
+    document: &[u32],
+    id: &str,
+    spacing: f64,
+    reuse: u32,
+) -> Result<Vec<u32>, JsValue> {
+    let project = sculpt_document::decode(document)?;
+    Ok(sdf_gpu::plan_project_selection(
+        &project, id, spacing, reuse,
+    )?)
 }
 
 #[wasm_bindgen]

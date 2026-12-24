@@ -49,16 +49,3 @@ export function proposedModel(source, edits) {
   // Rust validates depth, unique ids, shape fields and world limits before display.
   return next;
 }
-
-export function parentAxis(path, index) {
-  const v = [0, 0, 0];
-  v[index] = 1;
-  for (const parent of path.slice(0, -1).reverse()) {
-    parent.rotate.forEach((angle, axis) => {
-      const c = Math.cos(angle * Math.PI / 180), s = Math.sin(angle * Math.PI / 180);
-      const a = (axis + 1) % 3, b = (axis + 2) % 3;
-      [v[a], v[b]] = [c * v[a] - s * v[b], s * v[a] + c * v[b]];
-    });
-  }
-  return v;
-}
