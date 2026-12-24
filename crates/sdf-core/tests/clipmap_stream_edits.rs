@@ -412,6 +412,96 @@ fn a_retained_brick_whose_field_changes_outside_the_edit_box_is_rebaked() {
 }
 
 #[test]
+fn progressive_model_publication_tracks_the_new_footprint_until_refilled() {
+    let scene = Node::sphere(0.65);
+    let config = ClipmapConfig {
+        coverage: Coverage::RingRegions(1),
+        ..config(3, 4.)
+    };
+    let clipmap = Clipmap::around(config, Vec3::ZERO).unwrap();
+    let capacity = atlas_capacity(512);
+    let plan = ClipmapPlan::plan(&scene, clipmap, capacity).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, capacity).unwrap();
+    stream.set_revision(initial_revision(&scene));
+    stream.seed_bounds().unwrap();
+    stream.set_progressive_edit_min_cells(Some(1));
+    let mut session = EditSession::new(scene.clone())
+        .unwrap()
+        .rebased(EditList::new(Node::translate(Vec3::X * 0.25, scene)));
+    let target = session.freeze();
+    assert!(stream.queue_revision(target.clone()));
+    stream.maybe_recenter(Vec3::ZERO).unwrap();
+    drain(
+        &mut stream,
+        &target.scene,
+        &target.list,
+        &target.index,
+        4096,
+    );
+    assert!(stream.publish().unwrap().edited);
+    assert!(stream.model_refill_pending());
+    assert!(!stream.deformation_refill_pending());
+    for _ in 0..256 {
+        if !stream.model_refill_pending() {
+            break;
+        }
+        stream.update_camera(view(), Vec3::ZERO);
+        drain(
+            &mut stream,
+            &target.scene,
+            &target.list,
+            &target.index,
+            4096,
+        );
+        if stream.ready_to_publish() {
+            stream.publish().unwrap();
+        }
+    }
+    assert!(!stream.model_refill_pending());
+}
+
+#[test]
+fn moving_a_generated_part_rebakes_nearby_samples_and_keeps_brush_history() {
+    let base = |x| {
+        let mut list = EditList::new(Node::sphere(0.2));
+        list.push(
+            EditOp::Union,
+            Node::translate(Vec3::new(x, 1.0, 1.0), Node::sphere(0.1)),
+        );
+        list
+    };
+    let mut stream = stream_at(&base(5.0).to_node(), Vec3::ZERO, 1, 64.0);
+    let domain = stream.clipmap().level(0).unwrap().domain().unwrap();
+    let cell = domain.index(32, 32, 32);
+    let mut session = EditSession::from_edit_list(base(5.0));
+    let handle = session.add(
+        EditOp::Union,
+        Node::translate(-Vec3::splat(3.0), Node::sphere(0.7)),
+    );
+    let initial = session.freeze();
+    apply_revision(&mut stream, &initial, 256);
+    let original = cpu_bake(&initial.list, &domain, cell).unwrap();
+    for x in [1.9, 5.0] {
+        session = session.rebased(base(x));
+        let revision = session.freeze();
+        assert_eq!(revision.authored, [handle]);
+        assert_eq!(revision.scope, RevisionScope::Local);
+        assert_eq!(revision.changes[0].kind, ChangeKind::Base);
+        assert_eq!(
+            cpu_bake(&revision.list, &domain, cell).unwrap() == original,
+            x == 5.0
+        );
+        assert!(apply_revision(&mut stream, &revision, 256).contains(&(0, cell)));
+        assert_matches_fresh(&stream, &revision.scene, 1, 64.0);
+    }
+    assert!(session.undo());
+    let undone = session.freeze();
+    assert!(undone.authored.is_empty());
+    apply_revision(&mut stream, &undone, 256);
+    assert_matches_fresh(&stream, &undone.scene, 1, 64.0);
+}
+
+#[test]
 fn moves_clear_the_old_region_and_undo_restores_it() {
     let base = Node::sphere(1.0);
     let mut stream = stream_at(&base, Vec3::ZERO, 2, 8.0);

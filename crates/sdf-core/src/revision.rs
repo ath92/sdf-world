@@ -40,6 +40,9 @@ pub enum ChangeKind {
     Add,
     Remove,
     Replace,
+    /// One generated operand changed without reordering the base. The handle
+    /// is zero. Its old and new boxes seed a regional rebake of the whole fold.
+    Base,
     /// An exact region of changed coordinates, independent of the CSG fold.
     Deform,
 }
@@ -73,6 +76,7 @@ impl EditChange {
             ChangeKind::Remove => "remove",
             ChangeKind::Replace => "replace",
             ChangeKind::Deform => "deform",
+            ChangeKind::Base => "base",
         }
     }
 
@@ -80,7 +84,7 @@ impl EditChange {
     /// operator stays the same.
     pub fn is_local(self) -> bool {
         self.kind == ChangeKind::Deform
-            || self.last
+            || (self.last || self.kind == ChangeKind::Base)
                 && !self.material_changed
                 && supports_dominance(self.op)
                 && self.old_op.is_none_or(|op| op == self.op)
@@ -375,6 +379,7 @@ impl SceneRevision {
     }
 }
 
+#[derive(Clone)]
 struct AuthoredEdit {
     handle: EditHandle,
     op: EditOp,
@@ -389,6 +394,7 @@ fn valid_handles(handles: impl IntoIterator<Item = EditHandle>) -> bool {
         .all(|handle| handle != 0 && handle != EditHandle::MAX && seen.insert(handle))
 }
 
+#[derive(Clone)]
 enum UndoAction {
     /// Undo of an add: drop the handle.
     Remove(EditHandle),
@@ -481,6 +487,7 @@ fn mapped_node(node: &Node, field: Option<&Arc<DeformField>>) -> Node {
 }
 
 /// A generated base with an ordered, handle-addressed authored suffix.
+#[derive(Clone)]
 pub struct EditSession {
     base: Node,
     /// The base flattened once. Its edit ids never move.
@@ -537,6 +544,51 @@ impl EditSession {
             dirty_positions: Vec::new(),
             index_topology_dirty: false,
         }
+    }
+
+    /// Stage a new generated prefix. The caller
+    /// preserves baked edits and deformation in the supplied base. The live
+    /// brush suffix, handles and undo log remain independent of the old session.
+    pub fn rebased(&self, base: EditList) -> Self {
+        let mut next = self.clone();
+        next.base = base.to_node();
+        next.base_list = base;
+        next.index_topology_dirty = true;
+        next.pending.clear();
+        // Keep only a single, finite operand replacement on the local path.
+        // Structural changes still require a freshly built renderer.
+        if self.pending.is_empty() && self.base_list.len() == next.base_list.len() {
+            let mut changed = self
+                .base_list
+                .edits()
+                .iter()
+                .zip(next.base_list.edits())
+                .enumerate()
+                .filter(|(_, (a, b))| a.node != b.node || a.op != b.op || a.material != b.material);
+            if let Some((position, (a, b))) = changed.next() {
+                if changed.next().is_none()
+                    && a.aabb.is_finite()
+                    && b.aabb.is_finite()
+                    && a.op == b.op
+                    && supports_dominance(a.op)
+                    && a.material == b.material
+                {
+                    let margin = next.base_list.max_blend_radius();
+                    next.pending.push(EditChange {
+                        kind: ChangeKind::Base,
+                        handle: 0,
+                        position,
+                        op: b.op,
+                        old_op: Some(a.op),
+                        old_aabb: Some(a.aabb.expand(margin)),
+                        new_aabb: Some(b.aabb.expand(margin)),
+                        last: false,
+                        material_changed: false,
+                    });
+                }
+            }
+        }
+        next
     }
 
     pub fn base(&self) -> &Node {
@@ -1204,6 +1256,20 @@ pub(crate) fn authored_node(
         .map(|edit| (edit.op, &edit.node))
 }
 
+/// A difference is max(a, -b), so a alone is a lower bound. Keep that
+/// bound through monotone operators to avoid evaluating every repeated
+/// perforation on every neighboring brick. Stop at non-monotone operators.
+fn generated_lower_bound(node: &Node) -> Node {
+    match node {
+        Node::Difference { a, .. } | Node::SmoothDifference { a, .. } => generated_lower_bound(a),
+        Node::Transform { transform, child } => {
+            Node::transform(*transform, generated_lower_bound(child))
+        }
+        Node::Union(children) => Node::union(children.iter().map(generated_lower_bound)),
+        _ => node.clone(),
+    }
+}
+
 /// Old and new operator/node pairs for the changed edits.
 ///
 /// The interval proof evaluates these nodes directly over a brick, which is far
@@ -1226,6 +1292,16 @@ pub fn proof_edits_for(
     }
     let mut edits = Vec::with_capacity(changes.len() * 2);
     for change in changes {
+        if change.kind == ChangeKind::Base {
+            // Generated roots have stable positions, not authored handles.
+            // Either pose can affect stored distances beyond its zero set.
+            for revision in published.into_iter().chain([target]) {
+                if let Some(edit) = revision.list.edits().get(change.position) {
+                    edits.push((edit.op, generated_lower_bound(&edit.node)));
+                }
+            }
+            continue;
+        }
         if let Some((op, node)) = authored_node(target, change.handle) {
             edits.push((op, node.clone()));
         }

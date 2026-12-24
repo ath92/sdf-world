@@ -1508,6 +1508,15 @@ impl ClipmapStream {
     /// for cells in this revision's influence, never unrelated camera work or
     /// a level the viewer has deliberately suspended.
     pub fn deformation_refill_pending(&self) -> bool {
+        self.edit_refill_pending(ChangeKind::Deform)
+    }
+
+    /// A transformed model part can also publish before its fine surface.
+    pub fn model_refill_pending(&self) -> bool {
+        self.edit_refill_pending(ChangeKind::Base)
+    }
+
+    fn edit_refill_pending(&self, kind: ChangeKind) -> bool {
         if self.holds_fine_regions() || self.missing_regions.first().is_none_or(Vec::is_empty) {
             return false;
         }
@@ -1524,7 +1533,7 @@ impl ClipmapStream {
         revision
             .changes
             .iter()
-            .filter(|change| change.kind == ChangeKind::Deform)
+            .filter(|change| change.kind == kind)
             .filter_map(|change| project_box(&domain, change.new_aabb.as_ref()?))
             .any(|b| {
                 let footprint = CellBox {
@@ -3076,6 +3085,15 @@ impl ClipmapStream {
     /// batch conservative and stall the queue.
     fn take_mutation(&mut self) -> Option<Mutation> {
         let revision = self.queued.pop_front()?;
+        if revision
+            .changes
+            .iter()
+            .any(|change| change.kind == ChangeKind::Base)
+        {
+            // The prefix length alone no longer identifies cached active sets.
+            self.base_active.clear();
+            self.base_active_len = None;
+        }
         Some(Mutation {
             changes: revision.changes.clone(),
             scope: revision.scope,
@@ -3444,7 +3462,13 @@ impl ClipmapStream {
                 // consume a slot if their bake finds a surface. The fine cells
                 // a progressive edit deferred need no coarse-stage slots; the
                 // region refill admits them in bounded batches later.
-                let needed = if mutation.scope == RevisionScope::Conservative {
+                // A moved generated group can span mostly empty cells, including
+                // the hollow interior. Reserve the actual retiring resident slots
+                // just as for conservative changes. The planner still checks
+                // every new allocation before publishing the transaction.
+                let needed = if mutation.scope == RevisionScope::Conservative
+                    || mutation.changes.iter().any(|c| c.kind == ChangeKind::Base)
+                {
                     dirty_resident
                 } else {
                     (dirty as usize).saturating_sub(skipped_fine_cells)
@@ -3610,6 +3634,7 @@ impl ClipmapStream {
 
             let mut boxes: Vec<CellBox> = Vec::new();
             let mut direct_cells: Vec<u32> = Vec::new();
+            let generated = matches!(changes, [c] if c.kind == ChangeKind::Base);
             if scope == RevisionScope::Conservative {
                 if edit_proofs.is_empty() {
                     let full = CellBox::new([0, 0, 0], [grid as u32 - 1; 3])
@@ -3661,9 +3686,9 @@ impl ClipmapStream {
                         "local revision has no influence box",
                     ));
                 }
-                if proof_edits.is_empty() {
-                    // No node to evaluate (shouldn't happen for a local change):
-                    // fall back to the geometric AABB seed.
+                if proof_edits.is_empty() || generated {
+                    // A removed prefix operand can expose a hidden surface
+                    // even where the published field was uniformly solid.
                     let projected = project_dirty_regions(&domain, &influences).map_err(|_| {
                         ClipmapError::InvalidConfig("invalid edit influence bounds")
                     })?;
@@ -3673,10 +3698,6 @@ impl ClipmapStream {
                         }
                     }
                 } else {
-                    // The changed nodes' own intervals dominate the field over a
-                    // brick, so the AABB seed is unnecessary: the proof seeds
-                    // exactly the bricks the edit can touch. The AABBs still
-                    // restrict which blocks are worth testing.
                     let bounds_for_op = {
                         let cells = levels[index].cells.as_deref().unwrap_or(&[]);
                         let proof_started = clock.map(Clock::now);
@@ -3737,6 +3758,29 @@ impl ClipmapStream {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if generated && scope == RevisionScope::Local {
+                // Both poses' zero sets were seeded above. Outside those boxes
+                // only occupied bricks store samples that could change. Avoid
+                // evaluating a complex generated operand over its whole interior.
+                for (cell, &slot) in cells.iter().enumerate() {
+                    if slot >= UNRESOLVED_SLOT || marked[cell] {
+                        continue;
+                    }
+                    let world = domain
+                        .brick_aabb(cell as u32)
+                        .expand(domain.h() * PRUNE_MARGIN_H);
+                    let published = match self.slot_bounds[slot as usize] {
+                        Some((lo, hi)) => PublishedBounds::Known(lo, hi),
+                        None => PublishedBounds::Unknown,
+                    };
+                    let samples = self.sample_bounds[slot as usize];
+                    if !edit_proofs.iter().all(|proof| {
+                        proof.leaves_unchanged_with_samples(&world, published, samples)
+                    }) {
+                        direct_cells.push(cell as u32);
                     }
                 }
             }
@@ -5366,6 +5410,13 @@ impl ClipmapStream {
             }
             self.slot_bounds[slot as usize] = None;
             self.reset_sample_bounds(slot);
+        }
+        if update
+            .revision
+            .as_ref()
+            .is_some_and(|r| r.changes.iter().any(|c| c.kind == ChangeKind::Base))
+        {
+            self.base_active.clear();
         }
         // The planners' arenas belong to the abandoned revision.
         for planner in &mut self.planners {

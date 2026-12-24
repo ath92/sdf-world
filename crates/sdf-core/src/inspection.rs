@@ -51,12 +51,27 @@ pub fn probe(
     let list = model.compile()?;
     let origin = u * ((x - 0.5) * span) + v * ((0.5 - y) * span) + w * CAMERA;
     let ray = crate::Ray::new(origin, -w);
-    let Some((_, p)) = list.to_node().trace_deformed(&ray) else {
+    probe_ray(model, &list, &ray)
+}
+
+/// Attribute a hit from an arbitrary editor camera to a generated root.
+/// A surface contributed entirely by a brush dab has no parametric owner.
+pub fn probe_ray(
+    model: &Model,
+    list: &EditList,
+    ray: &crate::Ray,
+) -> Result<Option<Surface>, String> {
+    let Some((_, p)) = list.to_node().trace_deformed(ray) else {
         return Ok(None);
     };
     let mut field = f64::INFINITY;
     let mut weights = Vec::new();
-    for (id, edit) in model.part_ids().zip(list.edits()) {
+    for (id, edit) in model
+        .part_ids()
+        .map(Some)
+        .chain(std::iter::repeat(None))
+        .zip(list.edits())
+    {
         let d = edit.node.eval(p);
         let sign = if edit.op.is_subtract() { -1. } else { 1. };
         let delta = if matches!(edit.op, EditOp::Union | EditOp::SmoothUnion { .. }) {
@@ -76,7 +91,7 @@ pub fn probe(
     let mut contributions = Vec::new();
     let mut adjoint = 1.;
     for (id, weight, sign) in weights.into_iter().rev() {
-        if weight > 0. {
+        if let Some(id) = id.filter(|_| weight > 0.) {
             contributions.push((id.to_owned(), adjoint * weight * sign));
         }
         adjoint *= 1. - weight;

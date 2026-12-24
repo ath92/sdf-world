@@ -2,7 +2,7 @@
 //! unrolled CSG, tape registers or a particular renderer's parameter layout.
 //! Root parts map to ordered edits. A group folds its children locally, then
 //! applies its own pose, reflections and operation against its siblings.
-use crate::{EditList, EditOp, Node, Quat, Symmetry, Transform, Vec3};
+use crate::{EditList, EditOp, Mat4, Node, Quat, Symmetry, Transform, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -146,6 +146,96 @@ fn limit_nesting(json: &str) -> Result<(), String> {
 }
 
 impl Model {
+    /// Factor an independently movable hard union out of the ordered CSG.
+    /// The subtree keeps all of its internal operations. A later cut or blend
+    /// at any ancestor would also act on the moved solid, so reject that path.
+    pub fn split_union(&self, id: &str) -> Option<(Node, Option<Node>, Mat4)> {
+        fn take(parts: &mut Vec<Part>, id: &str, parent: Mat4) -> Option<(Part, Mat4)> {
+            for i in (0..parts.len()).rev() {
+                let part = &mut parts[i];
+                if part.op != Operation::Add || part.blend != 0.0 {
+                    break;
+                }
+                if !part.mirror.is_empty() {
+                    continue;
+                }
+                let pose = parent * part.pose().to_mat4();
+                if part.id == id {
+                    return Some((parts.remove(i), pose));
+                }
+                if let Shape::Group { parts: children } = &mut part.shape {
+                    if let Some(result) = take(children, id, pose) {
+                        if children.is_empty() {
+                            parts.remove(i);
+                        }
+                        return Some(result);
+                    }
+                }
+            }
+            None
+        }
+        let mut rest = self.clone();
+        let (mut part, pose) = take(&mut rest.parts, id, Mat4::IDENTITY)?;
+        part.center = [0.; 3];
+        part.rotate = [0.; 3];
+        let local = Self {
+            version: self.version,
+            parts: vec![part],
+        }
+        .compile()
+        .ok()?
+        .to_node();
+        let remaining = if rest.parts.is_empty() {
+            None
+        } else {
+            Some(rest.compile().ok()?.to_node())
+        };
+        Some((local, remaining, pose))
+    }
+
+    /// World placement of an unmirrored part with an optional parent-space
+    /// gizmo override. Uniform scale is about the part's own origin.
+    pub fn part_pose(
+        &self,
+        id: &str,
+        axis: usize,
+        translation: Option<f64>,
+        rotation: Option<f64>,
+        scale: f64,
+    ) -> Option<Mat4> {
+        fn find<'a>(parts: &'a [Part], id: &str) -> Option<(Mat4, &'a Part)> {
+            for part in parts {
+                if !part.mirror.is_empty() {
+                    continue;
+                }
+                if part.id == id {
+                    return Some((Mat4::IDENTITY, part));
+                }
+                if let Shape::Group { parts } = &part.shape {
+                    if let Some((parent, local)) = find(parts, id) {
+                        return Some((part.pose().to_mat4() * parent, local));
+                    }
+                }
+            }
+            None
+        }
+        if axis >= 3 || !scale.is_finite() || scale <= 0. {
+            return None;
+        }
+        let (parent, part) = find(&self.parts, id)?;
+        let mut pose = part.pose();
+        if let Some(v) = translation {
+            pose.translation[axis] = v;
+        }
+        if let Some(v) = rotation {
+            let mut r = part.rotate;
+            r[axis] = v;
+            pose.rotation = Part::rotation(r);
+        }
+        pose.scale = Vec3::splat(scale);
+        pose.is_finite().then(|| parent * pose.to_mat4())
+    }
+
     pub fn from_json(json: &str) -> Result<Self, String> {
         if json.len() > MAX_JSON_BYTES {
             return Err("Model JSON exceeds 256 KiB".into());
@@ -327,6 +417,14 @@ fn walk(parts: &mut [Part], f: &mut impl FnMut(&mut Part, Option<usize>)) {
 }
 
 impl Part {
+    fn rotation(angles: [f64; 3]) -> Quat {
+        let [x, y, z] = angles.map(f64::to_radians);
+        Quat::from_rotation_z(z) * Quat::from_rotation_y(y) * Quat::from_rotation_x(x)
+    }
+
+    fn pose(&self) -> Transform {
+        Transform::from_trs(self.center.into(), Self::rotation(self.rotate), Vec3::ONE)
+    }
     // One schema for both the dense export and the inverse mapping.
     fn fields(&mut self, mut f: impl FnMut(&str, &mut [f64])) -> &'static str {
         use std::slice::from_mut;
@@ -466,13 +564,7 @@ impl<'a> Builder<'a> {
                 return Err(format!("{id}: invalid pose"));
             }
             if p.rotate != [0.0; 3] || p.center != [0.0; 3] {
-                let [x, y, z] = p.rotate.map(f64::to_radians);
-                let rotation =
-                    Quat::from_rotation_z(z) * Quat::from_rotation_y(y) * Quat::from_rotation_x(x);
-                node = Node::transform(
-                    Transform::from_trs(p.center.into(), rotation, Vec3::ONE),
-                    node,
-                );
+                node = Node::transform(p.pose(), node);
             }
             if symmetry.enabled() {
                 // A folded coordinate only reproduces a positive half-space.
@@ -622,6 +714,76 @@ mod tests {
         let tape = crate::compile(&list.to_node()).unwrap();
         for p in [Vec3::ZERO, Vec3::new(3.1, 0.3, 0.), Vec3::new(1.7, 2.2, 0.)] {
             assert!((list.eval(p) - tape.eval(p)).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn union_selection_preserves_nested_transforms_and_internal_cuts() {
+        let model = Model::from_json(
+            r#"{"version":1,"parts":[
+          {"id":"base","shape":"sphere","radius":1},
+          {"id":"mount","shape":"group","center":[3,0,0],"rotate":[0,0,90],"parts":[
+            {"id":"knob","shape":"group","center":[1,0,0],"rotate":[0,90,0],"parts":[
+              {"id":"body","shape":"box","half":[1,0.5,0.5]},
+              {"id":"dish","shape":"sphere","radius":0.25,"op":"cut"}
+            ]}
+          ]}
+        ]}"#,
+        )
+        .unwrap();
+        let (solid, rest, pose) = model.split_union("knob").unwrap();
+        let local = crate::compile(&solid).unwrap();
+        let remaining = crate::compile(&rest.unwrap()).unwrap();
+        let original = model.compile().unwrap();
+        assert!(local.eval(Vec3::ZERO) > 0.);
+        assert!(local.eval(Vec3::X * 0.6) < 0.);
+        assert!(
+            pose.transform_point3(Vec3::ZERO)
+                .distance(Vec3::new(3., 1., 0.))
+                < 1e-8
+        );
+        for p in [
+            Vec3::ZERO,
+            Vec3::new(3., 1., 0.),
+            Vec3::new(3., 1., 0.6),
+            Vec3::new(3., 1.8, 0.),
+        ] {
+            let d = remaining
+                .eval(p)
+                .min(local.eval(pose.inverse().transform_point3(p)));
+            assert!((d - original.eval(p)).abs() < 1e-5);
+        }
+        let moved = model.part_pose("knob", 0, Some(2.), None, 2.).unwrap();
+        assert!(
+            moved
+                .transform_point3(Vec3::ZERO)
+                .distance(Vec3::new(3., 2., 0.))
+                < 1e-8
+        );
+        assert!(moved.transform_vector3(Vec3::X).distance(-2. * Vec3::Z) < 1e-8);
+        let rotated = model.part_pose("knob", 1, None, Some(0.), 1.).unwrap();
+        assert!(rotated.transform_vector3(Vec3::X).distance(Vec3::Y) < 1e-8);
+        assert!(model.split_union("body").is_none());
+        assert!(model.split_union("dish").is_none());
+        assert!(model.split_union("base").unwrap().1.is_some());
+    }
+
+    #[test]
+    fn union_selection_rejects_mirrors_and_later_non_union_operations() {
+        let mirrored = Model::from_json(PROGRAM).unwrap();
+        assert!(mirrored.split_union("arm").is_none());
+        assert!(mirrored.split_union("joint").is_none());
+        for op in [r#""op":"cut""#, r#""op":"intersect""#, r#""blend":0.2"#] {
+            let json = format!(
+                r#"{{"version":1,"parts":[
+                {{"id":"a","shape":"group","parts":[{{"id":"b","shape":"sphere","radius":1}}]}},
+                {{"id":"c","shape":"sphere","radius":0.5,{op}}}
+            ]}}"#
+            );
+            let m = Model::from_json(&json).unwrap();
+            for id in ["a", "b", "c"] {
+                assert!(m.split_union(id).is_none());
+            }
         }
     }
 
