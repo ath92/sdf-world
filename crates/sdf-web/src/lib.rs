@@ -29,7 +29,7 @@ mod scenes;
 mod shooter;
 mod symmetry;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
@@ -438,6 +438,11 @@ struct SculptView {
 /// The ring and dabs share the surface captured at press so they don't
 /// climb the new clay being added during this drag.
 struct SculptDabStroke {
+    path: dab::StrokePath,
+    moving_until: Option<Instant>,
+    // Only the baked document changes at release. The display accumulates
+    // these exact same stamps against the immutable press revision.
+    batch: Option<Vec<BrushStamp>>,
     base: RevisionRef,
     symmetry: Symmetry,
     pacing: PreviewPacing,
@@ -652,6 +657,8 @@ struct App {
     /// Last pointer position that placed an additive/subtractive sculpt dab.
     sculpt_last_stamp: Option<(f64, f64)>,
     sculpt_dabs: Option<SculptDabStroke>,
+    live_dabs: bool,
+    dab_inputs: Vec<f64>,
     sculpt_picker: SculptPicker,
     pre_refine_grab: bool,
     grab_hover: Option<GrabHover>,
@@ -846,6 +853,8 @@ impl App {
             sculpt_radius_px: 0.0,
             sculpt_last_stamp: None,
             sculpt_dabs: None,
+            live_dabs: input::query_param("perf_live_dabs").as_deref() != Some("0"),
+            dab_inputs: Vec::new(),
             sculpt_picker: SculptPicker::default(),
             pre_refine_grab: input::query_param("lod_pregrab").as_deref() != Some("0"),
             grab_hover: None,
@@ -1569,6 +1578,7 @@ impl App {
     /// Pause unrelated startup and camera refills until the pointer releases.
     fn live_volume_preview(&self) -> bool {
         self.project.drag.is_some()
+            || self.live_dab_stroke()
             || self
                 .sculpt_deformation
                 .as_ref()
@@ -2224,6 +2234,11 @@ impl App {
                 self.render_model_drag();
             }
         }
+        if self.gpu.can_present() {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.submit_dab_preview();
+            }
+        }
         let Some(renderer) = self.renderer.as_ref() else {
             return true;
         };
@@ -2250,7 +2265,13 @@ impl App {
             .as_ref()
             .and_then(|d| d.moving_until)
             .is_some_and(|until| frame_started < until);
-        let moving_view = self.turn_quality_enabled && (self.navigating() || moving_pose);
+        let moving_brush = self
+            .sculpt_dabs
+            .as_ref()
+            .and_then(|d| d.moving_until)
+            .is_some_and(|until| frame_started < until);
+        let moving_view =
+            self.turn_quality_enabled && (self.navigating() || moving_pose || moving_brush);
         let trace_height =
             self.navigation_resolution
                 .height(target, moving_view, ready, self.interval_ms);
@@ -2307,6 +2328,7 @@ impl App {
             && actors.is_none()
             && pipe.is_none()
             && (self.project.drag.is_some()
+                || self.live_dab_stroke()
                 || (self.project.pending_base.is_some() && renderer.selection_active())
                 || !renderer.sculpt_volume_active()))
         .then(|| SculptTrace {
@@ -2354,6 +2376,7 @@ impl App {
                     ("traceWidth", f64::from(trace_size.0)),
                     ("traceHeight", f64::from(trace_size.1)),
                     ("activePose", f64::from(renderer.selection_active())),
+                    ("liveDabs", renderer.dab_preview_count() as f64),
                     (
                         "basePending",
                         f64::from(self.project.pending_base.is_some()),
@@ -2429,6 +2452,17 @@ impl App {
                         ),
                     ],
                 );
+                for input in self.dab_inputs.drain(..) {
+                    perf.span(
+                        "dab-to-submit",
+                        input,
+                        end,
+                        &[
+                            ("frame", frame as f64),
+                            ("liveDabs", renderer.dab_preview_count() as f64),
+                        ],
+                    );
+                }
                 perf.camera_coverage(end, frame, &camera, output.aspect, renderer);
                 if let Some(actors) = &actors {
                     perf.span(
@@ -2739,7 +2773,25 @@ impl App {
         }
     }
 
+    fn live_dab_stroke(&self) -> bool {
+        self.sculpt_dabs.as_ref().is_some_and(|s| s.batch.is_some())
+    }
+
+    fn flush_dab_batch(&mut self) {
+        let Some(stamps) = self.sculpt_dabs.as_mut().and_then(|s| s.batch.take()) else {
+            return;
+        };
+        if !stamps.is_empty() && self.queue_stamps(&stamps, true).is_none() {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.clear_sculpt_volume();
+            }
+            self.status = "Brush stroke could not be published".into();
+        }
+        self.sculpt_trace = None;
+    }
+
     fn finish_sculpt_stroke(&mut self) {
+        self.flush_dab_batch();
         if let Some(active) = self.sculpt_deformation.take() {
             if active.volume_preview
                 && self
@@ -2800,7 +2852,8 @@ impl App {
     /// brush spacing. Timing and queue-readiness guards match the world brush,
     /// so a drag cannot bank revisions behind a slower stream.
     fn sample_sculpt_dab(&mut self, frame: &input::FrameInput, now: Instant) {
-        if frame.fast
+        if self.live_dab_stroke()
+            || frame.fast
             || self.sculpt_deformation.is_some()
             || self.edit_tool.is_deformation()
             || !self.sculpt_stroke
@@ -3144,6 +3197,33 @@ impl App {
     /// Consume stroke input in order. Deformation samples collapse to the most
     /// recent target; additive/subtractive gestures place sphere dabs from the
     /// live cursor, like the world brush.
+    fn follow_dab_path(
+        &mut self,
+        target: (f64, f64),
+        timestamp: Option<f64>,
+        invert: bool,
+        now: Instant,
+    ) {
+        if !self.live_dab_stroke() || self.edit_tool.is_deformation() {
+            return;
+        }
+        let spacing = (self.sculpt_radius_px * SCULPT_DAB_SPACING_FRACTION).max(2.);
+        let stroke = self.sculpt_dabs.as_mut().unwrap();
+        let points = stroke.path.advance(target, spacing);
+        if !points.is_empty() {
+            stroke.moving_until = Some(now + TURN_QUALITY_HOLD);
+        }
+        for (x, y) in points {
+            if !self.live_dab_stroke() {
+                break;
+            }
+            if self.begin_pick(x, y, timestamp, invert) {
+                self.sculpt_last_stamp = Some((x, y));
+                self.next_spray = Some(now + SPRAY_INTERVAL);
+            }
+        }
+    }
+
     fn paint_sculpt(&mut self, frame: &input::FrameInput, now: Instant) -> bool {
         self.sculpt_events
             .extend(frame.sculpt_events.iter().copied());
@@ -3217,11 +3297,13 @@ impl App {
                     };
                     owns_pointer |= self.sculpt_stroke;
                 }
-                Some(SculptEvent::Move(..)) => {
+                Some(SculptEvent::Move(target, timestamp)) => {
                     self.sculpt_events.pop_front();
+                    self.follow_dab_path(target, Some(timestamp), frame.invert, now);
                 }
-                Some(SculptEvent::Release(..)) => {
+                Some(SculptEvent::Release(target, timestamp)) => {
                     self.sculpt_events.pop_front();
+                    self.follow_dab_path(target, timestamp, frame.invert, now);
                     if self.sculpt_stroke {
                         self.finish_sculpt_stroke();
                         self.sculpt_stroke = false;
@@ -3315,6 +3397,11 @@ impl App {
             }
             self.finish_sculpt_stroke();
             self.sculpt_stroke = false;
+        }
+        // Sealing a live brush consumes one queue slot. Check admission
+        // again before popping an undo that might need the next slot.
+        if self.live_dab_stroke() && self.can_queue_sculpt_edit() {
+            self.seal_sculpt_for_history();
         }
         while self.can_queue_sculpt_edit() {
             match self.sculpt_history_actions.pop_front() {
@@ -3573,7 +3660,7 @@ impl App {
             return;
         }
         let stamps = std::mem::take(&mut self.pending_stamps);
-        if self.queue_stamps(&stamps).is_none() {
+        if self.queue_stamps(&stamps, false).is_none() {
             self.status = "stroke batch rejected".into();
         }
     }
@@ -3862,11 +3949,28 @@ impl App {
         };
         if sculpt {
             let symmetry = self.symmetry.active();
-            self.sculpt_dabs.get_or_insert_with(|| SculptDabStroke {
-                base: Arc::clone(revision),
-                symmetry,
-                pacing: PreviewPacing::default(),
-            });
+            if self.sculpt_dabs.is_none() {
+                let base = Arc::clone(revision);
+                let live = self.live_dabs
+                    && self.sculpt_volume_enabled
+                    && self.selected_material().is_none()
+                    && !base.list.has_explicit_materials()
+                    && self
+                        .renderer
+                        .as_mut()
+                        .is_some_and(|r| r.begin_dab_preview(&base, symmetry));
+                if live {
+                    self.sculpt_volume = None;
+                }
+                self.sculpt_dabs = Some(SculptDabStroke {
+                    base,
+                    symmetry,
+                    path: dab::StrokePath::new((x, y)),
+                    moving_until: None,
+                    batch: live.then(Vec::new),
+                    pacing: PreviewPacing::default(),
+                });
+            }
             self.sculpt_radius_px = self.brush_radius_px(centre);
         }
         // Capture the material at the picked surface before the strength
@@ -3919,11 +4023,48 @@ impl App {
             pointer_timestamp,
             material,
         };
+        if self.live_dab_stroke() {
+            if let (Some(renderer), Some(stroke)) = (&mut self.renderer, &self.sculpt_dabs) {
+                if renderer.dab_preview_full() {
+                    let mut list = stroke.base.list.clone();
+                    for dab in stroke.batch.as_ref().unwrap() {
+                        list.push(dab.op, dab.node.clone());
+                    }
+                    renderer.rebase_dab_preview(&list);
+                }
+            }
+            if material.is_none()
+                && self
+                    .renderer
+                    .as_mut()
+                    .is_some_and(|r| r.preview_dab(centre, radius, op))
+            {
+                let batch = self.sculpt_dabs.as_mut().unwrap().batch.as_mut().unwrap();
+                batch.push(stamp);
+                if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+                    self.dab_inputs.push(
+                        pointer_timestamp
+                            .filter(|&t| t >= 0. && t <= start)
+                            .unwrap_or(start),
+                    );
+                    perf.span(
+                        "dab-preview",
+                        start,
+                        perf.now(),
+                        &[("count", batch.len() as f64)],
+                    );
+                }
+                self.sculpt_trace = None;
+                self.note_stamp(op, centre, radius, pick_ms);
+                return;
+            }
+            self.flush_dab_batch();
+        }
         let accepted = if self.batch_strokes && pointer_timestamp.is_none() && !self.is_sculpt() {
             self.pending_stamps.push(stamp);
             true
         } else {
-            self.queue_stamps(&[stamp]).is_some()
+            self.queue_stamps(&[stamp], false).is_some()
         };
         if accepted {
             self.note_stamp(op, centre, radius, pick_ms);
@@ -3934,7 +4075,11 @@ impl App {
 
     /// Append stamps in order and return their stable edit handles. Each
     /// sculpt dab is recorded as its own undo step.
-    fn queue_stamps(&mut self, stamps: &[BrushStamp]) -> Option<Vec<EditHandle>> {
+    fn queue_stamps(
+        &mut self,
+        stamps: &[BrushStamp],
+        retain_dabs: bool,
+    ) -> Option<Vec<EditHandle>> {
         let renderer = self.renderer.as_mut()?;
         if !renderer
             .stream()
@@ -3957,7 +4102,10 @@ impl App {
         };
         let queue_started = Instant::now();
         let revision_number = revision.number;
-        let queued = renderer.queue_revision(revision);
+        let queued = renderer.queue_revision(revision.clone());
+        if queued && retain_dabs {
+            renderer.retain_sculpt_volume_for_commit(revision);
+        }
         self.queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
             perf.edit(
@@ -4074,6 +4222,7 @@ impl App {
         };
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.clear_failed_reason();
+            renderer.clear_sculpt_volume();
         }
         self.pending_stamps.clear();
         self.next_spray = None;
@@ -4081,6 +4230,7 @@ impl App {
         self.sculpt_radius_px = 0.0;
         self.sculpt_last_stamp = None;
         self.sculpt_dabs = None;
+        self.dab_inputs.clear();
         self.sculpt_deformation = None;
         self.stop_model_drag();
         self.clear_sculpt_volume();
@@ -4198,6 +4348,7 @@ impl App {
         self.sculpt_radius_px = 0.0;
         self.sculpt_last_stamp = None;
         self.sculpt_dabs = None;
+        self.dab_inputs.clear();
         self.sculpt_deformation = None;
         self.stop_model_drag();
         self.clear_sculpt_volume();
@@ -6032,10 +6183,43 @@ type FrameSlot = Rc<RefCell<Option<Closure<dyn FnMut()>>>>;
 fn start_loop(state: Rc<RefCell<App>>) {
     let fixed_delay = state.borrow().perf.as_ref().and_then(|perf| perf.tick_ms);
     let initial_delay = fixed_delay.unwrap_or(FRAME_DELAY_MS);
-    let mut scheduled_delay = initial_delay;
+    let scheduled_delay = Rc::new(Cell::new(initial_delay));
+    let timer = Rc::new(Cell::new(None));
     let frame_slot: FrameSlot = Rc::new(RefCell::new(None));
+    // On the first sample in an input batch, bring the pending timer forward
+    // instead of waiting up to another 16 ms. Never run WebGPU on the input
+    // handler's stack or schedule a second loop. Respect fixed-rate profiles.
+    if fixed_delay.is_none() && state.borrow().live_dabs {
+        let app = Rc::downgrade(&state);
+        let slot = Rc::clone(&frame_slot);
+        let handle = Rc::clone(&timer);
+        let delay = Rc::clone(&scheduled_delay);
+        state.borrow().input.borrow_mut().wake_brush = Some(Box::new(move || {
+            let Some(app) = app.upgrade() else {
+                return;
+            };
+            let Ok(app) = app.try_borrow() else {
+                return;
+            };
+            if app.edit_tool.is_deformation()
+                || !app.gpu.can_present()
+                || (app.sculpt_dabs.is_some() && !app.live_dab_stroke())
+            {
+                return;
+            }
+            if let (Some(id), Some(window)) = (handle.get(), web_sys::window()) {
+                if let Some(next) = schedule(&slot, 0) {
+                    window.clear_timeout_with_handle(id);
+                    handle.set(Some(next));
+                    delay.set(0);
+                }
+            }
+        }));
+    }
+    let pending_timer = Rc::clone(&timer);
     let loop_slot = Rc::clone(&frame_slot);
     *frame_slot.borrow_mut() = Some(Closure::wrap(Box::new(move || {
+        pending_timer.set(None);
         let mut background_deadline = None;
         let mut next_delay = initial_delay;
         let keep_going = match state.try_borrow_mut() {
@@ -6045,7 +6229,7 @@ fn start_loop(state: Rc<RefCell<App>>) {
                 let keep_going = app.frame();
                 let frame = app.frame_count;
                 if let (Some(perf), Some(start)) = (&mut app.perf, profile) {
-                    perf.frame(start, frame, frame > prior_frame, scheduled_delay);
+                    perf.frame(start, frame, frame > prior_frame, scheduled_delay.get());
                 }
                 let adaptive_delay = app.next_preview_delay(frame > prior_frame);
                 next_delay = fixed_delay.unwrap_or(adaptive_delay);
@@ -6059,8 +6243,8 @@ fn start_loop(state: Rc<RefCell<App>>) {
             Err(_) => true,
         };
         if keep_going {
-            scheduled_delay = next_delay;
-            schedule(&loop_slot, next_delay);
+            scheduled_delay.set(next_delay);
+            pending_timer.set(schedule(&loop_slot, next_delay));
             if let (Some(next_frame_at), Some(window)) = (background_deadline, web_sys::window()) {
                 let state = Rc::clone(&state);
                 let callback = Closure::once_into_js(move || {
@@ -6077,20 +6261,19 @@ fn start_loop(state: Rc<RefCell<App>>) {
             }
         }
     }) as Box<dyn FnMut()>));
-    schedule(&frame_slot, initial_delay);
+    timer.set(schedule(&frame_slot, initial_delay));
     // The loop owns itself for the lifetime of the page.
     std::mem::forget(frame_slot);
 }
 
-fn schedule(slot: &FrameSlot, delay_ms: i32) {
-    if let Some(window) = web_sys::window() {
-        if let Some(closure) = slot.borrow().as_ref() {
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
-                closure.as_ref().unchecked_ref(),
-                delay_ms,
-            );
-        }
-    }
+fn schedule(slot: &FrameSlot, delay_ms: i32) -> Option<i32> {
+    let slot = slot.borrow();
+    web_sys::window()?
+        .set_timeout_with_callback_and_timeout_and_arguments_0(
+            slot.as_ref()?.as_ref().unchecked_ref(),
+            delay_ms,
+        )
+        .ok()
 }
 
 fn set_global(key: &str, value: &JsValue) {

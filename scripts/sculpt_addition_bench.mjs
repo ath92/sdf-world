@@ -135,6 +135,9 @@ function modeUrl(mode) {
   if (!mode.hover || !url.searchParams.has('scene')) url.searchParams.set('scene', 'sculpt');
   url.searchParams.set('perf', '1');
   url.searchParams.set('perf_plan_breakdown', '1');
+  // These two microbenchmarks require a published revision for each
+  // pointer sample to isolate incremental brick baking and pixel parity.
+  if (mode.circle || mode.parity) url.searchParams.set('perf_live_dabs', '0');
   if (mode.circle || mode.parity || mode.grab) url.searchParams.set('perf_incremental', mode.incremental ? '1' : '0');
   if (!mode.worker) url.searchParams.set('perf_edit_worker', '0');
   if (editMs) url.searchParams.set('perf_edit_ms', editMs);

@@ -44,3 +44,38 @@ pub fn strength_dab_centre(
         centre - normal * offset
     }
 }
+
+/// Keep the unsampled tail of each input segment, including turns. Spacing
+/// depends on screen-space brush size, never callback or publication rate.
+pub struct StrokePath {
+    cursor: (f64, f64),
+    travel: f64,
+}
+
+impl StrokePath {
+    pub fn new(cursor: (f64, f64)) -> Self {
+        Self { cursor, travel: 0. }
+    }
+
+    pub fn advance(&mut self, to: (f64, f64), spacing: f64) -> Vec<(f64, f64)> {
+        let from = self.cursor;
+
+        let delta = (to.0 - from.0, to.1 - from.1);
+        let distance = delta.0.hypot(delta.1);
+        if distance == 0. || !distance.is_finite() || !spacing.is_finite() || spacing <= 0. {
+            return Vec::new();
+        }
+        self.cursor = to;
+        // Bound allocation even for synthetic or off-canvas pointer events.
+        let spacing = spacing.max(distance / 4096.);
+        let mut next = (spacing - self.travel).max(0.);
+        let mut points = Vec::new();
+        while next <= distance {
+            let t = next / distance;
+            points.push((from.0 + t * delta.0, from.1 + t * delta.1));
+            next += spacing;
+        }
+        self.travel = (distance + spacing - next).max(0.);
+        points
+    }
+}

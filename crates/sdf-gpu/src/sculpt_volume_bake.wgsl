@@ -3,6 +3,21 @@
 
 @compute @workgroup_size(4, 4, 4)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (sculpt_params.flags.w == 3u) {
+        let a = sculpt_params.stroke;
+        let depth = a.high.z - a.low.z;
+        let i = gid.z / depth;
+        let cell = a.low.xyz + vec3<u32>(gid.xy, gid.z % depth);
+        if (i >= sculpt_params.flags.z || any(cell >= a.high.xyz)) { return; }
+        if (all(cell >= a.old_low.xyz) && all(cell < a.old_high.xyz)) { return; }
+        let r = sculpt_params.regions[i];
+        let point = r.grid.xyz + (vec3<f32>(cell) + 0.5) * r.grid.w * r.warp.xyz;
+        let d = evaluate_hit_state(point, r.grid.w).distance / r.grid.w;
+        let tile = sculpt_tile(i, textureDimensions(sculpt_output) / SCULPT_VOLUME_SIDE);
+        textureStore(sculpt_output, vec3<i32>(tile * SCULPT_VOLUME_SIDE + cell),
+            vec4<f32>(clamp(d, -96.0, 96.0), 0.0, 0.0, 0.0));
+        return;
+    }
     if (sculpt_params.flags.w != 0u) {
         let grid = sculpt_params.regions[0];
         if (any(gid >= vec3<u32>(grid.disk.xyz))) { return; }

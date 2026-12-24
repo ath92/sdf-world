@@ -3,6 +3,7 @@
 
 pub(crate) mod ordered;
 pub(crate) mod selection;
+pub(crate) mod stroke;
 use bytemuck::{Pod, Zeroable};
 use sdf_core::{Aabb, Node, Vec3, Warp, WarpKind, revision::RevisionRef};
 
@@ -25,10 +26,14 @@ struct RegionParams {
 pub(super) struct Params {
     regions: [RegionParams; 8],
     flags: [u32; 4],
+    stroke: stroke::Header,
 }
 
 impl Params {
     pub fn new(source: &Capture, focus: Vec3, hit_material_sampling: bool) -> Self {
+        if let Some(stroke) = &source.stroke {
+            return stroke.params(focus, source.revision.lipschitz);
+        }
         let mut regions = [RegionParams::zeroed(); 8];
         if let Some(grid) = &source.model_grid {
             // A model drag samples the candidate field directly. Reuse the
@@ -37,6 +42,7 @@ impl Params {
             regions[0].disk = grid.cells.as_vec3().extend(0.).to_array();
             regions[0].scale = [grid.spacing as f32, grid.step, 0., 0.];
             return Self {
+                stroke: stroke::Header::zeroed(),
                 regions,
                 flags: [
                     u32::from(source.has_materials),
@@ -86,6 +92,7 @@ impl Params {
             };
         }
         Self {
+            stroke: stroke::Header::zeroed(),
             regions,
             flags: [
                 u32::from(source.has_materials),
@@ -188,6 +195,7 @@ impl ModelGrid {
 
 pub(super) struct Capture {
     pub model_grid: Option<ModelGrid>,
+    pub stroke: Option<stroke::Stroke>,
     pub revision: RevisionRef,
     /// The one authored revision allowed to display this frozen source
     /// through its final warp while the clipmap refills.
@@ -288,7 +296,7 @@ impl SculptVolume {
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sculpt-volume-params"),
-            size: size_of::<Params>() as u64,
+            size: (size_of::<Params>() + stroke::CAPACITY * 32) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -380,9 +388,21 @@ impl SculptVolume {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        source: Capture,
+        mut source: Capture,
         hit_material_sampling: bool,
     ) {
+        if let Some(stroke) = &source.stroke {
+            queue.write_buffer(
+                &self.params,
+                size_of::<Params>() as u64,
+                bytemuck::cast_slice(&stroke.dabs),
+            );
+            if !stroke.needs_capture() {
+                source.stroke.as_mut().unwrap().submitted();
+                self.capture = Some(source);
+                return;
+            }
+        }
         queue.write_buffer(
             &self.params,
             0,
@@ -416,10 +436,14 @@ impl SculptVolume {
             });
             pass.set_pipeline(&self.bake_pipeline);
             pass.set_bind_group(0, &bindings, &[]);
-            let extent = source.model_grid.as_ref().map_or_else(
-                || source_extent(source.bounds.len() as u32),
-                ModelGrid::extent,
-            );
+            let extent = if let Some(stroke) = &source.stroke {
+                stroke.extent()
+            } else {
+                source.model_grid.as_ref().map_or_else(
+                    || source_extent(source.bounds.len() as u32),
+                    ModelGrid::extent,
+                )
+            };
             pass.dispatch_workgroups(
                 extent.width.div_ceil(4),
                 extent.height.div_ceil(4),
@@ -427,6 +451,9 @@ impl SculptVolume {
             );
         }
         queue.submit(Some(encoder.finish()));
+        if let Some(stroke) = &mut source.stroke {
+            stroke.submitted();
+        }
         self.capture = Some(source);
     }
 }

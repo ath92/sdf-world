@@ -2448,6 +2448,123 @@ impl ClipmapRenderer {
         true
     }
 
+    /// Reuse an unpublished stroke when the next press targets its exact
+    /// accepted revision. Each new stroke still picks from its own snapshot.
+    pub fn begin_dab_preview(&mut self, base: &RevisionRef, symmetry: sdf_core::Symmetry) -> bool {
+        use crate::sculpt_volume::stroke::Stroke;
+        if base.list.has_explicit_materials() {
+            return false;
+        }
+        let Some(published) = self.published_revision_ref() else {
+            return false;
+        };
+        if let Some(capture) = self.sculpt_volume.as_mut().and_then(|v| v.capture.as_mut()) {
+            if let Some(stroke) = &mut capture.stroke {
+                if capture
+                    .commit
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, base))
+                    && stroke.symmetry == symmetry
+                {
+                    stroke.pending.push(Arc::downgrade(base));
+                    stroke
+                        .earlier
+                        .extend(base.changes.iter().filter_map(|c| c.new_aabb));
+                    capture.commit = None;
+                    return true;
+                }
+            }
+        }
+        if !Arc::ptr_eq(&published, base) {
+            return false;
+        }
+        let Ok(corpus) = EditCorpus::pack(&base.list)
+            .and_then(|corpus| hit_material::build_full(&self.device, &base.list, &corpus))
+        else {
+            return false;
+        };
+        self.clear_sculpt_volume();
+        self.prepare_symmetric_sculpt_volume(symmetry);
+        let scene_bindings = self.create_trace_bind_group_with(&corpus);
+        self.stats.persistent_bytes += corpus.size();
+        self.sculpt_volume.as_mut().unwrap().capture = Some(crate::sculpt_volume::Capture {
+            revision: base.clone(),
+            model_grid: None,
+            stroke: Some(Stroke::new(symmetry)),
+            commit: None,
+            bounds: Vec::new(),
+            warp: None,
+            has_materials: false,
+            corpus,
+            scene_bindings,
+        });
+        true
+    }
+
+    pub fn dab_preview_full(&self) -> bool {
+        self.dab_preview_count() >= crate::sculpt_volume::stroke::CAPACITY
+    }
+
+    /// Keep the original pick revision and display footprint while replacing
+    /// the sampled field with the exact prefix of a long, uncommitted stroke.
+    pub fn rebase_dab_preview(&mut self, list: &sdf_core::EditList) -> bool {
+        let Ok(corpus) = EditCorpus::pack(list)
+            .and_then(|packed| hit_material::build_full(&self.device, list, &packed))
+        else {
+            return false;
+        };
+        let bindings = self.create_trace_bind_group_with(&corpus);
+        let Some(capture) = self.sculpt_volume.as_mut().and_then(|v| v.capture.as_mut()) else {
+            return false;
+        };
+        let Some(stroke) = &mut capture.stroke else {
+            return false;
+        };
+        self.stats.persistent_bytes =
+            self.stats.persistent_bytes - capture.corpus.size() + corpus.size();
+        capture.corpus = corpus;
+        capture.scene_bindings = bindings;
+        stroke.rebase();
+        true
+    }
+
+    pub fn preview_dab(&mut self, center: Vec3, radius: f64, op: sdf_core::EditOp) -> bool {
+        self.sculpt_volume
+            .as_mut()
+            .and_then(|v| v.capture.as_mut())
+            .and_then(|capture| capture.stroke.as_mut())
+            .is_some_and(|s| s.push(center, radius, op))
+    }
+
+    /// Coalesce all outstanding input into one capture per rendered frame.
+    pub fn submit_dab_preview(&mut self) {
+        let Some(volume) = &mut self.sculpt_volume else {
+            return;
+        };
+        if volume
+            .capture
+            .as_ref()
+            .and_then(|c| c.stroke.as_ref())
+            .is_some_and(|s| s.dirty)
+        {
+            let source = volume.capture.take().unwrap();
+            volume.capture(
+                &self.device,
+                &self.queue,
+                source,
+                self.hit_material_sampling,
+            );
+        }
+    }
+
+    pub fn dab_preview_count(&self) -> usize {
+        self.sculpt_volume
+            .as_ref()
+            .and_then(|v| v.capture.as_ref())
+            .and_then(|c| c.stroke.as_ref())
+            .map_or(0, |s| s.len())
+    }
+
     pub fn cancel_selection_handoff(&mut self) {
         if let Some(next) = self.selection_handoff.take().and_then(|h| h.next) {
             self.stats.persistent_bytes -= next.bytes;
@@ -2737,6 +2854,7 @@ impl ClipmapRenderer {
                 &self.queue,
                 crate::sculpt_volume::Capture {
                     model_grid,
+                    stroke: None,
                     has_materials: revision.list.has_explicit_materials(),
                     revision,
                     commit: None,
@@ -2777,9 +2895,16 @@ impl ClipmapRenderer {
                 .as_ref()
                 .and_then(|volume| volume.capture.as_ref())
                 .is_some_and(|capture| {
-                    (capture.model_grid.is_some() || capture.warp.is_some())
+                    (capture.model_grid.is_some()
+                        || capture.warp.is_some()
+                        || capture.stroke.as_ref().is_some_and(|s| s.len() > 0))
                         && self.published_revision().is_some_and(|revision| {
                             Arc::ptr_eq(revision, &capture.revision)
+                                || capture.stroke.as_ref().is_some_and(|s| {
+                                    s.pending
+                                        .iter()
+                                        .any(|r| r.as_ptr() == Arc::as_ptr(revision))
+                                })
                                 || capture
                                     .commit
                                     .as_ref()
@@ -5339,7 +5464,23 @@ impl ClipmapRenderer {
                 self.committed_preview = None;
             }
         }
-        if published.edited && !self.sculpt_volume_active() {
+        let dabs_replaced = self
+            .sculpt_volume
+            .as_ref()
+            .and_then(|v| v.capture.as_ref())
+            .is_some_and(|c| {
+                let Some(stroke) = &c.stroke else {
+                    return false;
+                };
+                c.commit
+                    .as_ref()
+                    .zip(self.published_revision())
+                    .is_some_and(|(target, current)| Arc::ptr_eq(target, current))
+                    && !self
+                        .stream()
+                        .is_some_and(|s| s.dab_refill_pending(&stroke.earlier))
+            });
+        if dabs_replaced || (published.edited && !self.sculpt_volume_active()) {
             self.clear_sculpt_volume();
         }
         if let Some(hit_materials) = hit_materials.filter(|_| published.edited) {

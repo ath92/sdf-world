@@ -10,12 +10,26 @@ struct SculptRegion {
     // Voxel spacing, conservative inverse Lipschitz bound, maximum support radius.
     scale: vec4<f32>,
 };
+struct StrokeHeader {
+    low: vec4<u32>, // inclusive xyz, dab count
+    high: vec4<u32>, // exclusive xyz, symmetry axes
+    old_low: vec4<u32>,
+    old_high: vec4<u32>,
+    plane: vec4<f32>,
+};
+struct SphereDab {
+    sphere: vec4<f32>, // folded world center and signed radius
+    blend: vec4<f32>,
+};
 struct SculptVolumeParams {
     regions: array<SculptRegion, 8>,
     // Explicit materials, ordinary hit-material sampling, region count, model drag.
     // In a model drag grid.xyz is the tile minimum and disk.xyz is its cell count.
-    // For selection tracing flags.w = 2 and flags.z is the Boolean mode.
+    // For selection tracing flags.w = 2 and flags.z packs mode and instance count minus one.
     flags: vec4<u32>,
+    // Mode 3 overlays dabs on the immutable sampled press field.
+    stroke: StrokeHeader,
+    dabs: array<SphereDab, 256>,
 };
 const SCULPT_VOLUME_SIDE: u32 = 96u;
 

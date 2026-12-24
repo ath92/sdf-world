@@ -55,7 +55,38 @@ fn sculpt_sample(region: SculptRegion, index: u32, source: vec3<f32>) -> f32 {
     return textureSampleLevel(sculpt_source, sculpt_sampler, atlas_uv, 0.0).r * region.scale.x;
 }
 
+fn stroke_distance(p: vec3<f32>) -> f32 {
+    let a = sculpt_params.stroke;
+    let extent = textureDimensions(sculpt_source);
+    let lo = vec3<f32>(a.low.xyz) + 0.5;
+    let hi = vec3<f32>(a.high.xyz) - 0.5;
+    var d = 1e6;
+    for (var i = 0u; i < sculpt_params.flags.z; i++) {
+        let r = sculpt_params.regions[i];
+        let cell = (p - r.grid.xyz) * r.warp.xyz / r.grid.w;
+        if (all(cell >= lo) && all(cell <= hi)) {
+            let tile = sculpt_tile(i, extent / SCULPT_VOLUME_SIDE);
+            let uv = (vec3<f32>(tile * SCULPT_VOLUME_SIDE) + cell) / vec3<f32>(extent);
+            d = textureSampleLevel(sculpt_source, sculpt_sampler, uv, 0.0).r * r.grid.w;
+            break;
+        }
+    }
+    // A mirrored sphere is one union, blended exactly once. Fold the
+    // evaluation point rather than applying a smooth operation per copy.
+    let world = p + params.focus.xyz;
+    let axes = (vec3<u32>(a.high.w) & vec3<u32>(1u,2u,4u)) != vec3<u32>(0u);
+    let q = select(world, a.plane.xyz + abs(world - a.plane.xyz), axes);
+    for (var i = 0u; i < a.low.w; i++) {
+        let sphere = sculpt_params.dabs[i].sphere;
+        let k = sculpt_params.dabs[i].blend.x;
+        let b = length(q - sphere.xyz) - abs(sphere.w);
+        d = select(smooth_min(d,b,k), smooth_max(d,-b,k), sphere.w < 0.0);
+    }
+    return d;
+}
+
 fn sculpt_distance(p: vec3<f32>) -> f32 {
+    if (sculpt_params.flags.w == 3u) { return stroke_distance(p); }
     let source = sculpt_map(p);
     if (sculpt_params.flags.z == 1u) {
         return sculpt_sample(sculpt_params.regions[0], 0u, source);
@@ -77,6 +108,14 @@ fn sculpt_distance(p: vec3<f32>) -> f32 {
 }
 
 fn sculpt_interval(region: SculptRegion, ro: vec3<f32>, rd: vec3<f32>, limit: f32) -> vec2<f32> {
+    if (sculpt_params.flags.w == 3u) {
+        let step = region.warp.xyz * region.grid.w;
+        let a = region.grid.xyz + (vec3<f32>(sculpt_params.stroke.low.xyz) + 2.0) * step;
+        let b = region.grid.xyz + (vec3<f32>(sculpt_params.stroke.high.xyz) - 2.0) * step;
+        let span = intersect_aabb(ro, rd, min(a,b), max(a,b));
+        let clip = vec2<f32>(max(span.x, 0.0), min(span.y, limit));
+        return select(vec2<f32>(limit), clip, clip.y > clip.x);
+    }
     if (sculpt_params.flags.w != 0u) {
         let low = region.grid.xyz + 2.0 * region.scale.x;
         let high = region.grid.xyz + (region.disk.xyz - 2.0) * region.scale.x;

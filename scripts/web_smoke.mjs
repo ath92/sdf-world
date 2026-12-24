@@ -331,8 +331,10 @@ if (defaultEntry) {
   await send('Fetch.disable');
 }
 
-if (args.has('sculpt-projects') || args.has('example-thumbnail') || args.has('shape-studio')) {
-  const projectsSmoke = args.has('shape-studio')
+if (args.has('live-dab-bench') || args.has('sculpt-projects') || args.has('example-thumbnail') || args.has('shape-studio')) {
+  const projectsSmoke = args.has('live-dab-bench')
+    ? (await import('./live_dab_smoke.mjs')).liveDabSmoke
+    : args.has('shape-studio')
     ? (await import('./shape_studio_smoke.mjs')).shapeStudioSmoke
     : (await import('./sculpt_projects_smoke.mjs')).projectsSmoke;
   try {

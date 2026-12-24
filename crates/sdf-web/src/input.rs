@@ -114,6 +114,7 @@ pub struct Input {
     sculpt_mode: bool,
     brush_presses: VecDeque<BrushPress>,
     sculpt_events: Vec<SculptEvent>,
+    pub wake_brush: Option<Box<dyn Fn()>>,
     started: bool,
     pointer_locked: bool,
     pointer_lock_error: bool,
@@ -243,7 +244,7 @@ impl Input {
                             self.sculpt_events.truncate(index);
                             self.drag = None;
                         } else {
-                            self.sculpt_events.push(SculptEvent::Release(
+                            self.queue_brush(SculptEvent::Release(
                                 self.last_position,
                                 Some(pointer.time_stamp()),
                             ));
@@ -277,7 +278,7 @@ impl Input {
         let shift = pointer.shift_key();
         let gesture = match pointer.button() {
             0 if self.sculpt_mode && !shift && self.brush_enabled => {
-                self.sculpt_events.push(SculptEvent::Press(BrushPress {
+                self.queue_brush(SculptEvent::Press(BrushPress {
                     position,
                     timestamp: pointer.time_stamp(),
                     invert: pointer.alt_key(),
@@ -418,11 +419,9 @@ impl Input {
         }
         if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
             if buttons & 1 == 0 {
-                self.sculpt_events
-                    .push(SculptEvent::Release(position, Some(timestamp)));
+                self.queue_brush(SculptEvent::Release(position, Some(timestamp)));
             } else {
-                self.sculpt_events
-                    .push(SculptEvent::Move(position, timestamp));
+                self.queue_brush(SculptEvent::Move(position, timestamp));
             }
         }
         // A chorded mouse release can arrive as pointermove.
@@ -479,8 +478,7 @@ impl Input {
     fn release_pointer(&mut self, pointer: &PointerEvent) {
         if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
             let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
-            self.sculpt_events
-                .push(SculptEvent::Release(position, Some(pointer.time_stamp())));
+            self.queue_brush(SculptEvent::Release(position, Some(pointer.time_stamp())));
             self.last_position = position;
             self.cursor = Some(position);
         } else if matches!(self.gesture, Some(PointerGesture::TapOrSwivel { .. }))
@@ -550,8 +548,7 @@ impl Input {
 
     pub fn cancel_pointer(&mut self) {
         if matches!(self.gesture, Some(PointerGesture::Sculpt)) {
-            self.sculpt_events
-                .push(SculptEvent::Release(self.last_position, None));
+            self.queue_brush(SculptEvent::Release(self.last_position, None));
         }
         self.end_pointer();
         self.drag = None;
@@ -564,6 +561,15 @@ impl Input {
         self.shift_pressed_at = None;
         self.look_dx = 0.0;
         self.look_dy = 0.0;
+    }
+
+    fn queue_brush(&mut self, event: SculptEvent) {
+        if self.sculpt_events.is_empty() {
+            if let Some(wake) = &self.wake_brush {
+                wake();
+            }
+        }
+        self.sculpt_events.push(event);
     }
 
     pub fn pending_sculpt_input(&self) -> bool {

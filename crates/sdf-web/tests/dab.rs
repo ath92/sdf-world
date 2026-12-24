@@ -117,3 +117,25 @@ fn cut_at_full_strength_keeps_the_full_hemisphere() {
     assert!(field(bottom + normal * 0.01) > 0.0);
     assert!(field(bottom - normal * 0.01) < 0.0);
 }
+
+#[test]
+fn continuous_spacing_survives_turns_and_duplicate_release() {
+    let mut path = dab::StrokePath::new((0., 0.));
+    assert!(path.advance((3., 0.), 4.).is_empty());
+    assert_eq!(path.advance((3., 9.), 4.), [(3., 1.), (3., 5.), (3., 9.)]);
+    assert!(path.advance((3., 9.), 4.).is_empty());
+    assert_eq!(path.advance((7., 9.), 4.), [(7., 9.)]);
+}
+
+#[test]
+fn sparse_and_dense_events_place_the_same_dabs() {
+    let mut path = dab::StrokePath::new((0., 0.));
+    let sparse = path.advance((30., 40.), 5.);
+    let mut path = dab::StrokePath::new((0., 0.));
+    assert!(path.advance((f64::NAN, 1.), 5.).is_empty());
+    let dense: Vec<_> = (1..=10)
+        .flat_map(|i| path.advance((3. * i as f64, 4. * i as f64), 5.))
+        .collect();
+    assert_eq!(sparse, dense);
+    assert!(path.advance((1e12, 0.), 2.).len() <= 4097);
+}
