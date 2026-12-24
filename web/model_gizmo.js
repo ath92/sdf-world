@@ -51,8 +51,13 @@ export function installGizmo(svg, commit, preview) {
         const vy = -dot(v, up) + dot(center,up)*dot(v,forward)/depth;
         const length = Math.hypot(vx,vy);
         if (length < .08) continue;
-        const dx = 65*vx/length, dy = 65*vy/length;
-        handle(i, dx, dy, `<path d="M0 0 L${dx} ${dy}"/><circle cx="${dx}" cy="${dy}" r="12"/>
+        // Nested parts can project two parent axes onto the same line.
+        // Stagger the handles along that line without rotating the drag axis.
+        let reach = 65;
+        while (handles.some(h => Math.hypot(h.dx-reach*vx/length,h.dy-reach*vy/length) < 39)) reach += 40;
+        const dx = reach*vx/length, dy = reach*vy/length;
+        const start = reach === 65 ? '0 0' : `${(reach-21)*vx/length} ${(reach-21)*vy/length}`;
+        handle(i, dx, dy, `<path d="M${start} L${dx} ${dy}"/><circle cx="${dx}" cy="${dy}" r="12"/>
           <text x="${dx}" y="${dy+4}">${axes[i]}</text>`);
         handles.at(-1).unit *= length;
       }
@@ -84,7 +89,8 @@ export function installGizmo(svg, commit, preview) {
     let transform, suffix = '';
     if (tool === 'Move') {
       drag.value = path.at(-1).center[i] + along/unit;
-      transform = `translate(${along*dx/65} ${along*dy/65})`;
+      const length = Math.hypot(dx,dy);
+      transform = `translate(${along*dx/length} ${along*dy/length})`;
     } else if (tool === 'Scale') {
       drag.value = Math.max(.01, 1 + along/Math.hypot(dx,dy));
       transform = 'scale(' + drag.value + ')';
