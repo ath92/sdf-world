@@ -620,6 +620,8 @@ pub fn plan_cells_in_domain(
 /// interned arena alive makes each cell one octant path instead of one full
 /// scene lowering.
 pub struct CellPlanner {
+    // Opt in only for signed selection operands. The world planner skips both signs.
+    interiors: Option<Vec<u32>>,
     clock: Option<&'static dyn Clock>,
     planner: Planner,
     root: usize,
@@ -802,6 +804,7 @@ impl CellPlanner {
             root,
             domain,
             scene_bounds: scene.aabb(),
+            interiors: None,
             cache: HashMap::new(),
             base_leaves,
             rebinds: 0,
@@ -1029,6 +1032,19 @@ impl CellPlanner {
         self.occupied_in_box_with_profile(min, max, None)
     }
 
+    /// Return the surface candidates and the proven solid cells. Exterior
+    /// blocks cost nothing and negative blocks require no per-cell SDF test.
+    pub fn signed_cells_in_box(
+        &mut self,
+        min: [u32; 3],
+        max: [u32; 3],
+    ) -> Result<(Vec<u32>, Vec<u32>), BrickmapError> {
+        self.interiors = Some(Vec::new());
+        let surface = self.occupied_in_box(min, max);
+        let interior = self.interiors.take().unwrap();
+        Ok((surface?, interior))
+    }
+
     pub fn occupied_in_box_with_profile(
         &mut self,
         min: [u32; 3],
@@ -1238,6 +1254,20 @@ impl CellPlanner {
                     profile.large_rejected_blocks += 1;
                     profile.large_rejected_cells += cells;
                     profile.large_rejected_time += elapsed;
+                }
+            }
+        }
+        if !survives && interval.hi < 0. {
+            if let Some(interior) = &mut self.interiors {
+                let span = |i: usize| {
+                    child[i].max(target_min[i])..(child[i] + half).min(target_max[i] + 1)
+                };
+                for z in span(2) {
+                    for y in span(1) {
+                        for x in span(0) {
+                            interior.push(self.domain.index(x, y, z));
+                        }
+                    }
                 }
             }
         }

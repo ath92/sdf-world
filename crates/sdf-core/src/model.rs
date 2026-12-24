@@ -145,52 +145,14 @@ fn limit_nesting(json: &str) -> Result<(), String> {
     Ok(())
 }
 
+mod selection;
+pub use selection::{ModelSelection, SelectionMask};
+
 impl Model {
-    /// Factor an independently movable hard union out of the ordered CSG.
-    /// The subtree keeps all of its internal operations. A later cut or blend
-    /// at any ancestor would also act on the moved solid, so reject that path.
+    /// The two-field fast path is available when no stationary mask remains.
     pub fn split_union(&self, id: &str) -> Option<(Node, Option<Node>, Mat4)> {
-        fn take(parts: &mut Vec<Part>, id: &str, parent: Mat4) -> Option<(Part, Mat4)> {
-            for i in (0..parts.len()).rev() {
-                let part = &mut parts[i];
-                if part.op != Operation::Add || part.blend != 0.0 {
-                    break;
-                }
-                if !part.mirror.is_empty() {
-                    continue;
-                }
-                let pose = parent * part.pose().to_mat4();
-                if part.id == id {
-                    return Some((parts.remove(i), pose));
-                }
-                if let Shape::Group { parts: children } = &mut part.shape {
-                    if let Some(result) = take(children, id, pose) {
-                        if children.is_empty() {
-                            parts.remove(i);
-                        }
-                        return Some(result);
-                    }
-                }
-            }
-            None
-        }
-        let mut rest = self.clone();
-        let (mut part, pose) = take(&mut rest.parts, id, Mat4::IDENTITY)?;
-        part.center = [0.; 3];
-        part.rotate = [0.; 3];
-        let local = Self {
-            version: self.version,
-            parts: vec![part],
-        }
-        .compile()
-        .ok()?
-        .to_node();
-        let remaining = if rest.parts.is_empty() {
-            None
-        } else {
-            Some(rest.compile().ok()?.to_node())
-        };
-        Some((local, remaining, pose))
+        let s = self.split_selection(id)?;
+        matches!(s.mask, SelectionMask::None).then_some((s.solid, s.rest, s.pose))
     }
 
     /// World placement of an unmirrored part with an optional parent-space

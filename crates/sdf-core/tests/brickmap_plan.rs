@@ -187,3 +187,36 @@ fn per_cell_planning_matches_a_full_plan_in_any_order() {
         }
     }
 }
+
+#[test]
+fn signed_pages_keep_interior_and_exterior_distinct_without_extra_surface_slots() {
+    use sdf_core::{Node, Vec3};
+    let domain = BrickmapDomain::new(Vec3::splat(-3.2), BRICK_GRID, 0.1).unwrap();
+    let scene = Node::difference(Node::sphere(2.), Node::sphere(0.7));
+    let mut planner = CellPlanner::new(&scene, domain).unwrap();
+    let (min, max) = ([9, 17, 14], [57, 51, 52]);
+    let original = planner.occupied_in_box(min, max).unwrap();
+    let (surface, inside) = planner.signed_cells_in_box(min, max).unwrap();
+    assert_eq!(original, surface);
+    let mut pages = vec![0; 64 * 64 * 64];
+    for cell in surface {
+        pages[cell as usize] = 1;
+    }
+    for cell in inside {
+        assert_eq!(pages[cell as usize], 0);
+        pages[cell as usize] = 2;
+    }
+    assert_eq!(pages[domain.index(32, 32, 32) as usize], 0);
+    assert_eq!(pages[domain.index(43, 32, 32) as usize], 2);
+    for (cell, page) in pages.into_iter().enumerate() {
+        let (x, y, z) = domain.coords(cell as u32);
+        if !(9..=57).contains(&x) || !(17..=51).contains(&y) || !(14..=52).contains(&z) {
+            assert_eq!(page, 0);
+        } else if page != 1 {
+            let b = domain.brick_aabb(cell as u32);
+            for p in [b.min, b.center(), b.max] {
+                assert_eq!(scene.eval(p) < 0., page == 2, "{p:?}");
+            }
+        }
+    }
+}
