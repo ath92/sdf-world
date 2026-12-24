@@ -526,7 +526,7 @@ fn is_fbm_terrain(node: &Node) -> bool {
     }
 }
 
-fn requires_interval_only(node: &Node) -> bool {
+pub(crate) fn requires_interval_only(node: &Node) -> bool {
     match node {
         Node::Primitive(crate::Primitive::SampledField(field)) => field.has_multiple_levels(),
         Node::Primitive(_) => false,

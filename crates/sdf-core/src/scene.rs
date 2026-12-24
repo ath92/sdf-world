@@ -574,7 +574,11 @@ impl Node {
         match self {
             Self::Primitive(primitive) => primitive.aabb(),
             Self::Deform { field, child } => {
-                child.aabb_no_smooth().expand(field.max_displacement())
+                // Outside the support the inverse map is identity. Repeated
+                // local Grabs must not grow the entire model without bound.
+                let base = child.aabb_no_smooth();
+                base.expand(field.max_displacement())
+                    .intersection(&base.union(&field.support()))
             }
             Self::Transform { transform, child } => {
                 child.aabb_no_smooth().transform(&transform.to_mat4())

@@ -39,6 +39,8 @@ struct Part {
     mirror: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grid: Option<Grid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sculpt: Vec<LocalEdit>,
     #[serde(flatten)]
     shape: Shape,
 }
@@ -122,7 +124,7 @@ pub struct PartLayout {
 }
 
 // Reject deep inputs before Serde buffers a flattened tagged enum. Legal JSON
-// for this grammar needs two containers per group plus the root and a sweep.
+// for this grammar needs two containers per group plus the root, a local layer and a vector-valued brush action.
 // Quoted delimiters cannot affect the nesting count, even in malformed input.
 fn limit_nesting(json: &str) -> Result<(), String> {
     let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
@@ -134,7 +136,7 @@ fn limit_nesting(json: &str) -> Result<(), String> {
             _ if quoted => (),
             b'{' | b'[' => {
                 depth += 1;
-                if depth > MAX_GROUP_DEPTH * 2 + 5 {
+                if depth > MAX_GROUP_DEPTH * 2 + 8 {
                     return Err("Model JSON exceeds nesting limit".into());
                 }
             }
@@ -145,6 +147,8 @@ fn limit_nesting(json: &str) -> Result<(), String> {
     Ok(())
 }
 
+mod sculpt;
+pub use sculpt::{LocalEdit, SculptTarget};
 mod ordered;
 pub use ordered::{OrderedExpr, OrderedSelection};
 mod selection;
@@ -178,6 +182,10 @@ impl Model {
         limit_nesting(json)?;
         let model: Self = serde_json::from_str(json).map_err(|e| e.to_string())?;
         model.compile()?;
+        // Imported compact layers can expand when defaults are written.
+        if model.has_local_sculpt() && model.to_json().len() > MAX_JSON_BYTES {
+            return Err("Expanded model JSON exceeds 256 KiB".into());
+        }
         Ok(model)
     }
 
@@ -415,6 +423,7 @@ impl Part {
 struct Builder<'a> {
     ids: HashSet<&'a str>,
     primitives: usize,
+    local_lobes: usize,
 }
 
 impl<'a> Builder<'a> {
@@ -465,6 +474,12 @@ impl<'a> Builder<'a> {
             if instances > MAX_PRIMITIVES {
                 return Err("Too many mirrored instances".into());
             }
+            // The compact source can fan out across nested mirrors and
+            // eight symmetry lobes. Count those before cloning subtrees.
+            self.local_lobes += instances * p.sculpt.iter().map(LocalEdit::lobes).sum::<usize>();
+            if self.local_lobes > 8192 {
+                return Err("Too many expanded local brush copies".into());
+            }
             let mut node = match &p.shape {
                 Shape::Group { parts } => {
                     let child = self.list(parts, depth + 1, instances, chain + parts.len())?;
@@ -495,10 +510,15 @@ impl<'a> Builder<'a> {
                 }
                 node = Node::repeat(grid.pitch.into(), grid.count, node);
             }
+            // A local layer acts on the entire operand (including its grid or
+            // children), before placement, linked copies and sibling CSG.
+            if !p.sculpt.is_empty() {
+                node = sculpt::apply(node, &p.sculpt).map_err(|e| format!("{id}: {e}"))?;
+            }
             if !p.rotate.iter().all(|x| x.abs() <= 36000.0) || !valid_point(p.center) {
                 return Err(format!("{id}: invalid pose"));
             }
-            if p.rotate != [0.0; 3] || p.center != [0.0; 3] {
+            if p.rotate != [0.0; 3] || p.center != [0.0; 3] || !p.sculpt.is_empty() {
                 node = Node::transform(p.pose(), node);
             }
             if symmetry.enabled() {

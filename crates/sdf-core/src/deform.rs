@@ -232,18 +232,46 @@ impl Warp {
         {
             return domain;
         }
-        let mut displacement_bounds = if self.symmetry.enabled() {
-            Aabb::from_center_half(Vec3::ZERO, Vec3::splat(self.max_displacement()))
-        } else {
-            match self.kind {
-                WarpKind::Grab { delta } => {
-                    Aabb::new((-delta).min(Vec3::ZERO), (-delta).max(Vec3::ZERO))
-                }
-                WarpKind::Pinch { .. } => {
-                    Aabb::from_center_half(Vec3::ZERO, Vec3::splat(self.max_displacement()))
+        // A Grab's displacement gradient has norm < 1, including
+        // overlapping symmetry lobes. Each mapped coordinate therefore
+        // increases along its own axis. Bound its minimum on the low
+        // face and maximum on the high face, using the monotone radial
+        // falloff to choose the other two coordinates. This avoids
+        // magnifying the width of a ray box on every successive Grab.
+        if matches!(self.kind, WarpKind::Grab { .. }) {
+            let mut mapped = domain;
+            for lobe in self.lobes() {
+                let WarpKind::Grab { delta } = lobe.kind else {
+                    unreachable!()
+                };
+                let lo = domain.min - lobe.center;
+                let hi = domain.max - lobe.center;
+                let near = lo.max(-hi).max(Vec3::ZERO);
+                let far = lo.abs().max(hi.abs());
+                let weight = |v: Vec3| {
+                    (1. - (v * lobe.inv_radius).length_squared())
+                        .max(0.)
+                        .powi(2)
+                };
+                for i in 0..3 {
+                    if delta[i] == 0. {
+                        continue;
+                    }
+                    let (mut lower, mut upper) = if delta[i] > 0. {
+                        (near, far)
+                    } else {
+                        (far, near)
+                    };
+                    lower[i] = lo[i];
+                    upper[i] = hi[i];
+                    mapped.min[i] -= delta[i] * weight(lower);
+                    mapped.max[i] -= delta[i] * weight(upper);
                 }
             }
-        };
+            return mapped;
+        }
+        let mut displacement_bounds =
+            Aabb::from_center_half(Vec3::ZERO, Vec3::splat(self.max_displacement()));
         let reach = domain.size().length() * 0.5;
         let center_disp = self.displacement(domain.center());
         displacement_bounds = displacement_bounds.intersection(&Aabb::from_center_half(
@@ -573,6 +601,10 @@ impl Lattice {
     }
 
     fn consolidated(&self, recent: &[Warp]) -> Self {
+        self.resample(recent, |v| v)
+    }
+
+    fn resample(&self, recent: &[Warp], quantize: impl Fn(f32) -> f32 + Copy) -> Self {
         // A sample outside all supports stays unchanged. Restrict work to
         // the union of each brush's integer bounds within a brick, rather
         // than resampling whole halo bricks for a small brush.
@@ -619,7 +651,8 @@ impl Lattice {
                         }
                         let sample = (q - p + self.displacement_cached(q, &mut cache))
                             .as_vec3()
-                            .to_array();
+                            .to_array()
+                            .map(quantize);
                         let entry = &mut samples[sample_index(x, y, z)];
                         differs |= *entry != sample;
                         *entry = sample;
@@ -795,6 +828,37 @@ impl DeformField {
             hash_f64(&mut field.fingerprint, spacing);
         }
         field
+    }
+
+    /// Worker-only preview. Sample the authored composition once, without
+    /// compounding interpolation errors from earlier preview generations.
+    /// The caller checks the measured error before using this approximation.
+    pub fn sampled_preview(
+        warps: &[Warp],
+        spacing: f64,
+        quantize: impl Fn(f32) -> f32 + Copy,
+    ) -> Option<Self> {
+        if !(2..=64).contains(&warps.len()) || !(0.001..=1.).contains(&spacing) {
+            return None;
+        }
+        let bounds = warps
+            .iter()
+            .fold(Aabb::empty(), |a, w| a.union(&w.support()));
+        let extent = bounds.size() / spacing;
+        if !bounds.is_finite()
+            || extent.max_element() > 96.
+            || (extent + Vec3::splat(3.)).element_product() > 650_000.
+            || bounds.min.abs().max(bounds.max.abs()).max_element() / spacing > 1e6
+        {
+            return None;
+        }
+        let lattice = Lattice {
+            spacing,
+            ..Default::default()
+        }
+        .resample(warps, quantize);
+        let fingerprint = lattice.fingerprint();
+        Some(Self::from_decoded_lattice(lattice, fingerprint))
     }
 
     pub fn spacing(&self) -> f64 {
@@ -978,6 +1042,44 @@ impl DeformField {
     pub fn max_displacement(&self) -> f64 {
         self.max_displacement
     }
+    /// Upper bound for the inverse map in this box. A radial Grab's
+    /// displacement derivative peaks at r/sqrt(3), falling to zero at
+    /// both ends. Simultaneous reflected lobes add, successive maps compose.
+    pub fn lipschitz_in(&self, domain: Aabb) -> f64 {
+        if !self.support.intersects(&domain) {
+            return 1.;
+        }
+        if !domain.is_finite() || !self.lattice.bricks.is_empty() {
+            return self.lipschitz;
+        }
+        let mut area = domain;
+        let mut lip = 1.;
+        for warp in self.recent.iter().rev() {
+            let mut slope = 0.;
+            for lobe in warp.lobes() {
+                let lo = (area.min - lobe.center) * lobe.inv_radius;
+                let hi = (area.max - lobe.center) * lobe.inv_radius;
+                let near = lo.max(-hi).max(Vec3::ZERO).length();
+                if near >= 1. {
+                    continue;
+                }
+                let far = lo.abs().max(hi.abs()).length();
+                slope += match lobe.kind {
+                    WarpKind::Grab { delta } => {
+                        let t = (1. / 3.0_f64.sqrt()).clamp(near, far);
+                        4. * t * (1. - t * t) * delta.length() * lobe.inv_radius
+                    }
+                    WarpKind::Pinch { .. } => lobe.gradient_bound(),
+                };
+            }
+            lip *= 1. + slope.min(warp.gradient_bound());
+            if self.recent.len() > 1 {
+                area = warp.source_bounds(area);
+            }
+        }
+        lip.min(self.lipschitz)
+    }
+
     pub fn lipschitz(&self) -> f64 {
         self.lipschitz
     }
@@ -1343,6 +1445,37 @@ mod tests {
     }
 
     #[test]
+    fn local_stretch_bounds_reflected_chains_and_is_identity_away_from_brush() {
+        let w = Warp::grab(Vec3::new(0.33, 0., 0.), 1., Vec3::X * 0.45)
+            .unwrap()
+            .with_symmetry(crate::Symmetry::new(1, Vec3::ZERO).unwrap())
+            .unwrap();
+        let other = Warp::pinch(Vec3::Y * 0.4, 0.45, Vec3::Z, -0.6).unwrap();
+        let field = DeformField::default().preview(w).preview(other);
+        for x in -18_i32..=18 {
+            for y in -12..=12 {
+                let p = Vec3::new(x as f64, y as f64, 0.) * 0.08;
+                let b = Aabb::from_center_half(p, Vec3::splat(0.045));
+                let l = field.lipschitz_in(b);
+                assert!(l >= 1. && l <= field.lipschitz());
+                if x.abs() == 18 {
+                    assert_eq!(l, 1.);
+                }
+                for v in [
+                    Vec3::X,
+                    Vec3::Y,
+                    Vec3::Z,
+                    Vec3::ONE,
+                    Vec3::new(-1., 1., 0.5),
+                ] {
+                    let d = v * 0.043;
+                    assert!(field.map(p).distance(field.map(p + d)) <= l * d.length() + 1e-10);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn identity_falloff_and_bounded_gestures() {
         let empty = DeformField::default();
         let p = Vec3::new(-100.0, 20.0, 2.0);
@@ -1555,6 +1688,30 @@ mod tests {
         });
         assert!((sparse.lipschitz() - (1.0 + a.gradient_bound())).abs() < 1e-12);
         assert!((sparse.max_displacement() - a.max_displacement()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn symmetric_grab_intervals_bound_overlapping_lobes_without_transverse_growth() {
+        let grab = Warp::grab(Vec3::new(0.2, 0.1, 0.), 1., Vec3::X * 0.45)
+            .unwrap()
+            .with_symmetry(Symmetry::new(3, Vec3::ZERO).unwrap())
+            .unwrap();
+        for i in -12..=12 {
+            let domain =
+                Aabb::from_center_half(Vec3::X * (i as f64 * 0.1), Vec3::new(0.06, 0.2, 0.04));
+            let bounds = grab.source_bounds(domain);
+            assert_eq!(bounds.size().y, domain.size().y);
+            assert_eq!(bounds.size().z, domain.size().z);
+            for x in 0..=4 {
+                for y in 0..=4 {
+                    for z in 0..=4 {
+                        let p = domain.min
+                            + domain.size() * Vec3::new(x as f64, y as f64, z as f64) / 4.;
+                        assert!(bounds.expand(1e-12).contains(grab.map(p)));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

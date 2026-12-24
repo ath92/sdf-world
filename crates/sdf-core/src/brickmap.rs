@@ -1650,6 +1650,8 @@ struct CsgNode {
     key: CsgKey,
     /// Index into `Planner::tapes`, compiled on demand.
     tape: Option<usize>,
+    /// Gradient of the continuous shape inside a placed warp chain.
+    mapped_gradient: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -1796,6 +1798,18 @@ impl Planner {
         self.leaf_hashes.insert(hash, id);
         let index = self.intern(CsgKey::Leaf(id));
         self.nodes[index].tape = Some(tape_index);
+        let mut inner = body;
+        while let Node::Transform { child, .. } = inner {
+            inner = child;
+        }
+        if matches!(inner, Node::Deform { .. }) {
+            while let Node::Deform { child, .. } = inner {
+                inner = child;
+            }
+            if !crate::bake::requires_interval_only(inner) {
+                self.nodes[index].mapped_gradient = Some(inner.lipschitz());
+            }
+        }
         Ok(index)
     }
 
@@ -1807,6 +1821,7 @@ impl Planner {
         self.nodes.push(CsgNode {
             key: key.clone(),
             tape: None,
+            mapped_gradient: None,
         });
         self.memo.push(Memo {
             generation: 0,
@@ -2033,6 +2048,28 @@ impl Planner {
             let node = &self.leaves[id as usize];
             if let Some(interval) = node.sphere_interval(domain) {
                 return Ok(interval);
+            }
+            // Part warps are nested underneath placement. Bound the
+            // preimage first, then use one field sample inside it. Avoid
+            // interval arithmetic through the full warp and operand tapes.
+            if let Some(gradient) = self.nodes[index].mapped_gradient {
+                let mut area = *domain;
+                let mut body = node;
+                while let Node::Transform { transform, child } = body {
+                    area = area.transform(&transform.to_mat4().inverse());
+                    body = child;
+                }
+                while let Node::Deform { field, child } = body {
+                    area = field.source_bounds(&area);
+                    body = child;
+                }
+                let center = area.center();
+                let radius = (area.max - center).max(center - area.min).length();
+                let d = body.eval(center);
+                let reach = gradient * radius + 1e-8 * (1. + d.abs() + radius);
+                if reach.is_finite() {
+                    return Ok(Interval::new(d - reach, d + reach));
+                }
             }
             if matches!(node, Node::Deform { .. }) {
                 return Ok(self.mapped_bounds.interval(node, domain));
@@ -2362,4 +2399,49 @@ fn tape_key(tape: &Tape) -> Vec<u8> {
         key.extend_from_slice(&constant.to_bits().to_le_bytes());
     }
     key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DeformField, Warp};
+
+    #[test]
+    fn placed_warp_bounds_enclose_samples_across_support_edges() {
+        let p = Vec3::new(0.24, 0.1, 0.);
+        let mut node = Node::smooth_union(
+            Node::sphere(0.32),
+            Node::translate(p, Node::sphere(0.16)),
+            0.06,
+        );
+        for warp in [
+            Warp::grab(p, 0.45, Vec3::Y * 0.15).unwrap(),
+            Warp::pinch(p, 0.34, Vec3::Z, 0.25).unwrap(),
+        ] {
+            node = Node::Deform {
+                field: DeformField::default().preview(warp).into(),
+                child: Box::new(node),
+            };
+        }
+        let placed = Node::translate(Vec3::X * 0.3, Node::rotate_z(0.7, node));
+        let mut planner = Planner::new(BrickmapDomain::new(Vec3::splat(-1.), 64, 0.04).unwrap());
+        let leaf = planner.leaf(&placed).unwrap();
+        assert!(planner.nodes[leaf].mapped_gradient.is_some());
+        for i in -5..=12 {
+            for j in -8..=10 {
+                let center = Vec3::new(i as f64 * 0.09, j as f64 * 0.09, 0.03);
+                let half = Vec3::new(0.055, 0.04, 0.065);
+                let domain = Aabb::from_center_half(center, half);
+                let range = planner.leaf_interval(leaf, &domain).unwrap();
+                for x in [-1., 0., 1.] {
+                    for y in [-1., 0., 1.] {
+                        for z in [-1., 0., 1.] {
+                            let q = center + half * Vec3::new(x, y, z);
+                            assert!(range.contains(placed.eval(q)), "{q:?} outside {range:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

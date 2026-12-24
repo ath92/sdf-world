@@ -59,7 +59,14 @@ impl Model {
                         return None;
                     };
                     let reflect = Mat4::from_scale(symmetry.reflect_vector(Vec3::ONE, mask));
-                    compile(parts, id, frame * reflect * part.pose().to_mat4(), instance)?
+                    let local = frame * reflect * part.pose().to_mat4();
+                    let mut expr = compile(parts, id, local, instance)?;
+                    for edit in &part.sculpt {
+                        // An ancestor warp needs the complete model preview.
+                        let (op, node) = edit.dab_node()?;
+                        expr = expr.combine(op, OrderedExpr::Static(node, local), false);
+                    }
+                    expr
                 };
                 copies = Some(match copies {
                     None => item,

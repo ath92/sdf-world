@@ -262,6 +262,10 @@ impl Model {
                 let Shape::Group { parts } = &part.shape else {
                     return None;
                 };
+                // A sculpted ancestor must be evaluated after its children.
+                if !part.sculpt.is_empty() {
+                    return None;
+                }
                 let mut child = split(parts, id)?;
                 child.transform(part.pose());
                 if !part.mirror.is_empty() {

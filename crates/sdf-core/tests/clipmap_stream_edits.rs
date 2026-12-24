@@ -542,6 +542,91 @@ fn progressive_model_publication_can_move_again_after_fine_refill() {
 }
 
 #[test]
+fn mirrored_local_sculpt_rebakes_both_copies_and_preserves_a_world_dab() {
+    use sdf_core::model::{LocalEdit, Model};
+    let model = Model::from_json(
+        r#"{"version":1,"parts":[
+        {"id":"pair","shape":"sphere","radius":0.65,"center":[1,0,0],"mirror":"x"}
+    ]}"#,
+    )
+    .unwrap();
+    let base = model.compile().unwrap();
+    let mut session = EditSession::from_edit_list(base.clone());
+    let mut stream = stream_at(&base.to_node(), Vec3::ZERO, 1, 8.);
+    let handle = session.add(
+        EditOp::Union,
+        Node::translate(-Vec3::Y * 2., Node::sphere(0.3)),
+    );
+    apply_revision(&mut stream, &session.freeze(), 256);
+    let layer = LocalEdit::dab(
+        Vec3::Y * 0.65,
+        0.28,
+        EditOp::SmoothUnion { k: 0.06 },
+        Default::default(),
+    );
+    let region = model.sculpt_target("pair").unwrap().bounds(&layer);
+    let next = model.sculpted("pair", &[layer]).unwrap();
+    for list in [next.compile().unwrap(), base] {
+        session = session.rebased_region(list, Some(region));
+        let revision = session.freeze();
+        assert_eq!(revision.authored, [handle]);
+        assert_eq!(revision.scope, RevisionScope::Local);
+        assert_eq!(revision.changes[0].new_aabb, Some(region));
+        assert!(!apply_revision(&mut stream, &revision, 256).is_empty());
+        assert_matches_fresh(&stream, &revision.scene, 1, 8.);
+    }
+}
+
+#[test]
+fn sliced_model_proofs_match_serial_work_and_can_be_cancelled_before_admission() {
+    struct ClockOnly;
+    impl Platform for ClockOnly {
+        fn clock(&self) -> Option<&dyn Clock> {
+            Some(&sdf_platform_native::NATIVE)
+        }
+    }
+
+    let base = |x| {
+        let mut list = EditList::new(Node::sphere(0.65));
+        list.push(
+            EditOp::SmoothUnion { k: 0.1 },
+            Node::translate(Vec3::new(x, 0.1, 0.55), Node::sphere(0.24)),
+        );
+        list
+    };
+    let scene = base(-0.2).to_node();
+    let mut session = EditSession::from_edit_list(base(-0.2));
+    let first = session.rebased(base(0.3)).freeze();
+    session = session.rebased(base(-0.45));
+    let target = session.freeze();
+    let mut serial = stream_at(&scene, Vec3::ZERO, 3, 4.);
+    let expected = apply_revision(&mut serial, &target, 256);
+
+    let mut stream = stream_at_with_platform(&scene, Vec3::ZERO, 3, 4., &ClockOnly);
+    stream.set_model_proof_budget(Some(std::time::Duration::ZERO));
+    let free = stream.allocator_mut().available();
+    assert!(stream.queue_revision(first));
+    assert!(stream.maybe_recenter(Vec3::ZERO).is_none());
+    assert_eq!(stream.discard_queued_edits(), 1);
+    assert_eq!(stream.allocator_mut().available(), free);
+    assert!(stream.queue_revision(target.clone()));
+    let mut slices = 0;
+    while stream.maybe_recenter(Vec3::ZERO).is_none() {
+        slices += 1;
+        assert!(slices < 5000);
+        assert!(stream.pending_revision().is_none());
+        assert_eq!(stream.queued_revisions(), 1);
+        assert_eq!(stream.revision_number(), 0);
+        assert_eq!(stream.allocator_mut().available(), free);
+    }
+    assert!(slices > 1);
+    let work = drain(&mut stream, &target.scene, &target.list, &target.index, 256);
+    assert_eq!(scheduled(&work), expected);
+    assert!(stream.publish().unwrap().edited);
+    assert_matches_fresh(&stream, &target.scene, 3, 4.);
+}
+
+#[test]
 fn moving_a_generated_part_rebakes_nearby_samples_and_keeps_brush_history() {
     let base = |x| {
         let mut list = EditList::new(Node::sphere(0.2));
@@ -1406,6 +1491,15 @@ fn check_deformation_refill(adaptive: bool) {
 
 #[test]
 fn held_previews_skip_fine_boxes_even_when_no_new_cells_are_deferred() {
+    check_repeated_warp_work(true);
+}
+
+#[test]
+fn released_warps_do_not_synchronously_plan_the_previous_refill() {
+    check_repeated_warp_work(false);
+}
+
+fn check_repeated_warp_work(held: bool) {
     let base = Node::sphere(1.0);
     let clipmap = Clipmap::around(
         ClipmapConfig {
@@ -1420,7 +1514,8 @@ fn held_previews_skip_fine_boxes_even_when_no_new_cells_are_deferred() {
     let mut stream = ClipmapStream::from_plan(&plan, capacity).unwrap();
     stream.set_revision(initial_revision(&base));
     stream.seed_bounds().unwrap();
-    stream.set_hold_fine_regions(true);
+    stream.set_hold_fine_regions(held);
+    stream.set_progressive_deformation_min_cells(Some(64));
     let mut session = EditSession::new(base).unwrap();
     let before = session.deformation();
     let mut first_work = None;

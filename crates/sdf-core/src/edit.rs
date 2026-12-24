@@ -52,6 +52,23 @@ pub enum EditOp {
 }
 
 impl EditOp {
+    /// Magnitude of the new operand's contribution at a query point.
+    /// Hard ties preserve the earlier operand, just like surface inspection.
+    pub(crate) fn operand_weight(self, field: f64, d: f64) -> f64 {
+        let sign = if self.is_subtract() { -1. } else { 1. };
+        let delta = if matches!(self, EditOp::Union | EditOp::SmoothUnion { .. }) {
+            field - d
+        } else {
+            sign * d - field
+        };
+        let k = self.blend();
+        if k > 0. {
+            (0.5 + 0.5 * delta / k).clamp(0., 1.)
+        } else {
+            f64::from(delta > 0.)
+        }
+    }
+
     /// Tag byte for a packed GPU edit record.
     pub fn kind(self) -> u8 {
         match self {

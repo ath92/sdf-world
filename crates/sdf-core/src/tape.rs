@@ -532,9 +532,36 @@ impl Compiler {
                 let q = self.primitive_point(&ctx, point)?;
                 self.primitive(primitive, q)
             }
-            Node::Deform { .. } => Err(CompileError::InvalidTape(
-                "deformation requires a clipmap edit corpus".into(),
-            )),
+            Node::Deform { .. } => {
+                // Consecutive part Grabs share one point register triple.
+                // Keep the caller's point alive for sibling operands.
+                let mut q = self.transform_point(&ctx, point)?;
+                let mut current = node;
+                while let Node::Deform { field, child } = current {
+                    if field.bricks().next().is_some() {
+                        return Err(CompileError::InvalidTape(
+                            "sampled deformation requires a clipmap edit corpus".into(),
+                        ));
+                    }
+                    for warp in field.recent().iter().rev() {
+                        let mapped = self.warp_point(q, warp)?;
+                        if q != point {
+                            for reg in q {
+                                self.builder.free(reg);
+                            }
+                        }
+                        q = mapped;
+                    }
+                    current = child;
+                }
+                let result = self.node(current, Mat4::IDENTITY, q);
+                if q != point {
+                    for reg in q {
+                        self.builder.free(reg);
+                    }
+                }
+                result
+            }
             Node::Transform { transform, child } => {
                 let inv = transform.to_mat4().inverse();
                 // child_world_to_local = inverse(local_to_world) * parent_world_to_local
@@ -727,6 +754,61 @@ impl Compiler {
         }
 
         self.transform_point(ctx, point)
+    }
+
+    // Lower the same compact falloff as Warp::map. All reflected lobes
+    // evaluate at the original point, then contribute to one displacement.
+    fn warp_point(&mut self, p: [Reg; 3], warp: &crate::Warp) -> Result<[Reg; 3], CompileError> {
+        use crate::WarpKind;
+        let mut q = [
+            self.builder.copy(p[0])?,
+            self.builder.copy(p[1])?,
+            self.builder.copy(p[2])?,
+        ];
+        for lobe in warp.lobes() {
+            let mut v = [0; 3];
+            let mut r2 = self.builder.const_reg(0.)?;
+            for i in 0..3 {
+                let x = self.builder.copy(p[i])?;
+                v[i] = self.sub_const(x, lobe.center()[i])?;
+                let x2 = self.builder.emit(Op::Square, v[i], 0, 0)?;
+                r2 = self.builder.binary(Op::Add, r2, x2)?;
+            }
+            let radius = self.builder.const_reg(lobe.radius().powi(2))?;
+            let t2 = self.builder.binary(Op::Div, r2, radius)?;
+            let one = self.builder.const_reg(1.)?;
+            let w = self.builder.binary(Op::Sub, one, t2)?;
+            let w = self.max0(w)?;
+            let mut weight = self.builder.unary(Op::Square, w)?;
+            if let WarpKind::Pinch { normal, strength } = lobe.kind() {
+                let s = self.builder.const_reg(strength)?;
+                weight = self.builder.binary(Op::Mul, weight, s)?;
+                let [x, y, z] = [
+                    self.builder.copy(v[0])?,
+                    self.builder.copy(v[1])?,
+                    self.builder.copy(v[2])?,
+                ];
+                let depth = self.dot3(x, y, z, normal.x, normal.y, normal.z)?;
+                for i in 0..3 {
+                    let c = self.builder.const_reg(normal[i])?;
+                    let offset = self.builder.emit(Op::Mul, c, depth, 0)?;
+                    self.builder.free(c);
+                    v[i] = self.builder.binary(Op::Sub, v[i], offset)?;
+                }
+                self.builder.free(depth);
+            }
+            for i in 0..3 {
+                if let WarpKind::Grab { delta } = lobe.kind() {
+                    self.builder.free(v[i]);
+                    v[i] = self.builder.const_reg(-delta[i])?;
+                }
+                let delta = self.builder.emit(Op::Mul, v[i], weight, 0)?;
+                self.builder.free(v[i]);
+                q[i] = self.builder.binary(Op::Add, q[i], delta)?;
+            }
+            self.builder.free(weight);
+        }
+        Ok(q)
     }
 
     fn transform_point(&mut self, ctx: &Mat4, point: [Reg; 3]) -> Result<[Reg; 3], CompileError> {

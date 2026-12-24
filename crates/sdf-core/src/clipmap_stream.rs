@@ -1072,6 +1072,16 @@ struct Mutation {
     scope: RevisionScope,
 }
 
+/// A read-only pass over the current atlas for a generated operand change.
+/// Keep the revision at the queue front until all levels have been checked.
+/// No slots or tentative pointer grids are owned by this pass.
+struct ModelProofScan {
+    proofs: Vec<(EditOp, Node)>,
+    direct: Vec<Vec<u32>>,
+    level: usize,
+    cell: usize,
+}
+
 struct RevisionPlanner {
     revision: Option<RevisionRef>,
     planner: CellPlanner,
@@ -1149,6 +1159,8 @@ pub struct ClipmapStream {
     revision: Option<RevisionRef>,
     /// Edits that arrived while a transaction was in flight, oldest first.
     queued: VecDeque<RevisionRef>,
+    model_proof_budget: Option<Duration>,
+    model_scan: Option<ModelProofScan>,
     /// One queued revision was dropped; the next transaction must invalidate
     /// conservatively so the missing incremental change cannot be missed.
     /// Conservative interval of the published field per global slot.
@@ -1341,6 +1353,8 @@ impl ClipmapStream {
             allocator,
             revision: None,
             queued: VecDeque::new(),
+            model_proof_budget: None,
+            model_scan: None,
             slot_bounds: vec![None; atlas_capacity],
             sample_bounds: vec![None; atlas_capacity],
             slot_generation: vec![0; atlas_capacity],
@@ -1644,6 +1658,7 @@ impl ClipmapStream {
     /// transaction is in flight: the in-flight revision stays frozen.
     pub fn set_revision(&mut self, revision: RevisionRef) {
         if self.pending.is_none() && self.parked_camera.is_none() {
+            self.model_scan = None;
             self.revision = Some(revision);
         }
     }
@@ -1710,6 +1725,7 @@ impl ClipmapStream {
     pub fn discard_queued_edits(&mut self) -> usize {
         let count = self.queued.len();
         self.queued.clear();
+        self.model_scan = None;
         count
     }
 
@@ -1741,6 +1757,19 @@ impl ClipmapStream {
     /// The newest queued revision.
     pub fn last_queued_revision(&self) -> Option<&RevisionRef> {
         self.queued.back()
+    }
+
+    /// Revisions that can become visible before the newest accepted edit.
+    /// A camera-only transaction may already reference the published revision.
+    pub fn unpublished_revisions(&self) -> impl Iterator<Item = &RevisionRef> {
+        self.pending_revision()
+            .into_iter()
+            .filter(|r| {
+                self.revision
+                    .as_ref()
+                    .is_none_or(|current| !std::sync::Arc::ptr_eq(r, current))
+            })
+            .chain(&self.queued)
     }
 
     /// The revision the in-flight transaction bakes against, if any.
@@ -2063,10 +2092,17 @@ impl ClipmapStream {
             .any(|level| level.published_count > 0)
     }
 
+    /// Spread generated-operand distance checks over interactive frames.
+    /// Hosts without a clock keep the synchronous path.
+    pub fn set_model_proof_budget(&mut self, budget: Option<Duration>) {
+        self.model_proof_budget = budget;
+    }
+
     /// Begin the oldest covered edit after a camera publication has freed
     /// the transaction slot, without admitting another camera move.
     pub fn admit_queued_edit_on_published_stack(&mut self) -> Option<u64> {
         if !self.prefer_edits_on_published_stack
+            || self.model_scan.is_some()
             || self.pending.is_some()
             || self.parked_camera.is_some()
             || self
@@ -2446,6 +2482,12 @@ impl ClipmapStream {
 
     /// Admit an origin move, edit, or a fine region using the current view.
     pub fn update_camera(&mut self, view: StreamView, focus: Vec3) -> Option<RecenterStats> {
+        // A scan is tied to the published grid. Finish it before admitting
+        // another camera or refill transaction against a different origin.
+        if self.model_scan.is_some() {
+            let mutation = self.take_mutation();
+            return self.start_update(self.published.clone(), mutation, false);
+        }
         let profile = std::env::var_os("SDF_STREAM_PHASE_PROFILE").is_some();
         let clock = self.clock();
         let total_started = clock.map(Clock::now);
@@ -2966,17 +3008,107 @@ impl ClipmapStream {
         Some(stats)
     }
 
+    fn advance_model_scan(
+        &mut self,
+        mutation: &Mutation,
+        clock: &dyn Clock,
+        budget: Duration,
+    ) -> bool {
+        let deadline = clock.now() + budget;
+        let mut scan = self.model_scan.take().unwrap_or_else(|| ModelProofScan {
+            proofs: proof_edits_for(
+                self.revision.as_deref(),
+                &mutation.revision,
+                &mutation.changes,
+            ),
+            direct: vec![Vec::new(); self.levels.len()],
+            level: 0,
+            cell: 0,
+        });
+        let proofs: Vec<_> = scan
+            .proofs
+            .iter()
+            .map(|(op, node)| EditProof::new(*op, node))
+            .collect();
+        let influences = influence_boxes(&mutation.changes[0]);
+        while scan.level < self.levels.len() {
+            let Ok(domain) = self.published.levels()[scan.level].domain() else {
+                // Let the ordinary transaction report invalid input.
+                return true;
+            };
+            let cells = &self.levels[scan.level].published_cells;
+            let mut occupied = 0;
+            while scan.cell < cells.len() {
+                let cell = scan.cell;
+                let slot = cells[cell];
+                scan.cell += 1;
+                if slot < UNRESOLVED_SLOT {
+                    occupied += 1;
+                    let world = domain
+                        .brick_aabb(cell as u32)
+                        .expand(domain.h() * PRUNE_MARGIN_H);
+                    // The ordinary seed pass always invalidates these cells.
+                    if !influences.iter().any(|b| b.intersects(&world))
+                        && self.model_samples_changed(&proofs, slot, &world)
+                    {
+                        scan.direct[scan.level].push(cell as u32);
+                    }
+                }
+                if occupied >= 16 || scan.cell % 4096 == 0 {
+                    occupied = 0;
+                    if clock.now() >= deadline {
+                        self.model_scan = Some(scan);
+                        return false;
+                    }
+                }
+            }
+            scan.cell = 0;
+            scan.level += 1;
+        }
+        self.model_scan = Some(scan);
+        true
+    }
+
+    fn model_samples_changed(&self, proofs: &[EditProof<'_>], slot: u32, world: &Aabb) -> bool {
+        let published = match self.slot_bounds[slot as usize] {
+            Some((lo, hi)) => PublishedBounds::Known(lo, hi),
+            None => PublishedBounds::Unknown,
+        };
+        let samples = self.sample_bounds[slot as usize];
+        !proofs
+            .iter()
+            .all(|proof| proof.leaves_unchanged_with_samples(world, published, samples))
+    }
+
     fn start_update(
         &mut self,
         next: Clipmap,
         mutation: Option<Mutation>,
         recentered: bool,
     ) -> Option<RecenterStats> {
+        let generated = mutation.as_ref().filter(|edit| {
+            !recentered
+                && self.parked_camera.is_none()
+                && edit.scope == RevisionScope::Local
+                && matches!(edit.changes.as_slice(), [c] if c.kind == ChangeKind::Base)
+        });
+        if let (Some(edit), Some(clock), Some(budget)) =
+            (generated, self.clock(), self.model_proof_budget)
+        {
+            if !self.advance_model_scan(edit, clock, budget) {
+                self.queued.push_front(edit.revision.clone());
+                return None;
+            }
+        } else {
+            self.model_scan = None;
+        }
         let track_camera = (self.interleave_camera_edits || self.latest_camera)
             && mutation.is_none()
             && recentered;
         let mutation_revision = mutation.as_ref().map(|m| m.revision.clone());
-        match self.build_update(next, mutation) {
+        let result = self.build_update(next, mutation);
+        self.model_scan = None;
+        match result {
             Ok((mut update, mut stats)) => {
                 if track_camera {
                     update.camera = Some(CameraWork::new(update.levels.len()));
@@ -3584,7 +3716,11 @@ impl ClipmapStream {
                 }
             }
         }
-        if deferred.len() < min_cells {
+        // The threshold limits synchronous planning work. A follow-up
+        // stroke can revisit thousands of still-unresolved cells without
+        // adding a single new hole. Count the whole job here and only
+        // charge newly invalidated cells to the refill statistics.
+        if skipped < min_cells {
             return (0, 0);
         }
         for cell in &deferred {
@@ -3803,25 +3939,21 @@ impl ClipmapStream {
                 }
             }
             if generated && scope == RevisionScope::Local {
-                // Both poses' zero sets were seeded above. Outside those boxes
-                // only occupied bricks store samples that could change. Avoid
-                // evaluating a complex generated operand over its whole interior.
-                for (cell, &slot) in cells.iter().enumerate() {
-                    if slot >= UNRESOLVED_SLOT || marked[cell] {
-                        continue;
-                    }
-                    let world = domain
-                        .brick_aabb(cell as u32)
-                        .expand(domain.h() * PRUNE_MARGIN_H);
-                    let published = match self.slot_bounds[slot as usize] {
-                        Some((lo, hi)) => PublishedBounds::Known(lo, hi),
-                        None => PublishedBounds::Unknown,
-                    };
-                    let samples = self.sample_bounds[slot as usize];
-                    if !edit_proofs.iter().all(|proof| {
-                        proof.leaves_unchanged_with_samples(&world, published, samples)
-                    }) {
-                        direct_cells.push(cell as u32);
+                // Outside the old and new zero sets, only occupied bricks
+                // store distances that can change.
+                if let Some(scan) = &self.model_scan {
+                    direct_cells.extend_from_slice(&scan.direct[index]);
+                } else {
+                    for (cell, &slot) in cells.iter().enumerate() {
+                        if slot >= UNRESOLVED_SLOT || marked[cell] {
+                            continue;
+                        }
+                        let world = domain
+                            .brick_aabb(cell as u32)
+                            .expand(domain.h() * PRUNE_MARGIN_H);
+                        if self.model_samples_changed(&edit_proofs, slot, &world) {
+                            direct_cells.push(cell as u32);
+                        }
                     }
                 }
             }

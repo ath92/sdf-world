@@ -231,8 +231,9 @@ impl Node {
                 Primitive::Plane { .. } | Primitive::Slab { .. } | Primitive::FbmTerrain(_),
             ) => false,
             Self::Primitive(_) => true,
-            // The mapped AABB includes a displacement margin on every side.
-            // Every point mapped inside the original box lies inside that margin.
+            // Within support, clipping the displacement margin to the hull of
+            // support and the child box cannot increase distance to the box.
+            // Outside support the map is identity and the hull contains the child.
             Self::Deform { child, .. } | Self::Mirror { child, .. } => {
                 child.has_aabb_distance_bound()
             }
@@ -262,6 +263,13 @@ impl Node {
             Self::Transform { transform, child } => {
                 if let Some(interval) = self.sphere_interval(domain) {
                     return interval;
+                }
+                // Pure translations, axis scales and mirror copies occur
+                // throughout a model layer. Two opposite corners suffice.
+                if transform.rotation == Quat::IDENTITY {
+                    let a = (domain.min - transform.translation) / transform.scale;
+                    let b = (domain.max - transform.translation) / transform.scale;
+                    return child.interval(&Aabb::new(a.min(b), a.max(b)));
                 }
                 // Transform the box and bound the child over the enclosing box:
                 // a superset of the true region is still sound.

@@ -74,17 +74,7 @@ pub fn probe_ray(
     {
         let d = edit.node.eval(p);
         let sign = if edit.op.is_subtract() { -1. } else { 1. };
-        let delta = if matches!(edit.op, EditOp::Union | EditOp::SmoothUnion { .. }) {
-            field - d
-        } else {
-            sign * d - field
-        };
-        let k = edit.op.blend();
-        let weight = if k > 0. {
-            (0.5 + 0.5 * delta / k).clamp(0., 1.)
-        } else {
-            f64::from(delta > 0.)
-        };
+        let weight = edit.op.operand_weight(field, d);
         weights.push((id, weight, sign));
         field = edit.op.fold(field, d);
     }

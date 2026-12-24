@@ -550,6 +550,14 @@ impl EditSession {
     /// preserves baked edits and deformation in the supplied base. The live
     /// brush suffix, handles and undo log remain independent of the old session.
     pub fn rebased(&self, base: EditList) -> Self {
+        self.rebased_region(base, None)
+    }
+
+    /// For an edit inside an existing operand, seed only the region in which
+    /// a zero crossing can appear or disappear. The stream still verifies
+    /// stored distances on occupied bricks outside the seed. Pass None for
+    /// transforms or replacements that can affect the complete operand.
+    pub fn rebased_region(&self, base: EditList, region: Option<Aabb>) -> Self {
         let mut next = self.clone();
         next.base = base.to_node();
         next.base_list = base;
@@ -580,8 +588,8 @@ impl EditSession {
                         position,
                         op: b.op,
                         old_op: Some(a.op),
-                        old_aabb: Some(a.aabb.expand(margin)),
-                        new_aabb: Some(b.aabb.expand(margin)),
+                        old_aabb: Some(region.unwrap_or(a.aabb).expand(margin)),
+                        new_aabb: Some(region.unwrap_or(b.aabb).expand(margin)),
                         last: false,
                         material_changed: false,
                     });
