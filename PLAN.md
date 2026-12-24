@@ -1,5 +1,7 @@
 # SDF World — product direction and renderer plan
 
+See the [interactive modeling roadmap](docs/interactive-modeling-plan.md) for the current implementation and user validation checkpoint.
+
 **Current direction (2026-12-22):** web-first interactive 3D sculpting. The existing field-only renderer and incremental edit infrastructure support the sculpting product.
 
 ## Current product direction: browser sculpting

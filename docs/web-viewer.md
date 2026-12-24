@@ -328,7 +328,8 @@ Useful for sharing a view and for captures:
 &perf_edit_cells=N override dirty cells one interactive edit may plan per step (default: 8192)
 &perf=1            record browser performance samples and User Timing spans
 &perf_pacing=0     disable the default between-frame stream step for comparison
-&perf_batch_strokes=1  experiment with batching stamps during held strokes
+&perf_batch_strokes=1  experiment with batching stamps during held world strokes
+&perf_live_dabs=0  compare Sculpt Add and Subtract with direct per-dab publication
 &perf_brush_region_priority=0  compare with ordinary fine-region ordering
 &perf_camera_probe=1   sample near-view fine coverage with perf=1
 &perf_camera_regions=1 compare Large World with only L0 streamed by region
@@ -344,7 +345,7 @@ Useful for sharing a view and for captures:
 &perf_hold_l0_until_release=0 refill L0 after each deformation preview instead of holding it until release
 &perf_deform_preview_interval_ms=N spacing with unresolved coarse regions during a hold (default 400)
 &perf_gpu=1        collect GPU trace-pass timestamps with perf=1 when supported
-&perf_turn_scale=0 keep the selected resolution throughout a fast turn
+&perf_turn_scale=0 keep the selected resolution while turning, dragging a part or brushing
 &perf_frame_queue=0 disable the WebGPU frame queue limit for comparison
 &material=0|1|2|3|4|5    initial material: inherit, presets, or custom for new union edits
 &perf_no_materials=1   drop explicit edit materials for A/B profiling
@@ -485,10 +486,14 @@ Undo and Redo opens the complete controls reference for the current layout. On t
 settings icons sit above the tool dock, and dragging the Brush icon adjusts
 size directly. A press that starts on empty canvas becomes an orbit drag, so a stroke that
 misses the sculpture never starts halfway through a rotation. Add and Subtract
-use the same sphere-dab brush as the world viewer. The press places one dab on
-the surface, and while the button stays down another dab is placed at the live
-cursor every 1/30 s once the pointer has moved at least a quarter of the
-projected brush radius. Holding still therefore paints one round dab. Each drag
+use the same sphere shapes as the world viewer. In unpainted scenes the first
+dab appears on press. The editor follows the pointer path at intervals of a
+quarter of the projected brush radius (at least two CSS pixels), including
+coalesced events and the final pointer-up segment. Holding still paints one
+round dab. The GPU previews these operations locally and the stream receives a
+single ordered revision on release. Explicit materials, unsupported captures
+and `?perf_live_dabs=0` use the direct path, which samples at most 30 times
+per second and waits for room in the world update queue. Each drag
 snapshots the surface at press and raycasts all of that drag's dabs against the
 snapshot, so the drag rides the surface it started on instead of climbing the
 bulge it is building. The ring follows that same surface until release. A new
@@ -1524,6 +1529,8 @@ node scripts/sculpt_addition_bench.mjs \
   --out-image /tmp/sdf-sculpt-field-workers.png
 ```
 
+For default interactive performance, run the [live brush benchmark](model-editor.md#live-brush-benchmark).
+Circle and parity tests explicitly use `perf_live_dabs=0` to isolate the direct bake path.
 Use `--modes circle-full,circle` to compare full and incremental GPU baking.
 The benchmark holds Add down for 20 revolutions on a 65-pixel-radius circle,
 moves to fresh clay for four revolutions and returns for four more. It reports
