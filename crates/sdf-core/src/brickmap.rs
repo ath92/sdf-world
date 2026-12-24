@@ -622,6 +622,7 @@ pub fn plan_cells_in_domain(
 pub struct CellPlanner {
     // Opt in only for signed selection operands. The world planner skips both signs.
     interiors: Option<Vec<u32>>,
+    band: [f64; 2],
     clock: Option<&'static dyn Clock>,
     planner: Planner,
     root: usize,
@@ -805,6 +806,7 @@ impl CellPlanner {
             domain,
             scene_bounds: scene.aabb(),
             interiors: None,
+            band: [0.; 2],
             cache: HashMap::new(),
             base_leaves,
             rebinds: 0,
@@ -1039,8 +1041,26 @@ impl CellPlanner {
         min: [u32; 3],
         max: [u32; 3],
     ) -> Result<(Vec<u32>, Vec<u32>), BrickmapError> {
+        self.signed_band_in_box(min, max, [0.; 2])
+    }
+
+    /// Retain the requested distance interval, plus signs on either side.
+    /// A zero-width interval gives the usual surface-only occupancy.
+    pub fn signed_band_in_box(
+        &mut self,
+        min: [u32; 3],
+        max: [u32; 3],
+        band: [f64; 2],
+    ) -> Result<(Vec<u32>, Vec<u32>), BrickmapError> {
+        if !band.iter().all(|v| v.is_finite()) || band[0] > 0. || band[1] < 0. {
+            return Err(BrickmapError::InvalidDomain(
+                "distance band must contain zero",
+            ));
+        }
         self.interiors = Some(Vec::new());
+        self.band = band;
         let surface = self.occupied_in_box(min, max);
+        self.band = [0.; 2];
         let interior = self.interiors.take().unwrap();
         Ok((surface?, interior))
     }
@@ -1231,7 +1251,8 @@ impl CellPlanner {
             }
         }
         let interval = self.planner.interval(index, &block)?;
-        let survives = interval_touches_zero(&interval, h);
+        let survives = interval.lo <= self.band[1] + h * ZERO_MARGIN_H
+            && interval.hi >= self.band[0] - h * ZERO_MARGIN_H;
         if PROFILE {
             let elapsed = clock
                 .zip(started)
@@ -1285,7 +1306,11 @@ impl CellPlanner {
             Some(&pruned) => pruned,
             None => {
                 let pruned = self.planner.prune(index, &block.expand(margin))?;
-                self.cache.insert(key, pruned);
+                // A cached block is assumed to touch zero by surface queries.
+                // Never promote a band-only block to the shared cache.
+                if self.band == [0.; 2] {
+                    self.cache.insert(key, pruned);
+                }
                 pruned
             }
         };

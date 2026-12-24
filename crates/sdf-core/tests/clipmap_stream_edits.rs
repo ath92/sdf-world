@@ -412,7 +412,64 @@ fn a_retained_brick_whose_field_changes_outside_the_edit_box_is_rebaked() {
 }
 
 #[test]
-fn progressive_model_publication_tracks_the_new_footprint_until_refilled() {
+fn a_released_stroke_defers_fine_cells_and_tracks_them_until_refilled() {
+    let scene = Node::sphere(0.65);
+    let config = ClipmapConfig {
+        coverage: Coverage::RingRegions(1),
+        ..config(3, 4.)
+    };
+    let clipmap = Clipmap::around(config, Vec3::ZERO).unwrap();
+    let capacity = atlas_capacity(512);
+    let plan = ClipmapPlan::plan(&scene, clipmap, capacity).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, capacity).unwrap();
+    stream.set_revision(initial_revision(&scene));
+    stream.seed_bounds().unwrap();
+    stream.set_progressive_edit_min_cells(Some(1));
+    let mut session = EditSession::new(scene).unwrap();
+    for i in -3..=3 {
+        session.add(
+            EditOp::SmoothUnion { k: 0.06 },
+            Node::translate(Vec3::new(i as f64 * 0.04, 0., 0.65), Node::sphere(0.12)),
+        );
+    }
+    let target = session.freeze();
+    assert!(stream.queue_revision(target.clone()));
+    let stats = stream.maybe_recenter(Vec3::ZERO).unwrap();
+    assert!(stats.deferred_edit_cells > 0);
+    let jobs = drain(
+        &mut stream,
+        &target.scene,
+        &target.list,
+        &target.index,
+        4096,
+    );
+    assert!(!jobs.is_empty() && jobs.iter().all(|job| job.level > 0));
+    assert!(stream.publish().unwrap().edited);
+    assert!(stream.dab_refill_pending(&[]));
+    assert!(!stream.model_refill_pending());
+    assert!(!stream.deformation_refill_pending());
+    for _ in 0..256 {
+        if !stream.dab_refill_pending(&[]) {
+            break;
+        }
+        stream.update_camera(view(), Vec3::ZERO);
+        drain(
+            &mut stream,
+            &target.scene,
+            &target.list,
+            &target.index,
+            4096,
+        );
+        if stream.ready_to_publish() {
+            stream.publish().unwrap();
+        }
+    }
+    assert!(!stream.dab_refill_pending(&[]));
+    stream.validate_published().unwrap();
+}
+
+#[test]
+fn progressive_model_publication_can_move_again_after_fine_refill() {
     let scene = Node::sphere(0.65);
     let config = ClipmapConfig {
         coverage: Coverage::RingRegions(1),
@@ -458,6 +515,30 @@ fn progressive_model_publication_tracks_the_new_footprint_until_refilled() {
         }
     }
     assert!(!stream.model_refill_pending());
+
+    // Simulate a full fine atlas. The coarse replacement fits, but there
+    // are no spare slots above the reserve to duplicate deferred L0.
+    let available = stream.allocator_mut().available();
+    stream.set_edit_headroom(available);
+    let mut again = session.rebased(EditList::new(Node::sphere(0.65)));
+    let second = again.freeze();
+    assert!(stream.queue_revision(second.clone()));
+    let stats = stream.maybe_recenter(Vec3::ZERO).unwrap();
+    assert!(stats.deferred_edit_cells > 0);
+    let jobs = drain(
+        &mut stream,
+        &second.scene,
+        &second.list,
+        &second.index,
+        4096,
+    );
+    assert!(!jobs.is_empty() && jobs.iter().all(|job| job.level > 0));
+    assert!(stream.publish().unwrap().edited);
+    stream.validate_published().unwrap();
+    assert!(stream.model_refill_pending());
+    // Retirement is fenced. No slot is made reusable before its epoch.
+    let allocator = stream.allocator_mut();
+    assert!(allocator.available() + allocator.retired() >= available);
 }
 
 #[test]

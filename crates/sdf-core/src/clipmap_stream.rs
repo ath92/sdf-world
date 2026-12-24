@@ -1508,15 +1508,26 @@ impl ClipmapStream {
     /// for cells in this revision's influence, never unrelated camera work or
     /// a level the viewer has deliberately suspended.
     pub fn deformation_refill_pending(&self) -> bool {
-        self.edit_refill_pending(ChangeKind::Deform)
+        self.edit_refill_pending(ChangeKind::Deform, None)
+    }
+
+    /// The dab overlay owns this appended suffix until its fine cells return.
+    pub fn dab_refill_pending(&self, earlier: &[Aabb]) -> bool {
+        self.edit_refill_pending(ChangeKind::Add, earlier.iter().copied())
     }
 
     /// A transformed model part can also publish before its fine surface.
     pub fn model_refill_pending(&self) -> bool {
-        self.edit_refill_pending(ChangeKind::Base)
+        self.model_refill_pending_in(None)
     }
 
-    fn edit_refill_pending(&self, kind: ChangeKind) -> bool {
+    /// Include the patch of a previous transform still displayed alongside
+    /// the current one. The new revision only lists its own changes.
+    pub fn model_refill_pending_in(&self, patch: Option<Aabb>) -> bool {
+        self.edit_refill_pending(ChangeKind::Base, patch)
+    }
+
+    fn edit_refill_pending(&self, kind: ChangeKind, patch: impl IntoIterator<Item = Aabb>) -> bool {
         if self.holds_fine_regions() || self.missing_regions.first().is_none_or(Vec::is_empty) {
             return false;
         }
@@ -1534,7 +1545,16 @@ impl ClipmapStream {
             .changes
             .iter()
             .filter(|change| change.kind == kind)
-            .filter_map(|change| project_box(&domain, change.new_aabb.as_ref()?))
+            // Moving a part can expose detail at its departure point too.
+            .flat_map(|change| {
+                [
+                    change.new_aabb,
+                    change.old_aabb.filter(|_| kind == ChangeKind::Base),
+                ]
+            })
+            .flatten()
+            .chain(patch)
+            .filter_map(|bounds| project_box(&domain, &bounds))
             .any(|b| {
                 let footprint = CellBox {
                     min: b.min,
@@ -1995,7 +2015,7 @@ impl ClipmapStream {
 
     /// Coarse-first publication for large local edits in regionized scenes.
     ///
-    /// When a local edit would rebake at least `min_cells` resolved cells of
+    /// When a local edit or an append batch would rebake at least `min_cells` resolved cells of
     /// the finest regional level, the transaction updates all other levels,
     /// leaves those fine cells unresolved, and publishes. The published coarse
     /// ancestor keeps the new edit visible while the normal region scheduler
@@ -3390,6 +3410,7 @@ impl ClipmapStream {
                     &mutation.revision,
                     &mutation.changes,
                 );
+                let fine_before = update.levels[0].leaving.len();
                 let leaving_before: usize =
                     update.levels.iter().map(|level| level.leaving.len()).sum();
                 let dirty = self.apply_revision(
@@ -3417,7 +3438,17 @@ impl ClipmapStream {
                         .changes
                         .iter()
                         .all(|change| change.kind == ChangeKind::Deform);
+                // A released brush stroke is an ordered suffix. Its entire
+                // footprint is invalidated together, just like a single dab.
+                // Keep mixed batches and changes to existing edits atomic.
+                let dab_batch = update.scope == RevisionScope::Batch
+                    && !mutation.changes.is_empty()
+                    && mutation
+                        .changes
+                        .iter()
+                        .all(|change| change.kind == ChangeKind::Add);
                 let progressive_scope = update.scope == RevisionScope::Local
+                    || dab_batch
                     || (all_deform && update.scope == RevisionScope::Batch);
                 let progressive_min = if all_deform {
                     if self.hold_fine_regions {
@@ -3432,7 +3463,7 @@ impl ClipmapStream {
                                 .flatten()
                         })
                     }
-                } else if update.scope == RevisionScope::Local {
+                } else if update.scope == RevisionScope::Local || dab_batch {
                     self.progressive_edit_min_cells
                 } else {
                     None
@@ -3466,14 +3497,24 @@ impl ClipmapStream {
                 // the hollow interior. Reserve the actual retiring resident slots
                 // just as for conservative changes. The planner still checks
                 // every new allocation before publishing the transaction.
-                let needed = if mutation.scope == RevisionScope::Conservative
-                    || mutation.changes.iter().any(|c| c.kind == ChangeKind::Base)
-                {
-                    dirty_resident
+                let model_edit = mutation.changes.iter().any(|c| c.kind == ChangeKind::Base);
+                // Deferred fine bricks stay readable until the swap, but no
+                // replacements are allocated for them in this transaction.
+                // Their retirement restores the reserve after the normal fence.
+                // Never count them as free for actual coarse allocations.
+                let retiring_fine = if (model_edit || dab_batch) && skipped_fine_cells > 0 {
+                    update.levels[0].leaving.len().saturating_sub(fine_before)
                 } else {
-                    (dirty as usize).saturating_sub(skipped_fine_cells)
+                    0
                 };
-                if self.allocator.available() < needed.saturating_add(self.edit_headroom) {
+                let needed =
+                    if mutation.scope == RevisionScope::Conservative || model_edit || dab_batch {
+                        dirty_resident.saturating_sub(retiring_fine)
+                    } else {
+                        (dirty as usize).saturating_sub(skipped_fine_cells)
+                    };
+                let reserve = self.edit_headroom.saturating_sub(retiring_fine);
+                if self.allocator.available() < needed.saturating_add(reserve) {
                     return Err(ClipmapError::EditRejected {
                         reason: format!(
                             "edit dirties up to {needed} bricks, only {} slots are free",

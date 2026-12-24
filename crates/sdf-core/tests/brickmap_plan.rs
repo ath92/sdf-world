@@ -220,3 +220,38 @@ fn signed_pages_keep_interior_and_exterior_distinct_without_extra_surface_slots(
         }
     }
 }
+
+#[test]
+fn signed_bands_contain_off_surface_samples_and_leave_surface_queries_unchanged() {
+    use sdf_core::{Node, Vec3};
+    let domain = BrickmapDomain::new(Vec3::splat(-3.2), BRICK_GRID, 0.1).unwrap();
+    let scene = Node::sphere(1.);
+    let mut planner = CellPlanner::new(&scene, domain).unwrap();
+    let initial = planner.signed_cells_in_box([0; 3], [63; 3]).unwrap();
+    for band in [[-0.42, 0.02], [-0.02, 0.42]] {
+        let (samples, interior) = planner.signed_band_in_box([0; 3], [63; 3], band).unwrap();
+        assert!(samples.len() > initial.0.len());
+        let mut pages = vec![0; domain.capacity() as usize];
+        for i in samples {
+            pages[i as usize] = 1;
+        }
+        for i in interior {
+            assert_eq!(pages[i as usize], 0);
+            pages[i as usize] = 2;
+        }
+        for (i, page) in pages.into_iter().enumerate() {
+            if page == 1 {
+                continue;
+            }
+            let bounds = domain.brick_aabb(i as u32);
+            for p in [bounds.min, bounds.max, bounds.center()] {
+                let d = scene.eval(p);
+                assert!(if page == 0 { d > band[1] } else { d < band[0] });
+            }
+        }
+        assert_eq!(
+            planner.signed_cells_in_box([0; 3], [63; 3]).unwrap(),
+            initial
+        );
+    }
+}
