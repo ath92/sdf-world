@@ -16,6 +16,7 @@ fn sculpt_requires_material(hit: Hit) -> bool {
 
 // Sum displacements from the same input point, matching sdf_core::Warp.
 fn sculpt_map(p: vec3<f32>) -> vec3<f32> {
+    if (sculpt_params.flags.w != 0u) { return p; }
     var displacement = vec3<f32>(0.0);
     for (var i = 0u; i < sculpt_params.flags.z; i++) {
         let region = sculpt_params.regions[i];
@@ -41,6 +42,11 @@ fn sculpt_material_point(hit: Hit) -> vec3<f32> {
 
 fn sculpt_sample(region: SculptRegion, index: u32, source: vec3<f32>) -> f32 {
     let extent = textureDimensions(sculpt_source);
+    if (sculpt_params.flags.w != 0u) {
+        let local = (source - region.grid.xyz) / region.scale.x;
+        let texel = clamp(local, vec3<f32>(0.5), region.disk.xyz - 0.5);
+        return textureSampleLevel(sculpt_source, sculpt_sampler, texel / vec3<f32>(extent), 0.0).r * region.scale.x;
+    }
     let tile = sculpt_tile(index, extent / SCULPT_VOLUME_SIDE);
     let uv = (source - region.grid.xyz) / (2.0 * region.grid.w) + 0.5;
     let texel = clamp(uv * f32(SCULPT_VOLUME_SIDE), vec3<f32>(0.5),
@@ -71,6 +77,13 @@ fn sculpt_distance(p: vec3<f32>) -> f32 {
 }
 
 fn sculpt_interval(region: SculptRegion, ro: vec3<f32>, rd: vec3<f32>, limit: f32) -> vec2<f32> {
+    if (sculpt_params.flags.w != 0u) {
+        let low = region.grid.xyz + 2.0 * region.scale.x;
+        let high = region.grid.xyz + (region.disk.xyz - 2.0) * region.scale.x;
+        let box = intersect_aabb(ro, rd, low, high);
+        let clipped = vec2<f32>(max(box.x, 0.0), min(box.y, limit));
+        return select(vec2<f32>(limit), clipped, clipped.y > clipped.x);
+    }
     let offset = ro - region.warp.xyz;
     let along = -dot(offset, rd);
     let radial = offset + rd * along;
@@ -123,29 +136,45 @@ fn trace_sculpt_sphere(ro: vec3<f32>, rd: vec3<f32>, lo: f32, hi: f32) -> Hit {
 // every gap; overlapping supports are sampled as a single deformation.
 fn trace_sculpt_preview(ro: vec3<f32>, rd: vec3<f32>, limit: f32, counters: ptr<function, vec4<u32>>) -> Hit {
     var intervals: array<vec2<f32>, 8>;
-    let count = sculpt_params.flags.z;
-    for (var i = 0u; i < count; i++) {
-        let interval = sculpt_interval(sculpt_params.regions[i], ro, rd, limit);
-        var j = i;
-        while (j > 0u) {
-            if (intervals[j - 1u].x <= interval.x) { break; }
-            intervals[j] = intervals[j - 1u];
-            j--;
+    var count = sculpt_params.flags.z;
+    let selection = sculpt_params.flags.w == 2u;
+    var moved = miss(0u);
+    var end = limit;
+    if (selection) {
+        // A hard union only needs the nearest hit. The world stays at its
+        // existing LOD everywhere except the selected part's old footprint.
+        moved = selection_field(0u, ro, rd, 0.0, limit);
+        if (moved.hit) { end = moved.t; }
+        count = 1u;
+        intervals[0] = original_interval(ro, rd, end);
+    } else {
+        for (var i = 0u; i < count; i++) {
+            let interval = sculpt_interval(sculpt_params.regions[i], ro, rd, limit);
+            var j = i;
+            while (j > 0u) {
+                if (intervals[j - 1u].x <= interval.x) { break; }
+                intervals[j] = intervals[j - 1u];
+                j--;
+            }
+            intervals[j] = interval;
         }
-        intervals[j] = interval;
     }
     var cursor = 0.0;
-    var steps = 0u;
+    var steps = moved.steps;
     var index = 0u;
-    while (index < count) {
-        let lo = intervals[index].x;
-        var hi = intervals[index].y;
-        index++;
-        if (hi <= lo) { break; }
-        while (index < count) {
-            if (intervals[index].x > hi) { break; }
-            hi = max(hi, intervals[index].y);
+    // Include the gap after the last interval in the same world trace.
+    while (cursor < end) {
+        var lo = end;
+        var hi = end;
+        if (index < count) {
+            lo = intervals[index].x;
+            hi = intervals[index].y;
             index++;
+            while (index < count) {
+                if (intervals[index].x > hi) { break; }
+                hi = max(hi, intervals[index].y);
+                index++;
+            }
         }
         if (lo > cursor) {
             var hit = trace_scene_range(ro, rd, cursor, lo, counters);
@@ -155,7 +184,13 @@ fn trace_sculpt_preview(ro: vec3<f32>, rd: vec3<f32>, limit: f32, counters: ptr<
                 return hit;
             }
         }
-        var hit = trace_sculpt_sphere(ro, rd, lo, hi);
+        if (hi <= lo) { break; }
+        var hit: Hit;
+        if (selection) {
+            hit = selection_field(1u, ro, rd, lo, hi);
+        } else {
+            hit = trace_sculpt_sphere(ro, rd, lo, hi);
+        }
         steps += hit.steps;
         if (hit.hit) {
             hit.steps = steps;
@@ -163,10 +198,6 @@ fn trace_sculpt_preview(ro: vec3<f32>, rd: vec3<f32>, limit: f32, counters: ptr<
         }
         cursor = hi;
     }
-    if (cursor < limit) {
-        var hit = trace_scene_range(ro, rd, cursor, limit, counters);
-        hit.steps += steps;
-        return hit;
-    }
-    return miss(steps);
+    moved.steps = steps;
+    return moved;
 }

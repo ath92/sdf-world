@@ -12,7 +12,8 @@ struct SculptRegion {
 };
 struct SculptVolumeParams {
     regions: array<SculptRegion, 8>,
-    // Explicit materials, ordinary hit-material sampling, region count.
+    // Explicit materials, ordinary hit-material sampling, region count, model drag.
+    // In a model drag grid.xyz is the tile minimum and disk.xyz is its cell count.
     flags: vec4<u32>,
 };
 const SCULPT_VOLUME_SIDE: u32 = 96u;
@@ -27,4 +28,13 @@ fn sculpt_disk_distance(region: SculptRegion, p: vec3<f32>) -> f32 {
 
 fn sculpt_tile(index: u32, tiles: vec3<u32>) -> vec3<u32> {
     return vec3<u32>(index % tiles.x, (index / tiles.x) % tiles.y, index / (tiles.x * tiles.y));
+}
+
+// Two 64³ indirection tables fit in 128 × 128 × 32 texels. Slots begin
+// immediately above the tables. The zero-initialized alpha means empty.
+fn selection_page(key: u32) -> vec3<u32> {
+    return vec3<u32>(key & 127u, (key >> 7u) & 127u, key >> 14u);
+}
+fn selection_base(slot: u32) -> vec3<u32> {
+    return 8u * vec3<u32>(slot & 15u, (slot >> 4u) & 15u, 4u + (slot >> 8u));
 }

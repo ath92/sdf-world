@@ -33,6 +33,7 @@ pub use clipmap::{
 };
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
+pub use sculpt_volume::selection::plan_selection;
 
 // WGSL storage arrays cannot be passed to ordinary functions in portable WebGPU.
 fn sampled_field_shader(source: &str, constant_buffers: &[&str]) -> String {

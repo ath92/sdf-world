@@ -1,8 +1,9 @@
 //! A per-gesture captured scene field, evaluated on the GPU and then sampled
 //! using the latest analytic inverse warp. No streaming atlas slots change.
 
+pub(crate) mod selection;
 use bytemuck::{Pod, Zeroable};
-use sdf_core::{Vec3, Warp, WarpKind, revision::RevisionRef};
+use sdf_core::{Aabb, Node, Vec3, Warp, WarpKind, revision::RevisionRef};
 
 pub(super) const SIDE: u32 = 96;
 pub(super) const TEXTURE_BYTES: u64 = 8 * (SIDE as u64).pow(3);
@@ -28,6 +29,22 @@ pub(super) struct Params {
 impl Params {
     pub fn new(source: &Capture, focus: Vec3, hit_material_sampling: bool) -> Self {
         let mut regions = [RegionParams::zeroed(); 8];
+        if let Some(grid) = &source.model_grid {
+            // A model drag samples the candidate field directly. Reuse the
+            // warmed capture atlas and shader, with a rectangular first tile.
+            regions[0].grid = (grid.min - focus).as_vec3().extend(0.).to_array();
+            regions[0].disk = grid.cells.as_vec3().extend(0.).to_array();
+            regions[0].scale = [grid.spacing as f32, grid.step, 0., 0.];
+            return Self {
+                regions,
+                flags: [
+                    u32::from(source.has_materials),
+                    u32::from(source.has_materials && hit_material_sampling),
+                    1,
+                    1,
+                ],
+            };
+        }
         let lobes: Vec<_> = source.warp.iter().flat_map(Warp::lobes).collect();
         for (index, bounds) in source.bounds.iter().enumerate() {
             let centre = bounds.centre - focus;
@@ -79,7 +96,97 @@ impl Params {
     }
 }
 
+/// An isotropic grid over the union of the old and new operand bounds.
+/// A texel halo covers the normal stencil plus trilinear filtering on both ends.
+pub(super) struct ModelGrid {
+    min: Vec3,
+    cells: Vec3,
+    spacing: f64,
+    step: f32,
+}
+
+impl ModelGrid {
+    pub fn new(bounds: Aabb, lipschitz: f64, pixel: f64, budget: u32) -> Option<Self> {
+        let span = bounds.size().max_element();
+        if !bounds.is_finite() || bounds.is_empty() || span <= 0.0 {
+            return None;
+        }
+        // Aim for one sample per 2.5 screen pixels. Spend the budget on
+        // actual dispatched workgroups, allowing longer grids on thin parts.
+        let target = ((span / (pixel * 2.5)).ceil() as u32).clamp(34, SIDE - 6);
+        let mut side = (target + 6).next_multiple_of(4).min(SIDE);
+        let (spacing, cells) = loop {
+            let spacing = span / f64::from(side - 6);
+            let cells = ((bounds.size() / spacing).ceil() + 6.0).min(Vec3::splat(f64::from(side)));
+            let work = (cells / 4.0).ceil() * 4.0;
+            if side <= 36 || work.x * work.y * work.z <= f64::from(budget) {
+                break (spacing, cells);
+            }
+            side -= 4;
+        };
+        Some(Self {
+            min: bounds.center() - cells * (0.5 * spacing),
+            cells,
+            spacing,
+            step: (0.55 / lipschitz.max(1.0)) as f32,
+        })
+    }
+
+    pub fn side(&self) -> u32 {
+        self.cells.max_element() as u32
+    }
+
+    /// Sub-voxel perforations otherwise flicker in and out of the sampled
+    /// field as the drag grid moves. Suppress only unresolved repeated cuts
+    /// in this temporary copy. The published revision retains every cutter.
+    pub fn filter_detail(&self, node: &mut Node) {
+        fn fine_array(node: &Node, h: f64) -> bool {
+            match node {
+                Node::Transform { child, .. } => fine_array(child, h),
+                Node::Union(children) => children.iter().all(|n| fine_array(n, h)),
+                Node::Repeat { cell, count, .. } => {
+                    (0..3).any(|i| count[i] > 1 && cell[i] < 2.0 * h)
+                }
+                _ => false,
+            }
+        }
+        match node {
+            Node::Transform { child, .. } | Node::Deform { child, .. } => self.filter_detail(child),
+            Node::Union(nodes) | Node::Intersection(nodes) => {
+                for n in nodes {
+                    self.filter_detail(n);
+                }
+            }
+            Node::Difference { a, b } if fine_array(b, self.spacing) => {
+                *node = *std::mem::replace(a, Box::new(Node::sphere(1.0)));
+                self.filter_detail(node);
+            }
+            Node::Difference { a, b }
+            | Node::SmoothUnion { a, b, .. }
+            | Node::SmoothDifference { a, b, .. }
+            | Node::SmoothIntersection { a, b, .. } => {
+                self.filter_detail(a);
+                self.filter_detail(b);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn domain(&self) -> Aabb {
+        Aabb::new(self.min, self.min + self.cells * self.spacing)
+    }
+
+    fn extent(&self) -> wgpu::Extent3d {
+        wgpu::Extent3d {
+            width: self.cells.x as u32,
+            height: self.cells.y as u32,
+            depth_or_array_layers: self.cells.z as u32,
+        }
+    }
+}
+
 pub(super) struct Capture {
+    pub model_grid: Option<ModelGrid>,
     pub revision: RevisionRef,
     /// The one authored revision allowed to display this frozen source
     /// through its final warp while the clipmap refills.
@@ -159,6 +266,7 @@ pub(super) struct SculptVolume {
     view: wgpu::TextureView,
     bake_layout: wgpu::BindGroupLayout,
     bake_pipeline: wgpu::ComputePipeline,
+    selection_pipeline: wgpu::ComputePipeline,
     texture: wgpu::Texture,
     sampler: wgpu::Sampler,
     capacity: u32,
@@ -222,6 +330,14 @@ impl SculptVolume {
             compilation_options: Default::default(),
             cache: None,
         });
+        let selection_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("selected-part-bake"),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some("bake_selection"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         Self {
             trace_layout,
             bindings,
@@ -229,6 +345,7 @@ impl SculptVolume {
             view,
             bake_layout,
             bake_pipeline,
+            selection_pipeline,
             trace_pipeline: Default::default(),
             presentation_pipeline: Default::default(),
             capture: None,
@@ -298,7 +415,10 @@ impl SculptVolume {
             });
             pass.set_pipeline(&self.bake_pipeline);
             pass.set_bind_group(0, &bindings, &[]);
-            let extent = source_extent(source.bounds.len() as u32);
+            let extent = source.model_grid.as_ref().map_or_else(
+                || source_extent(source.bounds.len() as u32),
+                ModelGrid::extent,
+            );
             pass.dispatch_workgroups(
                 extent.width.div_ceil(4),
                 extent.height.div_ceil(4),
@@ -372,6 +492,33 @@ pub(super) fn bake_shader_source() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_grid_obeys_screen_size_and_dispatch_budget() {
+        let b = Aabb::from_center_half(Vec3::ZERO, Vec3::ONE);
+        let far = ModelGrid::new(b, 1., 0.1, 120_000).unwrap();
+        let near = ModelGrid::new(b, 1., 0.005, 120_000).unwrap();
+        let busy = ModelGrid::new(b, 1., 0.005, 48_000).unwrap();
+        assert!(near.spacing < far.spacing && near.spacing < busy.spacing);
+        for (grid, budget) in [(near, 120_000), (busy, 48_000)] {
+            let size = grid.extent();
+            let work = [size.width, size.height, size.depth_or_array_layers]
+                .map(|n| n.next_multiple_of(4));
+            assert!(work.iter().product::<u32>() <= budget);
+            assert!(work.iter().all(|n| *n <= SIDE));
+        }
+    }
+
+    #[test]
+    fn model_grid_keeps_a_halo_and_limits_work_on_thin_parts() {
+        let bounds = Aabb::new(Vec3::new(-10.0, 0.0, 1.0), Vec3::new(13.0, 1.0, 1.25));
+        let grid = ModelGrid::new(bounds, 1.0, 0.2, 100_000).unwrap();
+        assert_eq!(grid.cells, Vec3::new(52.0, 8.0, 7.0));
+        let padded = bounds.expand(3.0 * grid.spacing);
+        assert!(grid.domain().min.cmple(padded.min).all());
+        assert!(grid.domain().max.cmpge(padded.max).all());
+        assert!(ModelGrid::new(Aabb::empty(), 1.0, 0.2, 100_000).is_none());
+    }
 
     #[test]
     fn full_pull_fits_a_tilted_drag_disk_but_off_plane_motion_does_not() {
