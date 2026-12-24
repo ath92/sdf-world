@@ -317,7 +317,7 @@ impl App {
             {
                 let previous = self.session.replace(staged).unwrap();
                 let selection = selection.filter(|_| cached).map(|(id, scale)| {
-                    renderer.begin_selection_handoff(revision.clone());
+                    renderer.begin_selection_handoff(revision.clone(), scale == 1.);
                     PendingSelection {
                         id: id.to_owned(),
                         queued_scale: scale,
@@ -605,7 +605,15 @@ impl Workspace {
                 "selection-plan",
                 started,
                 perf.now(),
-                &[("bytes", (data.len() * 4) as f64)],
+                &[
+                    ("bytes", (data.len() * 4) as f64),
+                    ("accepted", f64::from(accepted)),
+                    (
+                        "spacing",
+                        data.get(7).map_or(0., |v| f32::from_bits(*v) as f64),
+                    ),
+                    ("interiorPages", data.get(29).copied().unwrap_or(0) as f64),
+                ],
             );
         }
         accepted

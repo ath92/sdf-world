@@ -31,30 +31,48 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 // One independent pruned tape per occupied brick. Each slot contains eight
 // samples per axis, with the last sample shared by its next neighbor.
 @compute @workgroup_size(4,4,4)
-fn bake_selection(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let index = sculpt_params.flags.x + gid.x / 8u;
-    let record = 20u + index * 6u;
-    let slot = hit_materials[3] + index;
-    let key = hit_materials[record];
-    let region = sculpt_params.regions[key >> 18u];
-    let cell = vec3<u32>(key & 63u, (key >> 6u) & 63u, (key >> 12u) & 63u);
+fn bake_selection(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+    // All interior pages are disjoint from sampled slots. Fill the sparse
+    // list once, using the lanes of the first batch without allocating bricks.
+    if (sculpt_params.flags.x == 0u) {
+        let start = 30u + hit_materials[0] * 6u;
+        let lane = gid.x * 64u + gid.y * 8u + gid.z;
+        for (var i = lane; i < hit_materials[29]; i += groups.x * 256u) {
+            let page = selection_page(hit_materials[start + i]);
+            textureStore(sculpt_output, vec3<i32>(page), vec4<f32>(0.0,0.0,0.0,-1.0));
+        }
+    }
+    // One writer per texel. Each channel has its own brick, tape and
+    // indirection entry, so hardware filtering still interpolates in 3D.
+    let first_index = sculpt_params.flags.x + 4u * (gid.x / 8u);
+    let slot = (hit_materials[3] + 3u) / 4u + first_index / 4u;
+    let base = selection_base(slot, sculpt_params.flags.y);
     let sample = vec3<u32>(gid.x % 8u, gid.y, gid.z);
-    let base = selection_base(slot);
-    if (all(sample == vec3<u32>(0u))) {
-        textureStore(sculpt_output, vec3<i32>(selection_page(key)), vec4<f32>(vec3<f32>(base), 1.0));
+    var distances = vec4<f32>(0.0);
+    for (var channel = 0u; channel < 4u; channel++) {
+        let index = first_index + channel;
+        if (index >= hit_materials[0]) { break; }
+        let record = 30u + index * 6u;
+        let key = hit_materials[record];
+        let region = sculpt_params.regions[key >> 18u];
+        let cell = vec3<u32>(key & 63u, (key >> 6u) & 63u, (key >> 12u) & 63u);
+        if (all(sample == vec3<u32>(0u))) {
+            textureStore(sculpt_output, vec3<i32>(selection_page(key)), vec4<f32>(vec3<f32>(base), f32(channel+1u)));
+        }
+        let h = region.grid.w;
+        let point = region.grid.xyz + vec3<f32>(cell * 7u + sample) * h;
+        let first = hit_materials[record + 1u];
+        let count = hit_materials[record + 2u];
+        let constants = hit_materials[record + 3u];
+        let output = hit_materials[record + 4u];
+        asset_sample_spacing = h;
+        var d: f32;
+        if (hit_materials[record + 5u] <= 16u) {
+            d = eval_tape_range_small(point, first, count, constants, output);
+        } else {
+            d = eval_tape_range(point, first, count, constants, output);
+        }
+        distances[channel] = clamp(d / h, -96.0, 96.0);
     }
-    let h = region.grid.w;
-    let point = region.grid.xyz + vec3<f32>(cell * 7u + sample) * h;
-    let first = hit_materials[record + 1u];
-    let count = hit_materials[record + 2u];
-    let constants = hit_materials[record + 3u];
-    let output = hit_materials[record + 4u];
-    asset_sample_spacing = h;
-    var d: f32;
-    if (hit_materials[record + 5u] <= 16u) {
-        d = eval_tape_range_small(point, first, count, constants, output);
-    } else {
-        d = eval_tape_range(point, first, count, constants, output);
-    }
-    textureStore(sculpt_output, vec3<i32>(base + sample), vec4<f32>(clamp(d / h, -96.0, 96.0), 0.0, 0.0, 0.0));
+    textureStore(sculpt_output, vec3<i32>(base + sample), distances);
 }

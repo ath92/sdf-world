@@ -62,14 +62,22 @@ export async function shapeStudioSmoke({ send, waitFor, width, height, out, args
     assert.match(await evaluate('document.querySelector("#agent-target").textContent'), /Dial/);
     if (!args.has('touch') && await evaluate('!!window.__sdfPerf')) {
       if (!await evaluate('document.querySelector("#part-tree").hidden')) await click('#part-path');
-      for (const [part, cancel] of [['perforated_grille', true], ['gain_control', false], ['dial', true], ['dial', false]]) {
+      for (const [part, cancel] of [
+        ['perforated_grille', true], ['front_and_back_even', true], ['metal_screen_trim', true],
+        ['wrap_left_0_even', true], ['thumb_dish', false], ['gain_control', false],
+        ['dial', true], ['dial', false],
+      ]) {
+        await click('#part-path');
         const selectedAt = await evaluate('performance.now()');
         await click(`[data-part="${part}"]`);
+        await click('#part-path');
         const knob = part === 'gain_control';
+        const repeatable = knob || part === 'thumb_dish';
+        const adaptive = part === 'wrap_left_0_even'; // Mirrored cutter
         const handle = `[data-handle="${knob ? 1 : 0}"] circle:last-child`;
         // Start the grille drag immediately and hold still while it warms.
         // The knob should already be prepared when we move it up to the grille.
-        if (knob) await wait(`__sdfPerf.snapshot().some(s => s.kind === 'selection-bake' && s.ready && s.start >= ${selectedAt})`);
+        if (repeatable) await wait(`__sdfPerf.snapshot().some(s => s.kind === 'selection-bake' && s.ready && s.start >= ${selectedAt})`);
         const [x,y] = await evaluate(`(() => {
           const r = document.querySelector('${handle}').getBoundingClientRect();
           return [r.x + r.width/2, r.y + r.height/2];
@@ -81,15 +89,15 @@ export async function shapeStudioSmoke({ send, waitFor, width, height, out, args
         const start = await evaluate('performance.now()');
         await pointer('mousePressed', false);
         await pointer('mouseMoved', true);
-        const sample = `__sdfPerf.snapshot().find(s => s.kind === 'model-preview' && s.start >= ${start} && s.cached === ${Number(part !== 'dial')})`;
+        const sample = `__sdfPerf.snapshot().find(s => s.kind === 'model-preview' && s.start >= ${start} && s.cached === ${Number(!adaptive)})`;
         await wait(`!!${sample}`);
         const { gridSide, budget } = await evaluate(sample);
-        if (part === 'dial') {
+        if (adaptive) {
           assert(gridSide >= 36 && gridSide <= 96 && budget > 0);
         } else {
           assert.equal(gridSide, 0);
-          if (knob) assert(!await evaluate(`__sdfPerf.snapshot().some(s => s.kind === 'selection-bake' && s.start >= ${start})`));
-          await capture(knob ? '-live-knob' : '-live-grille');
+          if (repeatable) assert(!await evaluate(`__sdfPerf.snapshot().some(s => s.kind === 'selection-bake' && s.start >= ${start})`));
+          await capture(knob ? '-live-knob' : part === 'perforated_grille' ? '-live-grille' : '-live-' + part);
         }
         assert.deepEqual(await evaluate('sdfShapes.current()'), source);
         if (cancel) await send('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape', code:'Escape'});
@@ -97,7 +105,7 @@ export async function shapeStudioSmoke({ send, waitFor, width, height, out, args
         if (!cancel) {
           await wait('window.__sdfStrokes === 1');
           assert.notDeepEqual(await evaluate('sdfShapes.current()'), source);
-          if (knob) {
+          if (repeatable) {
             const released = await evaluate('sdfShapes.current()');
             // Repeat before the world catches up and after the cache swap.
             // Require the very first pointer sample to use the local bricks.
@@ -121,13 +129,18 @@ export async function shapeStudioSmoke({ send, waitFor, width, height, out, args
             };
             await repeat();
             await wait(`__sdfPerf.snapshot().some(s => s.kind === 'stream' && s.publishedEdit && s.start >= ${start})`);
-            assert(await evaluate(`__sdfPerf.snapshot().some(s => s.kind === 'selection-handoff' && s.accepted && s.reused > 0 && s.start >= ${start})`));
+            if (knob) {
+              assert(await evaluate(`__sdfPerf.snapshot().some(s => s.kind === 'selection-handoff' && s.accepted && s.reused > 0 && s.start >= ${start})`));
+            } else {
+              // Rigid cutter moves can keep all three fields, even after publication.
+              assert(!await evaluate(`__sdfPerf.snapshot().some(s => s.kind === 'selection-bake' && s.start >= ${start})`));
+            }
             await repeat();
           }
           const undo = await evaluate('performance.now()');
           await click('#sculpt-undo');
           await wait('window.__sdfStrokes === 0');
-          if (knob) await wait(`__sdfPerf.snapshot().some(s => s.kind === 'stream' && s.publishedEdit && s.start >= ${undo})`);
+          if (repeatable) await wait(`__sdfPerf.snapshot().some(s => s.kind === 'stream' && s.publishedEdit && s.start >= ${undo})`);
         }
         assert.deepEqual(await evaluate('sdfShapes.current()'), source);
       }

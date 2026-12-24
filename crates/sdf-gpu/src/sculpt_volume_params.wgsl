@@ -14,6 +14,7 @@ struct SculptVolumeParams {
     regions: array<SculptRegion, 8>,
     // Explicit materials, ordinary hit-material sampling, region count, model drag.
     // In a model drag grid.xyz is the tile minimum and disk.xyz is its cell count.
+    // For selection tracing flags.w = 2 and flags.z is the Boolean mode.
     flags: vec4<u32>,
 };
 const SCULPT_VOLUME_SIDE: u32 = 96u;
@@ -30,11 +31,11 @@ fn sculpt_tile(index: u32, tiles: vec3<u32>) -> vec3<u32> {
     return vec3<u32>(index % tiles.x, (index / tiles.x) % tiles.y, index / (tiles.x * tiles.y));
 }
 
-// Two 64³ indirection tables fit in 128 × 128 × 32 texels. Slots begin
-// immediately above the tables. The zero-initialized alpha means empty.
+// Each 64³ page table uses 16 slices. Alpha 0 means exterior, -1 means
+// interior, 1..4 select the RGBA channel of a sampled brick. Unfinished atlases stay unbound.
 fn selection_page(key: u32) -> vec3<u32> {
     return vec3<u32>(key & 127u, (key >> 7u) & 127u, key >> 14u);
 }
-fn selection_base(slot: u32) -> vec3<u32> {
-    return 8u * vec3<u32>(slot & 15u, (slot >> 4u) & 15u, 4u + (slot >> 8u));
+fn selection_base(slot: u32, pages: u32) -> vec3<u32> {
+    return 8u * vec3<u32>(slot & 15u, (slot >> 4u) & 15u, pages / 8u + (slot >> 8u));
 }

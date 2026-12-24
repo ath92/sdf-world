@@ -141,8 +141,8 @@ fn trace_sculpt_preview(ro: vec3<f32>, rd: vec3<f32>, limit: f32, counters: ptr<
     var moved = miss(0u);
     var end = limit;
     if (selection) {
-        // A hard union only needs the nearest hit. The world stays at its
-        // existing LOD everywhere except the selected part's old footprint.
+        // The moving term includes any mask. Union its nearest hit with
+        // the stationary remainder, using the world outside the patch.
         moved = selection_field(0u, ro, rd, 0.0, limit);
         if (moved.hit) { end = moved.t; }
         count = 1u;

@@ -798,6 +798,7 @@ impl ClassifyMode {
 // revision and its selection atlas are being prepared independently.
 struct SelectionHandoff {
     target: RevisionRef,
+    reuse_all: bool,
     next: Option<Selection>,
     waiting_since: Option<Instant>,
 }
@@ -2441,10 +2442,15 @@ impl ClipmapRenderer {
         }
     }
 
-    pub fn begin_selection_handoff(&mut self, target: RevisionRef) {
+    pub fn begin_selection_handoff(&mut self, target: RevisionRef, rigid: bool) {
         self.cancel_selection_handoff();
         self.selection_handoff = Some(SelectionHandoff {
             target,
+            reuse_all: rigid
+                && self
+                    .selection
+                    .as_ref()
+                    .is_some_and(Selection::fixed_footprint),
             next: None,
             waiting_since: None,
         });
@@ -2453,7 +2459,7 @@ impl ClipmapRenderer {
     pub fn selection_handoff_request(&self, id: &str) -> Option<(u64, u32)> {
         let handoff = self.selection_handoff.as_ref()?;
         let cache = self.selection.as_ref()?;
-        (handoff.next.is_none() && self.selection_ready(id))
+        (!handoff.reuse_all && handoff.next.is_none() && self.selection_ready(id))
             .then_some((handoff.target.number, cache.local_count))
     }
 
@@ -2488,6 +2494,7 @@ impl ClipmapRenderer {
             .as_ref()
             .and_then(ClipmapStream::pending_revision);
         if !pending.is_some_and(|r| Arc::ptr_eq(r, &handoff.target))
+            || handoff.reuse_all
             || handoff.next.as_ref().is_some_and(Selection::ready)
         {
             return true;
@@ -5213,7 +5220,16 @@ impl ClipmapRenderer {
             .map_err(|error| format!("clipmap publish: {error}"))?;
         let core_ms = core_started.elapsed().as_secs_f64() * 1000.0;
         if published.edited {
-            let next = self.selection_handoff.take().and_then(|h| h.next);
+            let next = self.selection_handoff.take().and_then(|h| {
+                if !h.reuse_all {
+                    return h.next;
+                }
+                let mut cache = self.selection.take()?;
+                cache.revision = h.target;
+                cache.pose = None;
+                cache.refill_pose = None;
+                Some(cache)
+            });
             self.discard_selection();
             if let Some(cache) = next {
                 if cache.ready()
