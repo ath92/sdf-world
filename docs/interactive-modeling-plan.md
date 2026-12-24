@@ -1,6 +1,6 @@
 # Interactive SDF modeling roadmap
 
-**Ready to test — 3D, live Add and Subtract.** Brush responsiveness comes before part-local sculpting (3C). Work through the steps below, report when each is ready to test and continue without waiting for user validation. Keep earlier feedback and automated evidence separate.
+**Current checkpoint — 4D, progressively bake deformed local surfaces.** In the [elephant editor](http://127.0.0.1:8120/?model=elephant&mode=sculpt), select **Head**, alternate large Grabs across the forehead, then add a small ridge. Check the brows, eye rims, trunk folds and the mark after release. Move Head before refill, then undo and redo. Report testable builds and continue without waiting for validation.
 
 The goal is to move, reshape and sculpt named parts without losing fine detail or the ability to edit their parameters. The browser editor is the reference experience. A hand drag, a reviewed agent proposal and a future image-fitting tool should all target the same model and edit history.
 
@@ -18,9 +18,12 @@ Start here when returning to this work. Keep one current checkpoint, record evid
 | 3B | Preserve world Grab deformations in previews | Grab a cheek, then move the head and a distant leg | Spatial evaluation implemented |
 | 3B, publication | Keep the released pose visible while the world refills | Move Head twice after Grab, switch to Foreleg and orbit | Validated |
 | 3B, long histories | Replace the fixed dab cutoff with bounded compilation and spatial work limits | Move Head after more than 128 Add/Subtract dabs, with and without Grab | Implemented, feedback welcome |
-| 3D | Live Add and Subtract previews | Draw long strokes, release, immediately continue and undo | Implemented, ready to test |
-| 3C | Part-local sculpt layers and an explicit World target | Sculpt the trunk and move, mirror and scale it | Next |
-| 4 | Spatial pruning and bounded resolution | Repeat those drags on a dense model and inspect contact seams | Planned |
+| 3D | Live Add and Subtract previews | Draw long strokes, release, immediately continue and undo | Validated |
+| 3C | Part-local sculpt layers and an explicit World target | Sculpt either ear, Grab the head and transform the group | Implemented, ready to test |
+| 4A | Spatially adaptive ray steps | Alternate Head pulls, inspect the eyes and trunk | Implemented |
+| 4B | Cached part-local deformation fields | Repeat pulls, add a ridge between two pulls, then undo | Implemented with error checks |
+| 4C | Persistent part-local brickmaps | Keep drawing and move Head before refill | Implemented for eligible solids |
+| 4D | Progressively bake deformed part surfaces | Try 5, 10 and 20 alternating pulls followed by Add and a move | Implemented for eligible part layers |
 | 5 | Persistent selection cache | Alternate between grille and knob, undo, then reselect | Planned |
 | 6 | Live parameter edits with analytic and cached operands | Change hole diameter, pitch and bevel while inspecting the grille | Planned |
 | 7 | Reproject detail after structural changes | Change trunk proportions and review any displaced detail | Planned |
@@ -74,6 +77,29 @@ Moved forward from step 7 after the user reported sluggish brushes and a scene-w
 ### 4. Local cost and fidelity
 
 Use interval bounds to discard operations that provably cannot affect a region during the drag. Invalidate those proofs when a pose leaves their validity region. Reuse pruned tapes, keep high resolution near potential zero crossings and test coarser outer bands against an error tolerance. Benchmark edits early and late in a long blend chain. Track skipped instructions, preparation latency and peak memory. Retain the simple hard paths when they suffice.
+
+Run 4A through 4D in order. Announce each testable build and continue without waiting for validation. Use the same fresh 1280 × 720 Chrome WebGPU elephant for comparisons. Repeat the alternating pulls at 5, 10 and 20 gestures, add a dab while work is pending and measure frame gaps, preview path, publication and fine refill separately. Compare the brows, nostrils, folds and contact seams with the settled surface. Retain the sampled fallback for unsupported cases and report its use.
+
+- **4A · Spatially adaptive ray steps.** Bound the change in distance within each spatial program cell. Use the inverse image of the cell at each nested Grab or Pinch, including reflected copies. Restrict a faster step to the region where the bound is valid. Compare against direct evaluation at cell boundaries and monitor GPU frame gaps.
+- **4B · Cached deformation fields.** Combine consecutive inverse maps in part space. Preserve brush order across intervening Add and Subtract operations. Use a measured interpolation tolerance, keep newer gestures live, and retain the authored records for picking, save, undo and exact world baking. Bound memory and time spent generating the cache. Fall back when the tolerance cannot be met.
+- **4C · Persistent part-local brickmaps.** Cache high-resolution geometry independently of placement. Reuse unchanged local bricks for transforms and edits, retain coverage during replacement and apply the remaining brush operations and neighboring Booleans in order. Check identity, memory limits, mirrored copies, immediate redraw, cancellation and undo. Measure the effect on brush response separately from any change in world bake time.
+
+#### Checkpoint 4 implementation
+
+The world and part programs now carry a step bound per cell. A ray can use a longer step only until it reaches the boundary of the region that justified the bound. The original global bound remains available there. Reflected Grabs, Pinch and nested maps are included.
+
+The deformation worker samples the original inverse maps in reverse order. A dab separates runs. A completed prefix can serve a newer stroke while the worker builds its replacement. The worker tests half-precision displacement samples at off-grid points and through the brush lobes. It retries at a finer spacing when the measured error exceeds the smaller of 0.65 fine voxels and 0.012 scene units. This is a sampled error check. The document, undo stack, picking and world bake keep the original gestures.
+
+A second worker plans a signed brickmap of the part before its own brush layer and placement. The renderer bakes at most 512 bricks per eligible frame. An older capture keeps its bindings during replacement. The preview matches the compiled subtree, evaluates the remaining brush operations in order and includes neighboring Booleans. A moved or reflected copy can reuse local samples. Editing a child changes the subtree and invalidates the match. The cache holds one ready part and one replacement. Multi-part eviction and reuse across a renderer rebuild remain in step 5.
+
+The preview falls back to the progressive grid when a displacement run is too distorted, a blend requires a wider band than available, or the compiled program exceeds a work limit. A rejected cache never changes the authored geometry. The part cache reduces interactive evaluation work. World publication and fine refill still run separately.
+
+#### 4D. Progressive deformed surfaces
+
+1. Build a disposable part-space field from the immutable base atlas and a matching prefix of the authored brush layer. Crop to the bounding box of the edit supports plus a transition halo, on the same lattice as the base. Re-evaluate the original maps each generation to avoid accumulating interpolation error. Keep later gestures live.
+2. Bound the work per idle frame, coalesce requests and retain the previous complete generation until the replacement finishes. Check actual geometry and edit order before using any generation. A different child, undo, or a switch of target must never show stale samples. Keep each active capture bound to its own textures.
+3. Compute local slope bounds for the baked field. Keep the signed values needed by neighboring blends. Validate depth, normals, silhouettes, seams, motion and cancellation against the authored field. Keep the full evaluator and progressive grid available if a request falls outside the supported range.
+4. Repeat the same Chrome WebGPU replays as checkpoint 4C. Report the actual baked prefix used per gesture, warm-up, memory, frame gaps, the immediate follow-up dab and any residual soft previews. Keep world publication, saving, picking and undo on the original records.
 
 ## Beyond transforms
 
@@ -285,3 +311,86 @@ Use stable parameter IDs, units, bounds and transactional patches across manual 
   **Regression checks.** All 42 Head drag samples after 230 dabs stayed cached, as did all 30 after a cheek Grab. Pose updates measured 16.0/s and 11.5/s respectively. These heavy model transforms remain slower than brush input. Desktop and touch-emulation tests exercised XYZ symmetry and Grab on Clay Sphere. A separate 12-Grab run with a copper dab passed undo, redo, cut and input-race checks, with Grab submissions at 13.0–16.9 ms. Elephant and microphone editor smoke tests covered save, import and reload. The selected Rust suites passed 235 tests with one optional GPU test ignored.
 
   **Ready to try.** In the [elephant editor](http://127.0.0.1:8120/?model=elephant&mode=sculpt), draw across the forehead, cut back through the ridge and draw again immediately. Toggle symmetry and repeat on the cheek, then undo once. Switch to Model and move Head. Brush edits remain in world space. Checkpoint 3C introduces an explicit target for attaching them to a part.
+
+- **3C · Part-local sculpting, 2026-12-24.** The user accepted 3D and requested part layers. This checkpoint is ready for hands-on testing. The [editor guide](model-editor.md#where-strokes-live) describes the target menu and the **Sculpt this part** shortcut.
+
+  **Ownership.** Each stable part ID owns a sequence of local brush records. Apply them after folding the group's children or constructing its grid, then apply the part pose, linked copies and sibling Booleans. A brush on a mirrored instance is converted through that instance's inverse transform and stored once. The picker follows the contributing branch of the ordered field, including smooth transitions, cutter walls, parent deformations and the World layer. Uniform scaling changes the layer's dimensions and displacement vectors along with the part. World remains the default on open.
+
+  **Preview and publication.** The held preview samples the recomposed field in the stroke region. A new gesture can pick the last accepted part revision while its predecessor is still publishing. The accumulated preview spans all pending copies. On release the existing grid can use its full capacity. Local deformation maps are analytic instructions in the part tape. World deformations retain their existing shared field representation. Old documents omit the optional local layer.
+
+  **Checks.** In Chrome WebGPU at 1280 × 720, the [part smoke test](model-editor.md#regression-check) rejects a forehead stroke targeting Ear, adds from one side, cuts from the other, applies a Head Grab and exercises Move, undo, redo, Rotate and uniform Scale. It checks the scaled Grab vector, dab radius and blend width inside the group. It then switches to World and checks import and reload of a mixed project. Native tests compare mirrored instance sampling, tape and recursive evaluation, and regional clipmap updates against a fresh plan. A 390 × 844 touch test caught the chat field covering the bottom row of the picker. After adjusting the layout, taps reached Head, produced a local dab and returned from Model using **Sculpt this part**. The desktop and touch-layout elephant, desktop microphone and XYZ brush symmetry checks passed. The selected Rust suites passed 241 tests with one optional GPU timing test skipped.
+
+  **Input and visual checks.** A rapid switch to Model could route a queued part brush to World. A renderer replacement after scaling could drop the next World stroke. The input queue now preserves both sequences. In the first Move capture after a local Grab, the reduced grid hid eyes and trunk details. The higher resolution release recovered the eyes and trunk, with finer marks still softer than the settled surface. The timing spans measure CPU preparation only. End-to-end performance relative to World remains unmeasured.
+
+  **3C follow-up · Repeated Grab and the next dab.** In Chrome WebGPU on the 1280 × 720 elephant, I alternated 60 px horizontal pulls with a 10 px vertical offset at maximum brush size. Each sweep sent 42 unpressed moves across the forehead. After six Head Grabs, p95 CPU time for uncached `cursor-pick` fell from 51.5 ms to 0.3 ms. At ten Grabs it was 0.4 ms. These timings exclude presentation and baking. The picker now bounds travel through each nested inverse map along the ray. Repeated Grabs no longer expand the part's bounds beyond their combined reach or keep a separate point register triple live for every warp.
+
+  The first World dab can sample the latest accepted deformation while earlier Grabs are still publishing. The preview tracks the intervening revisions by identity and keeps the previous visible warp covered through refinement. In the rapid three-Grab test, the first two dabs previously waited behind the bake. With the fix, four successive dabs remained visible from release through refill. On Head, unchanged preview frames reuse the last trace. The progressive threshold counts the full planning job, including overlap with existing fine holes, so the next edit does not force the previous refill to finish synchronously. Large local edits can still take seconds to publish.
+
+  **3C follow-up · Background bake pacing.** On the elephant, a stationary local release could spend 186 ms checking occupied bricks outside the dirty boxes before the normal planning budget started. The browser now gives that scan 4 ms per turn and retains the published grid until the scan completes. The scan owns no atlas slots. Separately, a full release grid could block presentation while the GPU sampled up to 96³ points. A bounded first pass stays visible as four Z planes per available frame fill a reusable 6.75 MiB staging texture. The editor switches the grid and spacing together. New input can cancel a partial result. The preview can look soft for up to 24 GPU submissions, longer during navigation.
+
+  **Measurements.** In Chrome WebGPU at 1280 × 720, five alternating maximum-size Head Grabs with cursor sweeps, a dab and 15 seconds of background work produced the following results. Each row is a single replay. Frame gaps measure browser animation callbacks, and stream steps measure CPU time. Startup is excluded.
+
+  | Configuration | Longest stream step | Longest frame gap | Gaps over 50 ms | p95 frame gap |
+  | --- | ---: | ---: | ---: | ---: |
+  | Before | 194.5 ms | 205 ms | 10 | 19.8 ms |
+  | CPU scan sliced | 14.1 ms | 124 ms | 5 | 22.9 ms |
+  | CPU and GPU work sliced | 15.1 ms | 31.3 ms | 0 | 23.1 ms |
+
+  A [repeatable run through final refill](model-editor.md#regression-check) recorded 1,273 frames, a 29.8 ms maximum gap and no gap over 50 ms. The improvement is concentrated in the worst stalls. The p95 increased in this replay. A CPU regression compares the exact scheduled brick list against the synchronous path and checks cancellation before allocation. A Metal regression checks that partial results stay hidden and compares every finished depth pixel with the single-dispatch result after interrupting a preview.
+
+  **3C follow-up · Keeping part detail visible.** A World dab combines signed spheres with a captured surface. The original part preview sampled the entire affected region into one grid because the brush belongs inside the Boolean expression. During a pending Head Grab that grid spanned much of the elephant. Its 44–52 samples along the longest side hid the brows, nostrils and trunk folds. A local inverse map also prevented the selection worker from preparing a detailed transform.
+
+  The renderer now evaluates the recomposed part directly on rays inside the patch, including local Grab and Pinch maps in rotated and mirrored frames. The selection worker carries the same maps through subsequent transforms. The browser reuses a stationary image while replacement bricks are hidden. The planner maps each candidate brick back through placed deformations and bounds the continuous shape inside with one distance sample. Discontinuous shapes keep the interval evaluator.
+
+  The [Head detail regression](model-editor.md#regression-check) uses an isolated 1280 × 720 Chrome WebGPU session and a fresh elephant. One large Head Grab is followed by a forehead dab and a 32 px Move. The test captures the held brush, drag, release, coarse publication and settled image. It then moves Head again and adds a dab while that move is still pending. Hit testing follows the latest accepted shape. The display covers both edits while the second bake needs only the new dab.
+
+  **Results.** From Move release, the first publication took 3.92 s in the baseline and 2.38 s on the final build. Full refill took 9.68 s and 8.00 s respectively. Earlier development runs varied from 1.76–2.05 s and 6.26–6.68 s. These single replays include screenshot overhead. All 15 submitted drag poses in the final run used the prepared program. The brows, nostrils and trunk folds stayed visible through coarse publication, and the immediate follow-up dab persisted after refill.
+
+  The five-Grab pacing test exposed a tradeoff. Directly tracing a large area with several overlapping pulls produced a 213 ms frame gap. The temporary evaluator now considers deformation stretch, footprint size and expression complexity. The final replay used direct evaluation on the first pull and the progressive grid on the next four pulls and immediate dab. Across 1,051 frames the longest gap was 33.1 ms, with none above 50 ms. Native tests compare nested local and World edits with fully recomposed geometry, check the mapped brick bounds and verify that small dabs and prepared transforms remain eligible when a large patch exceeds budget.
+
+  **Entering checkpoint 4.** A series of large Grabs could exceed the [part preview budgets](model-editor.md#part-brushes-and-local-deformations) and soften the sampled fallback. Local Add uses inherited material. The model's 256 KiB source budget, scene depth and expanded-copy limits apply. Reprojection after changing shape parameters remains a separate task.
+
+### Checkpoint 4 results
+
+Fresh elephant, 1280 × 720, headless Chrome WebGPU. The [replay](model-editor.md#regression-check) alternates 80 px Head Grabs, sweeps the cursor after each release, adds one 32 px dab and waits for the world to settle. Each row is a single run. Detailed samples include direct evaluation and ordered programs with a cached operand. Each denominator includes the follow-up dab. Frame gaps include background baking.
+
+| Run | Detailed samples | Follow-up dab | Frames | Gaps over 50 ms | Largest gap |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 3C baseline, 5 pulls | 1 / 6 | Temporary grid | 1,051 | 0 | 33.1 ms |
+| 4A–4C, 5 pulls | 5 / 6 | Local brickmap | 1,042 | 0 | 44.3 ms |
+| 4A–4C, 10 pulls | 4 / 11 | Temporary grid | 1,725 | 4 | 64.5 ms |
+| 4A–4C, 20 pulls | 4 / 21 | Temporary grid | 2,870 | 2 | 61.3 ms |
+
+The first pull used direct geometry. The second needed a grid while the reusable atlas was baking. The head atlas became ready 2.8–3.1 s into the replay and served pulls three through five. It used 20,908 bricks at 0.0322 scene units per sample and 27 MiB of GPU texture storage. This excludes the separate displacement texture, staging buffers and published world. Allowing temporary grid refinements to restart ahead of the reusable bake had previously delayed the atlas beyond an entire five-pull run. The atlas now gets the first available background slice.
+
+The largest measured displacement error was 0.00474 scene units for five pulls and 0.01145 for eight. A usable prefix alone does not guarantee a safe march through the next pull. The combined stretch exceeded budget from pull six on this path. The worker declined the nine-pull and longer approximations. All authored pulls and the follow-up dab remained after refill. This test measures one alternating heavy workload. There is no fixed five-pull UI limit.
+
+The separate Head detail replay kept all 16 drag samples cached. The first publication took 2.03 s from release and full refill took 6.69 s including screenshot overhead. The preview stayed visible through publication. A second move followed immediately by Add retained both edits. The brows, nostrils, folds and face silhouette remained visible. A native depth comparison also checks a moved, rotated group with two pulls and mirrored cutters. The 99th percentile depth error on shared hits was below 0.012 scene units.
+
+**Regression checks.** The part-layer replay passed linked-ear edits, Grab, Move, Rotate, Scale, history, switching to World, import and reload. The Metal comparison also modified a child during a cache replacement, cancelled the replacement and confirmed that undo restored identical depth. The selected Rust suites passed 253 tests. One optional GPU timing test was ignored.
+
+### Checkpoint 4D results
+
+The renderer now [bakes the deformed region into local bricks](model-editor.md#progressive-local-surface-bake) after three pulls. The old surface stays visible while its replacement builds. Every bake starts from the base shape and the original gestures. A newly finished surface can sharpen a released grid in place. The editor skips redundant displacement transfers when a recent surface already covers the layer.
+
+Before tuning the batch size for rapid input, the first comparison used the same cursor sweeps and world-settle check as 4C. The table counts the preview on input. A grid that sharpens later still counts as a grid.
+
+| Alternating Head Grabs | Detailed previews before 4D | Detailed previews with 4D | Baked edits under Add | Frames | Gaps over 50 ms | Largest gap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 5 / 6 | 5 / 6 | 5 | 1,012 | 0 | 31.4 ms |
+| 10 | 4 / 11 | 10 / 11 | 10 | 1,734 | 1 | 92.6 ms |
+| 20 | 4 / 21 | 20 / 21 | 20 | 2,929 | 1 | 52.4 ms |
+
+In all three runs the first pull was direct, the second used a 44³ grid and the third used the base atlas. From pull four onward the previous pulls had already baked. The base became ready 2.66–3.76 s into the run. The first deformed crop took 3,136 tiles (12.25 MiB). The twentieth took 3,584 tiles (14 MiB). A ready and replacement crop of that size bring the total with the 27 MiB base to 55 MiB, excluding other textures, any pinned older capture and the world.
+
+**Rapid input.** With no cursor sweeps, the first implementation spent almost the whole run on the grid (2 / 21 detailed). Each held brush had paused the bake. The renderer now uses spare frames when the brush image is reusable, accounts for reflected copies in its batch size and avoids redundant displacement transfers. Starting 250 ms after selecting the tool, the updated run kept 15 / 21 previews detailed. Pulls 2–7 arrived before the base was ready at 2.45 s. Pulls 8–20 and Add all used local surfaces, with 19 baked pulls and one live pull under Add. The final batch for pull 20 was submitted 173 ms after Add began. The cursor pick p95 was 1 ms across 42 fresh picks. This measures picking separately from frame time.
+
+With `--warm-part`, the same rapid input kept **21 / 21** previews detailed. Those 20 pulls and Add spanned 8.64 s. The brush could be three pulls ahead of the finished surface without losing detail in this replay. The dab used 19 baked pulls and one live pull. These observations depend on stroke strength, spacing and timing.
+
+**Geometry and history.** After ten pulls, the held and settled images retained the forehead mark, brows, nostrils and folds through Move. The live surface showed more grain around thin creases. Undoing the move and dab and redoing the dab preserved the expected layer. The separate browser suite passed linked-ear edits, Grab, Move, Rotate, Scale, history, switching to World, import and reload.
+
+On Metal a rotated part with a mirrored cutter, a smooth cut between pulls, Pinch and an overlapping mirrored Grab differed from direct evaluation by at most 0.0051 scene units at the 99th depth percentile on common hits. One or two silhouette pixels differed per view. The fifth-percentile normal dot product exceeded 0.989. On a separate 20-pull stress case, the original field evaluated at the preview hits had a 99th-percentile absolute residual of 0.0104 at 0.018 sample spacing. These sampled comparisons do not guarantee a maximum error. The selected Rust suites passed 256 tests, with one optional GPU timing test ignored.
+
+**Frame pacing remains open.** Two paced 20-pull replays on the final build both kept 20 / 21 previews detailed. They had 21 gaps over 50 ms across 2,869 frames (largest 129.1 ms) and 39 across 2,923 (largest 185.8 ms). In the second run, only two long frames had a local surface submission during the gap or in the preceding 35 ms. The longest gap came after pull two, before the first deformed crop. This timing check cannot attribute GPU cost or rule out delayed queue pressure. The earlier smaller batches also had a variable repeat with 55 gaps over 50 ms. Fidelity improved consistently. These runs do not establish a frame pacing improvement.
+
+**Remaining work.** Measure base atlas warm-up, world publication and queue latency separately under repeated input. The first version refreshes a rectangular crop covering the edits. Widely separated pulls can exceed the crop budget. Reusing individual unchanged tiles between generations could reduce that cost. The authored layer and its undo history remain independent of preview eligibility.

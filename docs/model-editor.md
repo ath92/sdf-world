@@ -22,8 +22,21 @@ The local server uses [Codex CLI sign-in](https://developers.openai.com/codex/au
 - Try **Gain control → Dial**. Drag a **Move** axis, choose a **Rotate** axis and drag the ring, or drag **Scale** for a uniform change. Geometry follows the pointer. Release to record one change or press **Escape** to cancel. Numeric fields accept exact parent-space coordinates, degrees or a relative scale factor. Scaling a group adjusts child offsets and geometry together.
 - Ask “Make this dial 15% wider and keep its thickness.” The chip identifies the part included with your message. The model and selection travel together. Remove the chip to ask about the whole object.
 - Inspect the proposed geometry in the viewport. Adjust it manually or ask a follow-up. **Apply** records the combined change as one undo step. **Discard** restores the previous model. Committed changes autosave. Chat and pending proposals last only in the open editor.
-- **Sculpt** restores the brush dock and keeps the selected part in chat. Brushes affect the whole field. Model edits keep existing brush strokes and Grab deformations in world space, so large moves can leave them behind. Undo and redo cover both kinds of edits during the session.
+- **Sculpt** restores the brush dock and keeps the selected part in chat. **Target · World** opens the sculpt target picker. Choose a part to attach new strokes to it, or use **Sculpt this part** on the selected part in Model. The target stays visible while you sculpt. Undo and redo cover both brush and model edits during the session.
 - For clay or baked examples without a parts tree, describe a new object in chat. Review its thumbnail and choose **Create project** to open a separate editable model.
+
+## Where strokes live
+
+Open the [elephant in Sculpt](http://127.0.0.1:8120/?model=elephant&mode=sculpt). Choose **Target · World → Head**, draw on the forehead and use Grab on the cheek. Switch to Model and move or rotate Head. The ridge and pulled cheek follow it. Uniform scale also resizes the brush marks. A count beside a part shows how many local edits it owns. Undo removes one dab or one deformation gesture at a time.
+
+- **World** is the default when opening a project. A stroke stays where it was drawn when parts move. Switching targets affects subsequent gestures only.
+- **Part** edits the selected solid before its placement and its combination with siblings. The ring dims over unrelated surfaces. On a cutter, Add grows the cutter and enlarges the hole. On a group, strokes belong to the combined group surface. Moving a child leaves the group's strokes in the group's coordinates.
+- **Linked copies** share one layer. Expand **Head** and choose **Ear**. Brush either ear and the other changes in reflection, even with brush symmetry off. For a one-sided mark, use World with brush symmetry off. Brush symmetry on a part reflects around that part's local axes.
+- **Persistence** covers both kinds of strokes in autosave and exported projects. Reopening resets the active target to World. Session undo history and the current chat are temporary.
+
+Use **Inherit surface** for part-local Add. Choose World for painted dabs. The live part preview evaluates the edited shape, its linked copies and surrounding Booleans directly inside the affected region. Grab and Pinch travel with the selected part. You can move Head, choose **Sculpt this part** and dab immediately on the moved surface while the previous move is still baking. Heavy deformation histories and painted geometry can still use a softer sampled preview. Changes to a part's shape parameters do not reproject existing marks to the new surface.
+
+After several Grabs or Pinches the editor bakes the deformed area into local bricks in the background. You can keep pulling or switch to Add while it works. New marks stay live over the last completed shape. If the brush gets ahead of the bake, you may see a softer preview that sharpens after release. Saving, undo and the final world bake use the original strokes.
 
 ## Live transforms
 
@@ -45,7 +58,7 @@ The renderer switches the world and selection together when both are ready. If t
 
 The adaptive preview handles input immediately while the maps are being built. A held drag switches to the cached pose automatically when ready. It also handles unsupported brush histories, selections with more than eight linked copies and cases that exceed the program limits below.
 
-### Live Add and Subtract
+### Live Add and Subtract in World
 
 Open the [elephant in Sculpt](http://127.0.0.1:8120/?model=elephant&mode=sculpt), draw across the forehead, cut back through the ridge and start a second stroke immediately. Toggle symmetry and repeat on a cheek. Undo removes one dab at a time. Switch to Model and move Head to check where the edits stay.
 
@@ -53,11 +66,11 @@ On unpainted geometry, each drag picks against the surface at press. The rendere
 
 When the GPU falls behind, the editor can lower the image resolution during motion. It restores full resolution on release or after 120 ms at rest. The grid has 96 samples per axis per reflected copy, so very long strokes can soften fine features while held. Every 256 preview dabs the renderer folds the accumulated edits into the sampled source and continues the drag. This only changes how the preview is stored. The document still records each sphere separately. Explicit materials, incompatible pending edits and unsupported captures use the direct bake path.
 
-### Modeling after a brush stroke
+### Modeling after a World stroke
 
-Add and Subtract work in world coordinates, including smooth and symmetric strokes. Move a part through a dent and the dent stays where the brush cut it. Move the part away and the cut no longer touches it. An additive stroke can remain behind as a separate piece. Part-attached strokes are planned for checkpoint 3C.
+Add and Subtract work in world coordinates, including smooth and symmetric strokes. Move a part through a dent and the dent stays where the brush cut it. Move the part away and the cut no longer touches it. An additive stroke can remain behind as a separate piece.
 
-The selection worker reads the model and brush history together. It folds the dabs into the stationary fields when possible and otherwise replays them after the model in the ordered program. Each symmetric dab combines its reflected copies before applying the brush operation. Undoing or redoing a brush edit refreshes the selection even when the model tree is unchanged. The model tree and agent input still contain only authored parts.
+The selection worker reads the model and brush history together. It folds the dabs into the stationary fields when possible and otherwise replays them after the model in the ordered program. Each symmetric dab combines its reflected copies before applying the brush operation. Undoing or redoing a brush edit refreshes the selection even when the model tree is unchanged. World dabs stay outside the model tree. Part strokes travel with their owning part in the model source.
 
 Grab also stays in world space. If you add a bump, Grab it and then cut a dent, the bump follows the Grab and the dent starts where you placed it. Moving Head through that region evaluates the transformed head under the existing Grab. Moving Head clear of the region reveals its original shape there. You can still undo the move separately from the stroke.
 
@@ -89,15 +102,35 @@ The table resolution decides which instructions to run. The GPU evaluates the or
 
 The ordered path supports the editor’s primitives and sweeps, up to eight linked poses, a cumulative scale from 0.5× to 2× and a 16 MiB program per selection. Each table allows up to 1,024 operations per cell and 16 stack entries. Both paths support finite arrays. Ordered programs fold coordinates into the nearest cell for centered spheres, boxes, cylinders and tori. Other array shapes in a dependent chain use adaptive sampling.
 
+### Part brushes and local deformations
+
+When you sculpt a part, the renderer must apply the stroke before the parent transforms, cuts and smooth blends. For a live brush or an unprepared transform on a locally sculpted model, the editor builds a temporary table over the changed area. Each of its 7³ cells (4³ for heavier scenes) stores a reference to the operations that can contribute there. The renderer evaluates those operations at each ray sample. A matching local brickmap supplies the unedited part beneath the brush layer. This keeps small features visible even when the bounds span both ears. The worker uses the same inverse maps for prepared transforms, including rotated and reflected part frames.
+
+A new press picks the latest accepted shape. Its display can cover a preceding move or stroke while the next bake covers only the additional changes. With a stationary view, the browser reuses the traced image during background work and redraws when the view changes or the underlying surface takes over.
+
+The temporary table accepts up to 256 top-level edit records and 2,048 compiled tree items. Individual part dabs live within the tree. The program and per-cell limits above still apply. The trace falls back to sampling for unsupported geometry, explicit materials or a combined local deformation stretch bound above 8. Several large pulls can reach this bound. Without a matching part brickmap, a complex model (over 64 tree items) switches to sampling for temporary patches over one scene unit wide with stretch above 2.5. This keeps large repeated pulls from monopolizing the GPU. Smaller patches and prepared transforms retain the larger budget. The fallback can soften fine features until the grid and world bricks refine.
+
+The local brickmap has a 64³ page table with seven cells per brick axis and a signed band of 0.62 scene units. The worker increases spacing to fit the page table and the brick and program budgets. It skips simple parts with fewer than four primitives, bases containing their own nested deformations and bases with an unsupported distance bound. If a blend needs more range than the atlas provides, the renderer retries the direct program. The base atlas always holds the original geometry.
+
+The displacement worker combines consecutive Grabs and Pinches, trying 40 and then 76 cells along the longest support axis. It checks the rounded samples against the original maps away from lattice points. The resulting texture can replace a matching prefix while the newest pull stays analytic. A Boolean between pulls prevents merging those pulls. The planner declines runs over 32 maps, oversized grids, excessive stretch or a failed error test. The complete history remains available to the fallback and final bake.
+
+#### Progressive local surface bake
+
+After three Grabs or Pinches, the GPU samples a rectangular crop around their combined bounds on the base lattice. It walks the original inverse maps backwards and evaluates any intervening Add and Subtract operations in their authored order. Each generation samples the original base atlas to avoid accumulating blur. The unchanged exterior still reads the base. Trailing dabs and newer pulls stay live over the last matching generation. Only those live maps count against the tracing stretch budget.
+
+Each 8³ tile stores half-precision distances and a slope bound computed from neighboring samples, including a halo. The ray marcher limits steps to the region covered by that bound. The renderer submits up to 512 tiles per eligible frame, reducing the batch for longer or mirrored sequences. It can use spare frames while a part brush is held still. A new generation is visible only after its last batch. If a temporary grid is still on screen after release, it can switch to a matching completed surface without another stroke.
+
+A generation uses at most 8,192 tiles (32 MiB), with at most 512 samples per axis. The cache keeps a complete generation while building its replacement. An existing preview can keep an older texture alive until it hands off. A bake covers up to 96 records through the latest deformation, including up to 16 intervening dabs, and reserves at least 0.12 scene units of signed range after blends. These are preview budgets. An oversized crop, a changed child or a layer outside those budgets can still use the original evaluation paths.
+
 ### Adaptive preview and publication
 
 The adaptive path consumes the newest sample per available frame. It reuses the Grab volume to sample the candidate SDF over the old and new bounds of the affected root. Its grid targets one sample per 2.5 screen pixels with 36–96 samples along its longest axis. Its work budget drops on GPU backpressure or repeated slow frames and grows after 20 smooth frames. Fine features can soften and repeated cuts too small for the grid are temporarily suppressed. The source retains every cutter.
 
 On release the editor keeps a display copy of the accepted pose, sharing the prepared selection’s GPU storage. It can keep drawing that geometry after you select another part, while the world fills in fine bricks at both the old and new locations. A new drag or brush capture takes priority. Cancelling a drag reveals the committed surface again. If another drag finishes first, the editor keeps each undo step and can skip intermediate bakes.
 
-The first publication reserves space for the bricks being replaced immediately. Deferred fine bricks are allocated later, in batches. Intersections, structural changes, proposal review and insufficient atlas space can still require a full rebuild. When an accepted cached transform runs out of atlas space, the replacement renderer can reuse the released geometry while it refines. A rebuild can still pause the editor. Cold and adaptive previews do not provide this high-detail coverage.
+The first publication reserves space for the bricks being replaced immediately. Deferred fine bricks are allocated later, in batches. Intersections, structural changes, proposal review and insufficient atlas space can still require a full rebuild. When an accepted cached transform runs out of atlas space, the replacement renderer can reuse the released geometry while it refines. A rebuild can still pause the editor. Sampled previews can still lose detail during a rebuild.
 
-With `?perf=1`, pair `model-preview` and `present-submit` by frame number to measure pointer event to frame submission. A stream event with `publishedEdit` marks publication. On `render-submit` and `render-reuse`, `basePending` tracks a waiting model edit, `revision` identifies the displayed world, `activePose` indicates a live or retained selection and `refining` reports pending regional work. A retained pose can retire before unrelated regions finish.
+With `?perf=1`, pair `model-preview` and `present-submit` by frame number to measure pointer event to frame submission. A stream event with `publishedEdit` marks publication. On `render-submit` and `render-reuse`, `basePending` tracks a waiting model edit, `revision` identifies the displayed world, `activePose` indicates a live or retained selection, `analyticPatch` indicates a directly evaluated part preview and `refining` reports pending regional work. A retained pose can retire before unrelated regions finish.
 
 ### Camera movement during refinement
 
@@ -124,6 +157,40 @@ done
 - **Rover.** Pick the reflected eye, check that its linked marker moves in the opposite direction and undo the edit.
 - **Blends.** Drag the three smooth tools without extra bakes, including breaking and reforming the bridge.
 - **Elephant.** Orbit during startup and check that bakes yield and streaming resumes. Check cached Move and Escape for the foreleg, nested toe, ear cup, trunk and head. Add and subtract, move Head, undo the move and the cut, then redo the cut. Check cached previews after each brush history change. Grab, immediately return to Model, check Head and Foreleg again, then save and reload.
+
+For the part-local test, use the fixed 1280 × 720 camera. The check paints from both sides of the mirrored pair, rejects a forehead stroke targeting Ear, and mixes local Grab, model transforms, history, a World dab and project round-tripping.
+
+```sh
+node scripts/web_smoke.mjs --url 'http://127.0.0.1:8120/?studio=elephant&perf=1' --shape-studio elephant --part-sculpt --width 1280 --height 720 --out /tmp/part-sculpt.png
+node scripts/web_smoke.mjs --url 'http://127.0.0.1:8120/?studio=elephant&perf=1' --shape-studio elephant --part-sculpt --touch --width 390 --height 844 --out /tmp/part-touch.png
+```
+
+For the post-Grab regression, run both targets in a WebGPU Chrome test profile. The World case presses Add immediately after three large Grabs and checks the live patch through publication. Head applies ten large Grabs, then checks the local layer and publication. Both record unpressed cursor picks and save held, released and published images. Compare the forehead in all three images. The spot should survive release even if surrounding detail is still refining.
+
+```sh
+for target in world head; do
+  node scripts/web_smoke.mjs --port 9382 --url 'http://127.0.0.1:8120/?studio=elephant&perf=1' \
+    --shape-studio elephant --grab-followup "$target" --width 1280 --height 720 --out "/tmp/grab-$target.png"
+done
+```
+
+To check part detail, apply a large Head Grab and immediately add a dab, then drag the head after refill. This test checks the preview at press, release, coarse publication and retirement. It then moves Head again and dabs before publication. Compare the brows, nostrils and trunk folds in the captures. The timings include screenshot overhead.
+
+```sh
+node scripts/web_smoke.mjs --port 9382 --url 'http://127.0.0.1:8120/?studio=elephant&perf=1' \
+  --shape-studio elephant --grab-followup head --head-detail --width 1280 --height 720 --out /tmp/head-detail.png
+```
+
+To measure bake pacing, this variant sweeps the cursor after each of five large Head Grabs, adds a dab and waits for publication and fine refill. It reports browser animation-frame gaps, CPU stream and admission times, and the number of GPU batches and completed preview grids. It avoids screenshot readback during the timing window.
+
+```sh
+node scripts/web_smoke.mjs --port 9382 --url 'http://127.0.0.1:8120/?studio=elephant&perf=1' \
+  --shape-studio elephant --grab-followup head --bake-pacing --width 1280 --height 720 --out /tmp/head-bake.png
+```
+
+Use `--pulls 5`, `--pulls 10` or `--pulls 20` with that command. Omit `--bake-pacing` to replay the gestures without the intervening cursor sweeps and capture the held dab, release and publication. Use `--warm-part` to wait for the base atlas before the first pull. Add `--surface-detail` to a paced run to capture the held dab and moved Head against their settled views and check undo and redo. Exclude screenshot runs from timing comparisons. Use `--dump-pulls` to save the model at the end of the pulls for reproduction.
+
+With `?perf=1`, the `part-cache` event reports the ready brick count and atlas bytes. Its duration covers only the last submission. The replay logs milliseconds from its first animation frame to this event. The `part-warp-cache` event reports the run length, largest probe error, transfer size and installation status. A zero-length result means the worker declined the approximation. For `local-sculpt` samples during a gesture, `gridSide > 0` means a temporary sampled grid. With `gridSide = 0`, `cachedBricks = 1` identifies the local brickmap path. Otherwise the program evaluates geometry directly. The `part-surface` event reports the number of records baked, total tiles and bytes per generation. Its duration measures CPU submission time. The last batch sets `ready=1`. A cache event with `upgraded=1` replaced a released grid. On a render or `local-sculpt` event, `surfaceEdits` is the number of baked records actually used by that preview. The replay logs each sample as `[gridSide, ms, cachedBricks, surfaceEdits]`.
 
 With `?perf=1`, inspect `selection-plan` for worker latency, spacing and interior page counts. Use `selection-bake` for batches, atlas bytes and submission of the final batch (`ready=1`). Ordered programs report zero baked bricks, program bytes and the reference voxel spacing used for tracing tolerances. The `selection-handoff` event records the target revision, whether the plan was accepted and how many local bricks were reused. A `model-preview` event with `cached=1` and `gridSide=0` uses only a pose update. Other samples report the adaptive `gridSide` and `budget`.
 

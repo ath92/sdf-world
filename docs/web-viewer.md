@@ -517,6 +517,10 @@ that material as it grows and blends into adjoining parts.
 
 The workspace fills the viewport at its actual aspect ratio.
 
+For editable models the [sculpt target](model-editor.md#where-strokes-live) selects World or a named part. The brush behavior and performance measurements below refer to World unless stated otherwise. A part target uses its local axes and origin for symmetry. Its live preview recomposes the model in a sampled region across linked copies. With `?perf=1`, the `local-sculpt` span records CPU time to prepare a preview or accept a release, the gesture edit count, and the sampled grid side for held updates. GPU presentation, publication and fine refill happen separately.
+
+For stationary model edits, `stream.recenterMs` includes the incremental scan of retained samples. Its 4 ms budget is checked periodically and excludes the final transaction setup. A `model-refine` span records submission of a release preview slab. Its `ready` flag marks the final copy into the visible tile. The time in the span measures CPU submission. Use the [bake pacing test](model-editor.md#regression-check) to check browser frame gaps through publication and fine refill.
+
 The ring cursor shows the projected brush radius at the surface under the
 pointer, dims off the sculpture, and turns warm when the brush is subtracting.
 On touch devices, one finger follows the same sculpt-or-orbit rule, while two
