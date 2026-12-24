@@ -10,6 +10,7 @@ pub struct Workspace(pub(super) Rc<RefCell<App>>);
 pub(super) struct ProjectState {
     pub model: Option<Model>,
     pub model_mode: bool,
+    pub local: local_sculpt::LocalState,
     /// Rollback point until the new generated prefix is published.
     pub pending_base: Option<PendingBase>,
     /// Latest unrendered pointer sample. Dragging never mutates the document.
@@ -24,7 +25,13 @@ pub(super) struct ProjectState {
 }
 
 pub(super) struct PendingBase {
-    number: u64,
+    queued: RevisionRef,
+    // Hit testing follows the latest accepted pose, even before the
+    // renderer publishes it. Display bounds include every pending move.
+    pub accepted: Option<(RevisionRef, Aabb)>,
+    // Only the delta *after* the queued revision needs a second bake.
+    // None means recompute from the complete changed operand.
+    next_region: Option<Aabb>,
     pub before: Model,
     pub previous: EditSession,
     /// If another release overtakes the worker, save its in-flight source.
@@ -141,7 +148,7 @@ impl App {
         let start = self.perf.as_ref().map(Perf::now);
         let cached = matches!(source, ModelSample::Pose(..));
         let result = match source {
-            ModelSample::Source(json) => self.try_model_drag(&json),
+            ModelSample::Source(json) => self.try_model_drag(&json, false),
             ModelSample::Pose(id, pose) => {
                 if self
                     .renderer
@@ -164,7 +171,7 @@ impl App {
         };
         // Deformed poses can be expensive to trace. Let the same GPU
         // pressure signal as navigation pace rays while the pose moves.
-        if cached
+        if side == 0
             && self
                 .renderer
                 .as_ref()
@@ -192,7 +199,7 @@ impl App {
         }
     }
 
-    fn try_model_drag(&mut self, source: &str) -> Result<u32, String> {
+    fn try_model_drag(&mut self, source: &str, released: bool) -> Result<u32, String> {
         let before = self.project.model.as_ref().ok_or("No model")?;
         let after = Model::from_json(source)?;
         let renderer = self.renderer.as_mut().ok_or("No renderer")?;
@@ -222,16 +229,26 @@ impl App {
             renderer.clear_sculpt_volume();
             return Ok(0);
         }
-        renderer.preview_model_region(
+        let preview = if after.has_local_sculpt() {
+            ClipmapRenderer::preview_part_region
+        } else {
+            ClipmapRenderer::preview_model_region
+        };
+        preview(
+            renderer,
             &next,
             region.expand(next.max_blend_radius()),
             self.camera.to_camera(),
-            sdf_gpu::ModelPreviewQuality::Interactive(self.project.resolution.budget()),
+            if released && after.has_local_sculpt() {
+                ModelPreviewQuality::Progressive
+            } else {
+                ModelPreviewQuality::Interactive(self.project.resolution.budget())
+            },
         )
     }
 
     pub(super) fn replace_shape(&mut self, next: Model) -> Result<Model, String> {
-        self.install_shape(next, self.project.preview.is_none(), None)
+        self.install_shape(next, self.project.preview.is_none(), None, None)
     }
 
     pub(super) fn sync_model_publication(&mut self) {
@@ -241,7 +258,7 @@ impl App {
         if !self
             .renderer
             .as_ref()
-            .is_some_and(|r| r.revision_number() >= pending.number)
+            .is_some_and(|r| r.revision_number() >= pending.queued.number)
         {
             return;
         }
@@ -255,23 +272,31 @@ impl App {
                 .selection
                 .as_ref()
                 .map(|s| (s.id.as_str(), s.latest_scale / s.queued_scale));
-            if let Err(reason) = self.install_shape(latest, true, selection) {
+            if let Err(reason) = self.install_shape(latest, true, selection, pending.next_region) {
                 self.status = reason;
                 self.project.model_edited();
             }
         }
     }
 
-    fn install_shape(
+    pub(super) fn install_shape(
         &mut self,
         next: Model,
         stream: bool,
         selection: Option<(&str, f64)>,
+        brush_region: Option<Aabb>,
     ) -> Result<Model, String> {
+        // A released sculpt refines behind the visible patch. A new
+        // gesture can replace it before the last slice completes.
+        let release_quality = if next.has_local_sculpt() {
+            ModelPreviewQuality::Progressive
+        } else {
+            ModelPreviewQuality::Interactive(self.project.resolution.budget())
+        };
         let old = self.project.model.clone().ok_or("No parametric model")?;
         let session = self.session.as_ref().ok_or("No active session")?;
         let base = sculpt_document::rebase(&old, session.base_list(), &next)?;
-        let mut staged = session.rebased(base);
+        let mut staged = session.rebased_region(base, brush_region);
         let revision = staged.freeze();
         if stream
             && self.project.pending_base.is_some()
@@ -291,14 +316,48 @@ impl App {
                                 .is_some_and(|r| r.set_selection_pose(id, pose))
                         })
                 });
-            if !cached {
-                self.try_model_drag(&next.to_json())?;
+            let pending = self.project.pending_base.as_ref().unwrap();
+            let delta = match revision.changes.as_slice() {
+                [change] if change.kind == sdf_core::ChangeKind::Base => change
+                    .old_aabb
+                    .zip(change.new_aabb)
+                    .map(|(a, b)| a.union(&b)),
+                _ => None,
+            };
+            let accepted = pending
+                .accepted
+                .as_ref()
+                .zip(brush_region.or(delta))
+                .map(|((_, previous), region)| (revision.clone(), previous.union(&region)));
+            let next_region = if pending.in_flight.is_some() {
+                pending
+                    .next_region
+                    .zip(brush_region)
+                    .map(|(a, b)| a.union(&b))
+            } else {
+                brush_region
+            };
+            if let Some((_, area)) = accepted.as_ref().filter(|_| brush_region.is_some()) {
+                let renderer = self.renderer.as_mut().ok_or("No renderer")?;
+                renderer.preview_part_region(
+                    &revision.list,
+                    *area,
+                    self.camera.to_camera(),
+                    release_quality,
+                )?;
+                // This display covers the first publication too. The next
+                // install immediately rebinds it to the latest revision.
+                renderer.retain_sculpt_volume_for_commit(pending.queued.clone());
+            } else if !cached {
+                self.try_model_drag(&next.to_json(), true)?;
                 if let Some(renderer) = &mut self.renderer {
                     renderer.cancel_selection_handoff();
                 }
             }
             let previous = self.session.replace(staged).unwrap();
             let pending = self.project.pending_base.as_mut().unwrap();
+            pending.accepted = accepted;
+            pending.next_region = next_region;
             if cached {
                 pending.selection.as_mut().unwrap().latest_scale *= selection.unwrap().1;
             } else {
@@ -319,23 +378,32 @@ impl App {
             && matches!(revision.changes.as_slice(), [c] if c.kind == sdf_core::ChangeKind::Base)
         {
             let change = revision.changes[0];
-            let bounds = change.old_aabb.unwrap().union(&change.new_aabb.unwrap());
+            let bounds = brush_region
+                .unwrap_or_else(|| change.old_aabb.unwrap().union(&change.new_aabb.unwrap()));
             let renderer = self.renderer.as_mut().ok_or("No renderer")?;
             let cached = selection.is_some_and(|(id, scale)| {
                 next.part_poses(id, 0, None, None, scale)
                     .is_some_and(|pose| renderer.set_selection_pose(id, pose))
             });
+            let preview = if brush_region.is_some() || next.has_local_sculpt() {
+                ClipmapRenderer::preview_part_region
+            } else {
+                ClipmapRenderer::preview_model_region
+            };
             if (cached
-                || renderer
-                    .preview_model_region(
-                        &revision.list,
-                        bounds,
-                        self.camera.to_camera(),
-                        sdf_gpu::ModelPreviewQuality::Interactive(self.project.resolution.budget()),
-                    )
-                    .is_ok())
+                || preview(
+                    renderer,
+                    &revision.list,
+                    bounds,
+                    self.camera.to_camera(),
+                    release_quality,
+                )
+                .is_ok())
                 && renderer.queue_revision(revision.clone())
             {
+                if brush_region.is_some() || renderer.model_patch_bounds().is_some() {
+                    renderer.retain_sculpt_volume_for_commit(revision.clone());
+                }
                 let previous = self.session.replace(staged).unwrap();
                 let selection = selection.filter(|_| cached).map(|(id, scale)| {
                     renderer.begin_selection_handoff(revision.clone(), scale == 1.);
@@ -347,7 +415,9 @@ impl App {
                 });
                 self.project.pending_base = Some(PendingBase {
                     selection,
-                    number: revision.number,
+                    queued: revision.clone(),
+                    accepted: Some((revision.clone(), bounds)),
+                    next_region: None,
                     before: old.clone(),
                     previous,
                     in_flight: None,
@@ -384,6 +454,7 @@ impl Workspace {
             app.player = walking.then(PlayerPhysics::default);
         }
         app.rebuild_project(false, opening)?;
+        app.project.local = Default::default();
         if first {
             let handlers = input::install(
                 app.canvas,
@@ -474,9 +545,39 @@ impl Workspace {
         self.0.borrow().project.model.as_ref().map(Model::to_json)
     }
 
+    pub fn sculpt_target(&self, id: &str) -> Result<(), JsValue> {
+        let mut app = self.0.borrow_mut();
+        if app.sculpt_stroke
+            || !app.sculpt_events.is_empty()
+            || app.input.borrow().pending_sculpt_input()
+        {
+            return Err("Finish the current stroke first".into());
+        }
+        let target = if id.is_empty() {
+            None
+        } else {
+            let model = app.project.model.as_ref().ok_or("No model")?;
+            Some((
+                id.to_owned(),
+                model.sculpt_target(id).ok_or("Unknown sculpt target")?,
+            ))
+        };
+        app.project.local.target = target;
+        app.project.local.revision = app.project.model_changes;
+        Ok(())
+    }
+
+    pub fn take_sculpt_notice(&self) -> Option<String> {
+        self.0.borrow_mut().project.local.notice.take()
+    }
+
     pub fn model_mode(&self, enabled: bool) {
         let mut app = self.0.borrow_mut();
         app.stop_model_drag();
+        if enabled && !app.project.model_mode {
+            let events = app.input.borrow_mut().finish_brush_input();
+            app.sculpt_events.extend(events);
+        }
         app.project.model_mode = enabled || app.project.preview.is_some();
         let brush =
             !app.project.model_mode && !matches!(app.edit_tool, EditTool::Off | EditTool::CutPipe);
@@ -486,7 +587,16 @@ impl Workspace {
     pub fn pick_part(&self, x: f64, y: f64) -> Option<String> {
         let app = self.0.borrow();
         let ray = app.pick_ray(x, y)?;
-        let list = &app.renderer.as_ref()?.published_revision()?.list;
+        let list = &app
+            .pending_local()
+            .map(|(revision, _)| revision.as_ref())
+            .or_else(|| {
+                app.renderer
+                    .as_ref()?
+                    .published_revision()
+                    .map(|r| r.as_ref())
+            })?
+            .list;
         let hit =
             sdf_core::inspection::probe_ray(app.project.model.as_ref()?, list, &ray).ok()??;
         let (id, _) = hit.contributions.into_iter().next()?;
@@ -526,6 +636,64 @@ impl Workspace {
         result.extend(forward.to_array());
         result.push(app.shown_view_height() * 0.5 / (c.fov_y * 0.5).tan());
         result
+    }
+
+    pub fn part_spacing(&self) -> f64 {
+        self.0
+            .borrow()
+            .renderer
+            .as_ref()
+            .and_then(|r| r.level_frame(0))
+            .map_or(0., |(_, b)| b / 7.)
+    }
+
+    pub fn request_part_surface(&self, id: &str) -> bool {
+        let app = &mut *self.0.borrow_mut();
+        if let (Some(model), Some(renderer)) = (&app.project.model, &mut app.renderer) {
+            renderer.request_part_surface(model, id)
+        } else {
+            false
+        }
+    }
+
+    pub fn install_part_bricks(&self, id: &str, source: &str, words: &[u32]) -> bool {
+        let Ok(model) = Model::from_json(source) else {
+            return false;
+        };
+        self.0
+            .borrow_mut()
+            .renderer
+            .as_mut()
+            .is_some_and(|r| r.prepare_part_bricks(&model, id, words))
+    }
+
+    pub fn install_part_warps(&self, id: &str, source: &str, words: &[u32]) -> bool {
+        let Ok(model) = Model::from_json(source) else {
+            return false;
+        };
+        let mut app = self.0.borrow_mut();
+        let start = app.perf.as_ref().map(Perf::now);
+        let installed = app
+            .renderer
+            .as_mut()
+            .is_some_and(|r| r.install_part_warps(&model, id, words));
+        if let (Some(perf), Some(t)) = (&app.perf, start) {
+            perf.span(
+                "part-warp-cache",
+                t,
+                perf.now(),
+                &[
+                    ("maps", words.first().copied().unwrap_or(0) as f64),
+                    (
+                        "error",
+                        f32::from_bits(words.get(1).copied().unwrap_or(0)) as f64,
+                    ),
+                    ("bytes", (words.len() * 4) as f64),
+                    ("installed", f64::from(installed)),
+                ],
+            );
+        }
+        installed
     }
 
     /// Zero means a previous edit is still publishing. A negative spacing
@@ -572,7 +740,7 @@ impl Workspace {
             .is_some_and(|r| r.selection_ready(id))
     }
 
-    /// Brush history is deliberately absent from shape_source(). Pair the
+    /// World brush history lives outside shape_source(). Pair the
     /// exact worker input with either the published or the incoming revision.
     pub fn selection_document(&self, id: &str, incoming: bool) -> Result<Vec<u32>, JsValue> {
         let app = self.0.borrow();
@@ -754,7 +922,7 @@ impl Workspace {
                 }
             }
             if let Some(source) = app.project.model.as_ref().map(Model::to_json) {
-                let _ = app.try_model_drag(&source);
+                let _ = app.try_model_drag(&source, true);
             }
         }
     }
@@ -778,6 +946,7 @@ impl Workspace {
             Model::from_json(source)?,
             !preview,
             part.as_deref().zip(scale),
+            None,
         )?;
         if preview {
             app.project.preview.get_or_insert(before);
@@ -987,4 +1156,22 @@ pub fn shape_selection(
 ) -> Result<Vec<u32>, JsValue> {
     let model = Model::from_json(source)?;
     Ok(sdf_gpu::plan_selection(&model, id, spacing, reuse)?)
+}
+
+#[wasm_bindgen]
+pub fn shape_part_warps(source: &str, id: &str, spacing: f64) -> Result<Vec<u32>, JsValue> {
+    Ok(sdf_gpu::plan_part_warps(
+        &Model::from_json(source)?,
+        id,
+        spacing,
+    ))
+}
+
+#[wasm_bindgen]
+pub fn shape_part_bricks(source: &str, id: &str, spacing: f64) -> Result<Vec<u32>, JsValue> {
+    Ok(sdf_gpu::plan_part_bricks(
+        &Model::from_json(source)?,
+        id,
+        spacing,
+    )?)
 }

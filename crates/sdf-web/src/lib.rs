@@ -20,6 +20,7 @@ mod dab;
 mod edit_worker;
 mod gpu;
 mod input;
+mod local_sculpt;
 mod lod;
 mod mesh_csg;
 mod perf;
@@ -60,7 +61,7 @@ use sdf_core::{
 };
 use sdf_gpu::{
     ClipmapMaterialSampling, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, DebugView,
-    atlas_side_for_limits,
+    ModelPreviewQuality, atlas_side_for_limits,
 };
 use shooter::Shooter;
 use wasm_bindgen::JsCast;
@@ -406,6 +407,7 @@ struct DeformationStroke {
 
 /// One sculpt undo step: a single sphere dab or a whole deformation gesture.
 enum SculptStroke {
+    Local(String),
     Model(sdf_core::model::Model),
     Dab { handle: EditHandle },
     Deformation(DeformationStroke),
@@ -413,6 +415,7 @@ enum SculptStroke {
 
 /// A dab removed by undo retains its node and material until redo.
 enum SculptRedo {
+    Local(String, sdf_core::model::LocalEdit),
     Model(sdf_core::model::Model),
     Dab {
         edit: (EditOp, Node, Option<MaterialId>),
@@ -1578,6 +1581,7 @@ impl App {
     /// Pause unrelated startup and camera refills until the pointer releases.
     fn live_volume_preview(&self) -> bool {
         self.project.drag.is_some()
+            || self.project.local.stroke.is_some()
             || self.live_dab_stroke()
             || self
                 .sculpt_deformation
@@ -1589,10 +1593,16 @@ impl App {
         self.streaming
             && self.is_sculpt()
             && !self.sculpt_stroke
+            && !self.navigating()
+            && self.project.drag.is_none()
             && (self
-                .sculpt_volume
+                .renderer
                 .as_ref()
-                .is_some_and(|v| v.commit_revision.is_some())
+                .is_some_and(|r| r.selection_active() || r.model_patch_bounds().is_some())
+                || self
+                    .sculpt_volume
+                    .as_ref()
+                    .is_some_and(|v| v.commit_revision.is_some())
                 || (self.camera_work_pending
                     && !self.lod_hold
                     && self.lod_last_activity.elapsed() >= Duration::from_millis(100)))
@@ -1678,6 +1688,7 @@ impl App {
         self.sculpt_deformation
             .as_ref()
             .map(|active| active.symmetry)
+            .or_else(|| self.project.local.stroke.as_ref().map(|s| s.symmetry))
             .or_else(|| self.sculpt_dabs.as_ref().map(|dabs| dabs.symmetry))
             .unwrap_or_else(|| self.symmetry.active())
     }
@@ -1700,14 +1711,42 @@ impl App {
         self.hud.symmetry_mobile.sync(self.symmetry);
     }
 
-    fn draw_symmetry(&self, brush: Option<(Vec3, f64)>, subtract: bool) {
-        if self.is_sculpt() && self.started && !self.pointer_locked && !self.hud.sculpt_ui.hidden()
+    fn draw_symmetry(
+        &self,
+        brush: Option<(Vec3, f64)>,
+        subtract: bool,
+        local_hit: Option<(sdf_core::Mat4, Vec3)>,
+    ) {
+        let symmetry = self.active_symmetry();
+        if self.is_sculpt()
+            && self.started
+            && !self.pointer_locked
+            && !self.project.model_mode
+            && !self.hud.sculpt_ui.hidden()
+            && symmetry.enabled()
         {
+            let mut pose = sdf_core::Mat4::IDENTITY;
+            let mut bounds = self.bounds;
+            let mut brush = brush;
+            if let Some((_, target)) = &self.project.local.target {
+                let active = self.project.local.stroke.as_ref();
+                let inverse = active
+                    .filter(|s| s.deform.is_some())
+                    .map(|s| s.inverse)
+                    .or_else(|| local_hit.map(|(inv, _)| inv))
+                    .unwrap_or_else(|| target.poses[0].inverse());
+                if active.is_none_or(|s| s.deform.is_none()) {
+                    brush = brush.zip(local_hit).map(|((_, r), (_, p))| (p, r));
+                }
+                pose = inverse.inverse();
+                bounds = target.solid.aabb();
+            }
             self.hud.symmetry_overlay.draw(
                 self.sculpt_view(),
-                self.active_symmetry(),
+                symmetry,
                 self.symmetry.guides,
-                self.bounds,
+                pose,
+                bounds,
                 brush,
                 subtract,
             );
@@ -1722,23 +1761,28 @@ impl App {
         if self.project.model_mode || !self.is_sculpt() || !self.started || self.pointer_locked {
             self.grab_hover = None;
             self.hud.brush_cursor.set_hidden(true);
-            self.draw_symmetry(None, false);
+            self.draw_symmetry(None, false, None);
             return;
         }
         let Some(mut position) = self.input.borrow().cursor() else {
             self.grab_hover = None;
             self.hud.brush_cursor.set_hidden(true);
-            self.draw_symmetry(None, false);
+            self.draw_symmetry(None, false, None);
             return;
         };
-        let active = self.sculpt_deformation.as_ref();
+        let active = self
+            .sculpt_deformation
+            .as_ref()
+            .or_else(|| self.project.local.stroke.as_ref()?.deform.as_ref());
         let trace_started = self.perf.as_ref().map(Perf::now);
         let trace_wall = Instant::now();
         let mut lipschitz = 0.0;
         let mut reused = false;
+        let mut local_hit = None;
         let hit = if active.is_some() {
             None
         } else if let Some(ray) = self.pick_ray(position.0, position.1) {
+            let pending = self.pending_local().map(|(r, _)| r.clone());
             let latest = self
                 .renderer
                 .as_ref()
@@ -1750,12 +1794,27 @@ impl App {
                         .or_else(|| stream.published_revision())
                 });
             // While painting, the ring and dabs target the same press surface.
-            match self.sculpt_dabs.as_ref().map(|dabs| &dabs.base).or(latest) {
+            match self
+                .sculpt_dabs
+                .as_ref()
+                .map(|dabs| &dabs.base)
+                .or(pending.as_ref())
+                .or(latest)
+            {
                 Some(revision) => {
                     lipschitz = revision.lipschitz;
                     let hit = self.sculpt_picker.trace(revision, ray);
                     reused = self.sculpt_picker.reused;
-                    hit.map(|(_, point)| point)
+                    hit.map(|(_, point)| point).filter(|p| {
+                        self.project
+                            .local
+                            .target
+                            .as_ref()
+                            .is_none_or(|(_, target)| {
+                                local_hit = target.pick(&revision.list, *p);
+                                local_hit.is_some()
+                            })
+                    })
                 }
                 None => self.scene_field.as_ref().and_then(|node| {
                     lipschitz = node.lipschitz();
@@ -1765,7 +1824,7 @@ impl App {
         } else {
             self.grab_hover = None;
             self.hud.brush_cursor.set_hidden(true);
-            self.draw_symmetry(None, false);
+            self.draw_symmetry(None, false, None);
             return;
         };
         if let (Some(perf), Some(start)) = (&self.perf, trace_started) {
@@ -1850,7 +1909,11 @@ impl App {
         } else {
             hit.map(|point| (point, self.brush_radius()))
         };
-        self.draw_symmetry(mirror_brush, effective.adds_material() == Some(false));
+        self.draw_symmetry(
+            mirror_brush,
+            effective.adds_material() == Some(false),
+            local_hit,
+        );
         if self.pre_refine_grab
             && effective == EditTool::Grab
             && self.input.borrow().hovering()
@@ -2051,13 +2114,25 @@ impl App {
                 renderer.stream_step_interactive(eye, forward, fov, budget),
             )
         };
-        // Staging bricks cannot change the image until they publish. A
-        // new preview sample, camera or revision also invalidates the key.
-        if self.project.pending_base.is_none()
-            || !renderer.selection_active()
-            || result
+        // The retained preview already covers the edited region.
+        // Re-tracing it on every staging slice and partial publication can
+        // starve the very bakes it is hiding. Camera and revision are part
+        // of the trace key. Always redraw at retirement, failure or a move
+        // of the underlying clipmap, even with a stationary camera.
+        let retained = renderer.retained_model_preview();
+        let hidden = retained
+            || self
+                .project
+                .pending_base
                 .as_ref()
-                .map_or(true, |s| s.published.is_some() || s.failed.is_some())
+                .is_some_and(|p| p.accepted.is_some());
+        if !hidden
+            || result.as_ref().map_or(true, |s| {
+                s.failed.is_some()
+                    || s.published
+                        .as_ref()
+                        .is_some_and(|p| !retained || p.regions.is_none())
+            })
         {
             self.sculpt_trace = None;
         }
@@ -2120,8 +2195,15 @@ impl App {
     }
 
     fn allow_background_stream(&self) -> bool {
-        // A released model already gets one larger batch per idle frame.
-        self.project.pending_base.is_none() && !self.navigating()
+        // A retained analytic release leaves room for one fenced work
+        // slice before the next frame. Sampled releases need that time
+        // for progressive grid capture instead.
+        !self.navigating()
+            && (self.project.pending_base.is_none()
+                || self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.selection_active() || r.model_patch_bounds().is_some()))
     }
 
     fn can_schedule_background_stream(&self) -> bool {
@@ -2175,6 +2257,99 @@ impl App {
     }
 
     fn present_scene(&mut self, frame_started: Instant, output: ViewOutput) -> bool {
+        // A held part brush can reuse its last image. Changes to the brush
+        // invalidate sculpt_trace before presentation. Use the spare frames
+        // for the next local surface without competing with new samples.
+        let held_part = self.project.local.stroke.is_some() && self.sculpt_trace.is_some();
+        if !self.navigating()
+            && (!self.live_volume_preview() || held_part)
+            && self.gpu.can_present()
+            && self.stream_fence.as_ref().is_none_or(StreamFence::ready)
+        {
+            let start = self.perf.as_ref().map(Perf::now);
+            // Refinement of a disposable release grid can otherwise restart
+            // on every stroke and starve the reusable part atlas indefinitely.
+            if let Some((total, bytes, ready)) = self
+                .renderer
+                .as_mut()
+                .and_then(ClipmapRenderer::bake_part_bricks)
+            {
+                let upgraded = ready
+                    && self
+                        .renderer
+                        .as_mut()
+                        .is_some_and(ClipmapRenderer::upgrade_part_preview);
+                if upgraded {
+                    self.sculpt_trace = None;
+                }
+                if let Some(fence) = &self.stream_fence {
+                    fence.mark(&self.gpu);
+                }
+                if ready {
+                    if let (Some(perf), Some(start)) = (&self.perf, start) {
+                        perf.span(
+                            "part-cache",
+                            start,
+                            perf.now(),
+                            &[
+                                ("bricks", f64::from(total)),
+                                ("bytes", bytes as f64),
+                                ("upgraded", f64::from(upgraded)),
+                            ],
+                        );
+                    }
+                }
+            } else if let Some((edits, bricks, bytes, ready)) = self
+                .renderer
+                .as_mut()
+                .and_then(ClipmapRenderer::bake_part_surface)
+            {
+                let upgraded = ready
+                    && self
+                        .renderer
+                        .as_mut()
+                        .is_some_and(ClipmapRenderer::upgrade_part_preview);
+                if upgraded {
+                    self.sculpt_trace = None;
+                }
+                if let Some(fence) = &self.stream_fence {
+                    fence.mark(&self.gpu);
+                }
+                if let (Some(perf), Some(start)) = (&self.perf, start) {
+                    perf.span(
+                        "part-surface",
+                        start,
+                        perf.now(),
+                        &[
+                            ("edits", f64::from(edits)),
+                            ("bricks", f64::from(bricks)),
+                            ("bytes", bytes as f64),
+                            ("upgraded", f64::from(upgraded)),
+                            ("ready", f64::from(ready)),
+                        ],
+                    );
+                }
+            } else if let Some(ready) = self
+                .renderer
+                .as_mut()
+                .and_then(ClipmapRenderer::advance_model_preview)
+            {
+                if ready {
+                    self.sculpt_trace = None;
+                }
+                if let Some(fence) = &self.stream_fence {
+                    fence.mark(&self.gpu);
+                }
+                if let (Some(perf), Some(start)) = (&self.perf, start) {
+                    perf.span(
+                        "model-refine",
+                        start,
+                        perf.now(),
+                        &[("ready", f64::from(ready))],
+                    );
+                }
+            }
+        }
         if self.project.model_mode
             && (!self.navigating() || self.project.drag.is_some())
             && self.gpu.can_present()
@@ -2269,6 +2444,7 @@ impl App {
             .sculpt_dabs
             .as_ref()
             .and_then(|d| d.moving_until)
+            .or_else(|| self.project.local.stroke.as_ref()?.moving_until)
             .is_some_and(|until| frame_started < until);
         let moving_view =
             self.turn_quality_enabled && (self.navigating() || moving_pose || moving_brush);
@@ -2329,7 +2505,9 @@ impl App {
             && pipe.is_none()
             && (self.project.drag.is_some()
                 || self.live_dab_stroke()
-                || (self.project.pending_base.is_some() && renderer.selection_active())
+                || self.project.local.stroke.is_some()
+                || self.pending_local().is_some()
+                || renderer.retained_model_preview()
                 || !renderer.sculpt_volume_active()))
         .then(|| SculptTrace {
             camera,
@@ -2376,6 +2554,11 @@ impl App {
                     ("traceWidth", f64::from(trace_size.0)),
                     ("traceHeight", f64::from(trace_size.1)),
                     ("activePose", f64::from(renderer.selection_active())),
+                    ("surfaceEdits", f64::from(renderer.part_surface_edits())),
+                    (
+                        "analyticPatch",
+                        f64::from(renderer.model_patch_bounds().is_some()),
+                    ),
                     ("liveDabs", renderer.dab_preview_count() as f64),
                     (
                         "basePending",
@@ -3231,6 +3414,11 @@ impl App {
             self.sculpt_events.clear();
             return false;
         }
+        self.refresh_local_target();
+        // A mode switch must not reroute a queued part gesture to World.
+        if self.project.local.target.is_some() {
+            return self.paint_local(frame);
+        }
         let mut owns_pointer = self.sculpt_stroke;
         loop {
             if let Some(active) = self.sculpt_deformation.as_mut() {
@@ -3383,6 +3571,10 @@ impl App {
         if self.sculpt_history_actions.is_empty() {
             return;
         }
+        if self.project.local.stroke.is_some() {
+            // paint_local seals the gesture before history can pop the layer.
+            return;
+        }
         if let Some(active) = self.sculpt_deformation.as_mut() {
             // A keyboard undo during a held drag still finalizes the exact
             // target and consolidates the map if required for a later redo.
@@ -3443,6 +3635,22 @@ impl App {
             .as_mut()
             .expect("the sculpt session was checked");
         let redo = match stroke {
+            SculptStroke::Local(id) => {
+                let mut next = self.project.model.clone().expect("local model");
+                let Some(edit) = next.pop_local(id) else {
+                    return;
+                };
+                let id = id.clone();
+                match self.restore_local(next, &id, &edit) {
+                    Ok(_) => {
+                        self.sculpt_strokes.pop();
+                        self.sculpt_redo.push(SculptRedo::Local(id, edit));
+                        self.project.model_edited();
+                    }
+                    Err(e) => self.project.local.notice = Some(e),
+                }
+                return;
+            }
             SculptStroke::Model(before) => {
                 match self.replace_shape(before.clone()) {
                     Ok(after) => {
@@ -3531,6 +3739,25 @@ impl App {
             .as_mut()
             .expect("the sculpt session was checked");
         let (stroke, rejected) = match entry {
+            SculptRedo::Local(id, edit) => {
+                let next = self
+                    .project
+                    .model
+                    .as_ref()
+                    .expect("local model")
+                    .sculpted(&id, std::slice::from_ref(&edit));
+                match next.and_then(|m| self.restore_local(m, &id, &edit)) {
+                    Ok(_) => {
+                        self.sculpt_strokes.push(SculptStroke::Local(id));
+                        self.project.model_edited();
+                    }
+                    Err(e) => {
+                        self.sculpt_redo.push(SculptRedo::Local(id, edit));
+                        self.project.local.notice = Some(e);
+                    }
+                }
+                return;
+            }
             SculptRedo::Model(after) => {
                 match self.replace_shape(after.clone()) {
                     Ok(before) => {
@@ -4229,6 +4456,7 @@ impl App {
         self.sculpt_stroke = false;
         self.sculpt_radius_px = 0.0;
         self.sculpt_last_stamp = None;
+        self.project.local.stroke = None;
         self.sculpt_dabs = None;
         self.dab_inputs.clear();
         self.sculpt_deformation = None;
@@ -4342,20 +4570,27 @@ impl App {
             None
         };
         let perf_start = self.perf.as_ref().map(Perf::now);
-        self.input.borrow_mut().cancel_pointer();
+        // A release can force a full rebuild while the user is already
+        // brushing the new pose. Those queued gestures belong to the same
+        // document and must survive the renderer replacement.
+        let keep_input = preserve_history && replacement.is_some() && !self.sculpt_stroke;
+        if !keep_input {
+            self.input.borrow_mut().cancel_pointer();
+            self.sculpt_events.clear();
+            self.sculpt_history_actions.clear();
+            self.input.borrow_mut().clear_sculpt_events();
+        }
         self.next_spray = None;
         self.sculpt_stroke = false;
         self.sculpt_radius_px = 0.0;
         self.sculpt_last_stamp = None;
+        self.project.local.stroke = None;
         self.sculpt_dabs = None;
         self.dab_inputs.clear();
         self.sculpt_deformation = None;
         self.stop_model_drag();
         self.clear_sculpt_volume();
         self.set_fine_region_hold(false);
-        self.sculpt_events.clear();
-        self.sculpt_history_actions.clear();
-        self.input.borrow_mut().clear_sculpt_events();
         self.last_brush_miss = None;
         let started = Instant::now();
         let scene = self.pending_scene.take().unwrap_or(self.scene);
@@ -4685,6 +4920,9 @@ impl App {
         renderer.set_skip_finest_levels(distance_hold as u32);
         if let Some(stream) = renderer.stream_mut() {
             stream.set_distance_held_levels(distance_hold);
+            if sculpt {
+                stream.set_model_proof_budget(Some(Duration::from_millis(4)));
+            }
             stream.set_prefer_small_regional_recenters(stream.clipmap().region_levels() > 1);
             stream.set_prioritize_edit_regions(
                 input::query_param("perf_brush_region_priority").as_deref() != Some("0"),

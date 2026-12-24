@@ -21,10 +21,61 @@ export function installModelEditor({version, busy, settled}) {
   });
   const expanded = new Set();
   const messages = [];
-  let workspace, project, revision, model, selected, modeling, pressPoint, serialized;
+  let workspace, project, revision, model, selected, modeling, pressPoint, serialized, sculptId;
   let tool = 'Move', axis = 2, instance = 0, proposal, pending, toast;
   const source = () => JSON.parse(workspace.shape_source() ?? 'null');
   const planner = geometry(version);
+  // Keep the worker independent of selection planning. Allow the last
+  // completed prefix to serve new input while a longer run is processing.
+  const partPlanner = geometry(version);
+  const brickPlanner = geometry(version);
+  let brickJob;
+  async function prepareBricks() {
+    const id = modeling ? selected : sculptId;
+    const part = id && pathTo(model,id).at(-1);
+    if (!part || (modeling && !part.sculpt?.length)) return;
+    // Ignore only this part's own placement and brush layer. A changed
+    // descendant, including a sculpt on a child, is a different solid.
+    const key = JSON.stringify({...part,center:null,rotate:null,mirror:null,sculpt:null});
+    if (brickJob?.key === key) return;
+    if (brickJob?.planning) brickPlanner.cancel();
+    const job = brickJob = {key, planning:true};
+    const source = serialized;
+    try {
+      const words = await brickPlanner.partBricks(source,id,workspace.part_spacing());
+      if (brickJob === job && words.length)
+        workspace.install_part_bricks(id,source,words);
+    } catch (error) {
+      if (brickJob === job) console.warn('Part brick cache unavailable',error);
+    } finally { job.planning = false; }
+  }
+  let warpJob, warpRequest;
+  function prepareWarps() {
+    const id = sculptId;
+    const edits = id && pathTo(model,id).at(-1)?.sculpt;
+    if (!edits || edits.length < 2) return;
+    const tail = edits.at(-1).action;
+    if (!tail.grab && !tail.pinch && edits.length > 2 && warpRequest?.id === id) return;
+    if (warpRequest?.source === serialized && warpRequest.id === id) return;
+    const job = warpRequest = {source:serialized,id,project};
+    if (warpJob) return;
+    async function run(next) {
+      warpJob = next;
+      try {
+        const words = await partPlanner.partWarps(next.source,next.id,workspace.part_spacing());
+        if (warpJob === next && next.project === project && sculptId === next.id)
+          workspace.install_part_warps(next.id,next.source,words);
+      } catch (error) {
+        if (warpJob === next) console.warn('Part deformation cache unavailable',error);
+      } finally {
+        if (warpJob === next) {
+          warpJob = undefined;
+          if (warpRequest && warpRequest !== next) run(warpRequest);
+        }
+      }
+    }
+    run(job);
+  }
   let preparation;
   function prepareSelection() {
     const id = modeling && selected;
@@ -95,8 +146,37 @@ export function installModelEditor({version, busy, settled}) {
       tree.querySelector('[aria-pressed=true]')?.scrollIntoView({block:'nearest'});
     }
   }
+  function chooseSculpt(id) {
+    try { workspace.sculpt_target(id ?? ''); }
+    catch (error) { hint(String(error)); return; }
+    sculptId = id;
+    showTree(false);
+    select(id || selected);
+    const linked = pathTo(model,id).some(p => p.mirror);
+    hint(!id ? 'World strokes stay in place when parts move.' :
+      linked ? 'Sculpt either copy. Linked copies update together.' :
+      'Strokes will move with ' + title(id) + '.');
+  }
   function drawTree() {
     tree.replaceChildren();
+    tree.setAttribute('aria-label', modeling ? 'Model parts' : 'Sculpt target');
+    if (!modeling) {
+      const label = document.createElement('strong');
+      label.textContent = 'Sculpt on';
+      tree.append(label);
+      for (const id of [null, ...(selected ? [selected] : [])]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.sculptTarget = id ?? 'world';
+        button.textContent = id ? title(id) + ' · Selected' : 'World';
+        button.onclick = () => chooseSculpt(id);
+        press(button, id ? sculptId === id : !sculptId);
+        tree.append(button);
+      }
+      const note = document.createElement('p');
+      note.textContent = 'World strokes stay in place. Part strokes move with the part and its linked copies.';
+      tree.append(note);
+    }
     function draw(parts, depth) {
       for (const part of parts) {
         const row = document.createElement('div');
@@ -114,9 +194,17 @@ export function installModelEditor({version, busy, settled}) {
         item.dataset.part = part.id;
         item.textContent = title(part.id);
         item.title = part.id + ' · ' + part.op + ' ' + part.shape;
-        press(item, selected === part.id);
+        if (part.sculpt?.length) {
+          const badge = document.createElement('span');
+          badge.className = 'me-layer';
+          badge.textContent = part.sculpt.length;
+          badge.title = part.sculpt.length + (part.sculpt.length === 1 ? ' local edit' : ' local edits');
+          item.append(badge);
+        }
+        press(item, (modeling ? selected : sculptId) === part.id);
         item.onclick = () => {
           if (part.parts) expanded.add(part.id);
+          if (!modeling) return chooseSculpt(part.id);
           select(part.id);
           if (innerWidth < 720) showTree(false);
         };
@@ -134,8 +222,18 @@ export function installModelEditor({version, busy, settled}) {
     const path = pathTo(model, id), part = path.at(-1);
     selected = part?.id;
     prepareSelection();
+    // Keep an older matching surface under the next gesture. The
+    // displacement worker remains a fallback during atlas warm-up.
+    const surfaceId = modeling ? selected : sculptId;
+    if (!workspace.request_part_surface(surfaceId ?? '')) prepareWarps();
+    prepareBricks();
     for (const parent of path.slice(0,-1)) expanded.add(parent.id);
-    crumb.querySelector('span').textContent = part ? path.map(p => title(p.id)).join('  ›  ') : 'Parts';
+    const label = modeling ? (part ? path.map(p => title(p.id)).join('  ›  ') : 'Parts')
+      : 'Target · ' + (sculptId ? title(sculptId) : 'World');
+    crumb.querySelector('span').textContent = label;
+    crumb.title = modeling ? 'Browse model parts' : 'Choose where to sculpt';
+    crumb.setAttribute('aria-label', label);
+    crumb.classList.toggle('me-local', Boolean(!modeling && sculptId));
     target.hidden = !part;
     target.textContent = part ? title(part.id) + ' ×' : '';
     target.title = part ? title(part.id) + ' · Clear selection' : '';
@@ -200,6 +298,7 @@ export function installModelEditor({version, busy, settled}) {
     revision = workspace.model_changes();
     serialized = workspace.shape_source();
     model = JSON.parse(serialized ?? 'null');
+    if (sculptId && !pathTo(model,sculptId).length) sculptId = null;
     select(id);
   }
   function mode(value) {
@@ -209,7 +308,7 @@ export function installModelEditor({version, busy, settled}) {
     ui.toggleAttribute('data-modeling',value);
     press($('mode-model'),value);
     press($('mode-sculpt'),!value);
-    crumb.parentElement.hidden = !value || !model;
+    crumb.parentElement.hidden = !model;
     showTree(false);
     select(selected);
     hint(value && !selected ? (model ? 'Click a part to edit  ·  Drag to orbit' : 'Describe a new model in chat to start a separate project.') : '', !model);
@@ -217,6 +316,11 @@ export function installModelEditor({version, busy, settled}) {
   }
   $('mode-model').onclick = () => mode(true);
   $('mode-sculpt').onclick = () => mode(false);
+  $('sculpt-this-part').onclick = () => {
+    if (!selected || proposal) return;
+    mode(false);
+    chooseSculpt(selected);
+  };
   target.onclick = () => select();
   crumb.onclick = () => showTree(tree.hidden);
   for (const button of editor.querySelectorAll('[data-tool]')) {
@@ -353,14 +457,20 @@ export function installModelEditor({version, busy, settled}) {
       if (workspace.shape_source() !== serialized) sync();
       else if (modeling && selected) prepareSelection();
     }
+    const notice = workspace?.take_sculpt_notice();
+    if (notice) hint(notice);
   },120);
 
   return {open(viewer, id, reopened) {
     if (project === id && !reopened) return;
+    warpJob = warpRequest = undefined;
+    partPlanner.cancel();
+    brickJob = undefined;
+    brickPlanner.cancel();
     workspace = viewer;
     project = id;
     pending?.abort();
-    pending = proposal = selected = pressPoint = null;
+    pending = proposal = selected = pressPoint = sculptId = null;
     input.value = '';
     log.replaceChildren();
     messages.length = 0;

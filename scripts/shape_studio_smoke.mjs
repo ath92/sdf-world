@@ -53,6 +53,443 @@ export async function shapeStudioSmoke({ send, waitFor, width, height, out, args
   await new Promise(resolve => setTimeout(resolve, 750));
   await capture('');
   assert(await evaluate('!!document.querySelector("#sculpt-ui[data-modeling]")'));
+  if (args.has('grab-followup')) {
+    const target = args.get('grab-followup');
+    assert(['head', 'world'].includes(target) && example === 'elephant' && width === 1280 &&
+      height === 720 && await evaluate('!!window.__sdfPerf'),
+      'Use --grab-followup head or world with desktop elephant, perf=1 and 1280 × 720');
+    const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const mouse = (type, x, y) => send('Input.dispatchMouseEvent', {
+      type, x, y, button:'left', buttons:type === 'mouseReleased' ? 0 : 1, clickCount:1,
+    });
+    const setSize = value => evaluate(`(() => {
+      const field = document.querySelector('#sculpt-size');
+      field.value = ${value};
+      field.dispatchEvent(new Event('input', {bubbles:true}));
+    })()`);
+    const head = 'sdfShapes.current().parts.find(p => p.id === "head")';
+    const frame = '__sdfPerf.snapshot().filter(s => s.kind.startsWith("render-")).at(-1)';
+    await wait('!/refining|updating/.test(document.querySelector("#sculpt-lod-stats").innerText)');
+    if (target === 'head') {
+      await click('#part-path');
+      await click('[data-part="head"]');
+      await click('#sculpt-this-part');
+    } else {
+      await click('#mode-sculpt');
+    }
+    await click('#sculpt-grab');
+    await setSize(80);
+    await pause(250);
+    if (args.has('head-detail')) {
+      assert.equal(target, 'head');
+      await mouse('mousePressed',614,303);
+      await mouse('mouseMoved',674,313);
+      await pause(140);
+      await mouse('mouseReleased',674,313);
+      await wait('__sdfStrokes === 1');
+      await click('#sculpt-add');
+      await setSize(32);
+      await pause(100);
+      const press = await evaluate('performance.now()');
+      await mouse('mousePressed',647,292);
+      await wait(`__sdfPerf.snapshot().some(s => s.kind === "local-sculpt" && s.start >= ${press} && !s.released)`);
+      await pause(150);
+      const held = await evaluate(frame);
+      await capture('-dab');
+      await mouse('mouseReleased',647,292);
+      await wait('__sdfStrokes === 2');
+      await wait(`${frame} && !${frame}.basePending && !${frame}.refining && ${frame}.revision >= 2`);
+      await capture('-dab-settled');
+      await click('#mode-model');
+      await wait('__sdfPerf.snapshot().some(s => s.kind === "selection-bake" && s.ready)');
+      const [x,y] = await evaluate(`(() => {
+        const r = document.querySelector('[data-handle="0"] circle:last-child').getBoundingClientRect();
+        return [r.x+r.width/2,r.y+r.height/2];
+      })()`);
+      await evaluate('__sdfPerf.clear()');
+      await mouse('mousePressed',x,y);
+      for (let i=1;i<=16;i++) {
+        await mouse('mouseMoved',x-2*i,y);
+        await pause(17);
+      }
+      await pause(180);
+      await capture('-moving');
+      const release = await evaluate('performance.now()');
+      await mouse('mouseReleased',x-32,y);
+      await wait('__sdfStrokes === 3');
+      await pause(125);
+      const early = await evaluate(frame);
+      await capture('-released');
+      await wait(`${frame} && !${frame}.basePending && ${frame}.revision >= 3`);
+      const published = await evaluate(frame);
+      await capture('-published');
+      await wait(`${frame} && !${frame}.refining && !${frame}.basePending`);
+      const settled = await evaluate(frame);
+      await capture('-settled');
+      const poses = await evaluate('__sdfPerf.snapshot().filter(s=>s.kind==="model-preview").map(s=>[s.cached,s.gridSide, s.ms])');
+      const stats = await evaluate(`(() => {
+        const events = __sdfPerf.snapshot();
+        const steps = events.filter(s => s.kind === 'stream');
+        const sum = name => Math.round(steps.reduce((n,s) => n+s[name],0));
+        return {steps:steps.length, rendered:events.filter(s=>s.kind==='render-submit').length,
+          maxStreamMs:Math.max(...steps.map(s=>s.ms)), planning:sum('planMs'), baked:sum('baked'),
+          admission:sum('recenterMs'), between:sum('betweenFrames'), published:sum('published'),
+          batches:steps.filter(s=>s.baked).length, maxBatch:Math.max(...steps.map(s=>s.baked)),
+          workers:events.filter(s=>s.kind==='edit-worker-plan').length};
+      })()`);
+      console.log({held,early,published,settled,poses,stats,publicationMs:published.end-release,settledMs:settled.end-release});
+      assert.equal(held.analyticPatch, 1);
+      assert(poses.length && poses.every(([cached, side]) => cached && !side));
+      assert.equal(early.activePose, 1);
+      assert.equal(published.activePose, 1);
+      assert.equal(settled.activePose, 0);
+      // Start sculpting the moved surface before its coarse publication.
+      await evaluate(`(() => {
+        const field = document.querySelector('input[aria-label="Move X"]');
+        field.value = '0.15';
+        field.dispatchEvent(new Event('change'));
+      })()`);
+      await wait('__sdfStrokes === 4');
+      await click('#sculpt-this-part');
+      await click('#sculpt-add');
+      await mouse('mousePressed',647,292);
+      await wait(`${frame}?.analyticPatch === 1 && ${frame}.basePending === 1`);
+      await capture('-immediate');
+      await mouse('mouseReleased',647,292);
+      await wait('__sdfStrokes === 5');
+      await wait(`${frame}?.revision >= 5 && !${frame}.basePending && !${frame}.refining`);
+      assert.equal(await evaluate(head + '.center[0]'), 0.15);
+      assert.equal(await evaluate(head + '.sculpt.length'), 3);
+      assert(await evaluate(head + '.sculpt.at(-1).action.add'));
+      assert.equal(await evaluate(frame + '.analyticPatch'), 0);
+      await capture('-immediate-settled');
+      assert.deepEqual(exceptions, []);
+      return;
+    }
+    const pacing = args.has('bake-pacing');
+    if (args.has('warm-part')) {
+      assert.equal(target, 'head');
+      await wait(`__sdfPerf.snapshot().some(s => s.kind === 'part-cache')`);
+    }
+    const sweep = async () => {
+      for (let i=0; i<42; i++) {
+        await send('Input.dispatchMouseEvent', {type:'mouseMoved', buttons:0,
+          x:477+8*i, y:291+Math.round(22*Math.cos(i/4))});
+        await pause(21);
+      }
+      await pause(120);
+    };
+    if (pacing) {
+      assert.equal(target, 'head');
+      await evaluate(`(() => {
+        __sdfPerf.clear();
+        window.bakeFrames = [];
+        // The performance ring only retains 4096 events. Snapshots share
+        // event objects, so the set deduplicates successive reads.
+        window.bakeEvents = new Set();
+        window.collectBake = () => {
+          for (const s of __sdfPerf.snapshot()) {
+            if (s.kind === 'stream' || s.kind === 'model-refine' || s.kind.startsWith('part-') || s.kind === 'local-sculpt') bakeEvents.add(s);
+          }
+        };
+        window.bakePoll = setInterval(collectBake, 1000);
+        const record = () => {
+          bakeFrames.push(performance.now());
+          window.bakeTimer = requestAnimationFrame(record);
+        };
+        record();
+      })()`);
+    }
+    const count = Number(args.get('pulls') ?? (pacing ? 5 : target === 'head' ? 10 : 3));
+    assert(Number.isInteger(count) && count > 0 && count <= 20);
+    for (let i=0; i<count; i++) {
+      const x = i%2 ? 674 : 614, end = 1288-x;
+      await mouse('mousePressed',x,303);
+      await pause(45);
+      await mouse('mouseMoved',end,313);
+      await pause(145);
+      await mouse('mouseReleased',end,313);
+      await wait(`__sdfStrokes === ${i+1}`);
+      if (pacing) await sweep();
+    }
+    if (args.has('dump-pulls')) writeFileSync(out + '.json',JSON.stringify(await evaluate('sdfShapes.current()')));
+    await click('#sculpt-add');
+    await setSize(32);
+    await pause(60);
+    const press = await evaluate('performance.now()');
+    await mouse('mousePressed',647,292);
+    // A World dab must use a live patch even with Grabs in the queue.
+    if (target === 'world') await wait(frame + '?.liveDabs === 1');
+    else await wait(`__sdfPerf.snapshot().some(s => s.kind === "local-sculpt" && s.start >= ${press} && !s.released && (s.gridSide || ${frame}?.analyticPatch))`);
+    await pause(160);
+    if (!pacing && target === 'head') {
+      console.log(await evaluate(`(() => {
+        const events = __sdfPerf.snapshot();
+        const samples = events.filter(s => s.kind === 'local-sculpt' && !s.released);
+        const elapsed = s => Math.round(s.start - samples[0].start);
+        return { previews: samples.map(s => [elapsed(s), s.gridSide, s.surfaceEdits]),
+          ready: events.filter(s => s.kind === 'part-cache' || (s.kind === 'part-surface' && s.ready))
+            .map(s => [elapsed(s), s.edits ?? 0]) };
+      })()`));
+    }
+    if (!pacing || args.has('surface-detail')) await capture('-held');
+    await mouse('mouseReleased',647,292);
+    await wait(`__sdfStrokes === ${count+1}`);
+    if (pacing) {
+      // Screenshots can block rAF. Collect timings before any readback.
+      // Publishing may combine multiple gestures into one scene revision.
+      // Require a frame after this release, not a revision per gesture.
+      const released = await evaluate('performance.now()');
+      await wait(`${frame}?.end >= ${released} && !${frame}.basePending && !${frame}.refining`);
+      const result = await evaluate(`(() => {
+        cancelAnimationFrame(bakeTimer);
+        clearInterval(bakePoll);
+        collectBake();
+        const events = [...bakeEvents];
+        const gaps = bakeFrames.slice(1).map((t,i) => t-bakeFrames[i]);
+        const steps = events.filter(s => s.kind === 'stream');
+        const slices = events.filter(s => s.kind === 'model-refine');
+        const samples = events.filter(s => s.kind === 'local-sculpt' && !s.released);
+        // Correlation only. The queue may still contain unrelated work.
+        const batches = events.filter(s => s.kind === 'part-surface');
+        const nearBatch = gaps.filter((gap,i) => gap > 50 && batches.some(s =>
+          s.start >= bakeFrames[i]-35 && s.start <= bakeFrames[i+1]));
+        return { frames:gaps.length, maxGapMs:Math.max(...gaps),
+          gapsNearSurfaceBake:nearBatch.length, surfaceBatches:batches.length,
+          over50:gaps.flatMap((gap,i) => gap>50 ? [[Math.round(gap),samples.filter(s => s.start<=bakeFrames[i+1]).length]] : []),
+          warpCaches:events.filter(s=>s.kind==='part-warp-cache').map(s=>[s.maps,s.error,s.bytes,s.ms]),
+          partCaches:events.filter(s=>s.kind==='part-cache').map(s=>[s.bricks,s.bytes,Math.round(s.end-bakeFrames[0])]),
+          upgraded:events.filter(s=>s.upgraded).length,
+          maxSurfaceMs:Math.max(0,...events.filter(s=>s.kind==='part-surface').map(s=>s.ms)),
+          surfaces:events.filter(s=>s.kind==='part-surface' && s.ready).map(s=>[s.edits,s.bricks,s.bytes,Math.round(s.end-bakeFrames[0])]),
+          samples:samples.map(s=>[s.gridSide,s.ms,s.cachedBricks,s.surfaceEdits]),
+          analyticSamples:samples.filter(s => !s.gridSide).length,
+          sampledGrids:samples.filter(s => s.gridSide).length,
+          gapsOver50:gaps.filter(t => t>50).length,
+          maxStreamMs:Math.max(...steps.map(s => s.ms)),
+          maxAdmissionMs:Math.max(...steps.map(s => s.recenterMs)),
+          slices:slices.length, sharpened:slices.filter(s => s.ready).length };
+      })()`);
+      console.log(result);
+      assert(result.analyticSamples + result.sampledGrids >= count + 1);
+      // An older grid can be retired by the next detailed preview before
+      // its last slice. Check the surviving preview and the final edit.
+      if (result.samples.at(-1)[0]) assert(result.slices > 0 || result.upgraded);
+      if (count >= 5) {
+        const last = result.samples.at(-1);
+        assert.equal(last[0],0,'Follow-up dab lost the detailed field');
+        assert(last[3] >= count-2,'Expected a recent deformed surface beneath the dab');
+        assert(result.samples.every(([, , ,prefix],i)=>prefix<=i),'Used a future layer');
+      }
+      assert(result.samples.some(([side, ,cached]) => !side && cached) || count < 4,
+        'Expected a warm part brickmap during repeated pulls');
+      assert.equal(await evaluate(frame + '.analyticPatch'),0);
+      assert.equal(await evaluate(head + '.sculpt.length'), count + 1);
+      assert(await evaluate(head + '.sculpt.at(-1).action.add'));
+      await capture('-settled');
+      if (args.has('surface-detail')) {
+        await click('#mode-model');
+        await evaluate(`(() => {
+          const field = document.querySelector('input[aria-label="Move X"]');
+          field.value = '0.25';
+          field.dispatchEvent(new Event('change'));
+        })()`);
+        await wait(`${head}.center[0] === 0.25 && ${frame}.basePending && ${frame}.surfaceEdits >= ${count-2}`);
+        await capture('-moved');
+        await wait(`!${frame}.basePending && !${frame}.refining`);
+        await capture('-moved-settled');
+        await click('#sculpt-undo');
+        await wait(head + '.center[0] === 0');
+        await click('#sculpt-undo');
+        await wait(`${head}.sculpt.length === ${count}`);
+        await click('#sculpt-redo');
+        await wait(`${head}.sculpt.length === ${count+1}`);
+        assert(await evaluate(head + '.sculpt.at(-1).action.add'));
+        console.log('Deformed surface Move, undo and redo passed');
+      }
+      assert.deepEqual(exceptions, []);
+      return;
+    }
+    await capture('-released');
+    if (target === 'world') {
+      assert(await evaluate(`${frame}.liveDabs > 0 || ${frame}.revision === ${count+1}`));
+      await wait(`${frame}.revision === ${count+1} && !${frame}.liveDabs`);
+      assert.equal(await evaluate('__sdfEdits'), 1);
+    } else {
+      const edits = await evaluate(head + '.sculpt');
+      assert(edits.length === count+1 && edits.at(-1).action.add);
+      assert(edits.slice(0,count).every(e => e.action.grab));
+    }
+    await evaluate('__sdfPerf.clear()');
+    await sweep();
+    const picks = await evaluate('__sdfPerf.snapshot().filter(s => s.kind === "cursor-pick" && !s.reused).map(s => s.ms)');
+    assert(picks.length > 10);
+    picks.sort((a,b) => a-b);
+    console.log({target, count, samples:picks.length, pickP95Ms:picks[Math.floor(picks.length*.95)]});
+    if (target === 'head') {
+      await wait(`${frame} && !${frame}.basePending`);
+      assert(await evaluate(head + '.sculpt.at(-1).action.add'));
+    }
+    await capture('-published');
+    assert.deepEqual(exceptions, []);
+    return;
+  }
+  if (args.has('part-sculpt') && args.has('touch')) {
+    assert(example === 'elephant' && width === 390 && height === 844);
+    const tap = async (x, y) => {
+      await send('Input.dispatchTouchEvent', {type:'touchStart', touchPoints:[{x,y,id:0}]});
+      await send('Input.dispatchTouchEvent', {type:'touchEnd', touchPoints:[]});
+    };
+    const tapControl = async selector => {
+      const [x,y,visible] = await evaluate(`(() => {
+        const e = document.querySelector('${selector}');
+        e.scrollIntoView({block:'nearest'});
+        const r = e.getBoundingClientRect();
+        const x = r.x + r.width/2, y = r.y + r.height/2;
+        return [x, y, e.contains(document.elementFromPoint(x,y))];
+      })()`);
+      assert(visible, selector + ' is covered');
+      await tap(x,y);
+    };
+    await tapControl('#mode-sculpt');
+    await wait('!document.querySelector("#sculpt-ui[data-modeling]")');
+    await tapControl('#part-path');
+    await wait('!document.querySelector("#part-tree").hidden');
+    await tapControl('[data-part="head"]');
+    const onHead = 'document.querySelector("#part-path").textContent.includes("Target · Head")';
+    await wait(onHead);
+    await tap(195,374);
+    await wait('sdfShapes.current().parts.find(p => p.id === "head").sculpt?.length === 1');
+    await tapControl('#mode-model');
+    await wait('!document.querySelector("#part-tools").hidden');
+    await capture('-touch-model');
+    await tapControl('#sculpt-this-part');
+    await wait(onHead);
+    assert.deepEqual(exceptions, []);
+    console.log('Touch target picker, local Head stroke and Sculpt this part passed');
+    return;
+  }
+  if (args.has('part-sculpt')) {
+    assert(example === 'elephant' && width === 1280 && height === 720,
+      'Use --shape-studio elephant --part-sculpt --width 1280 --height 720');
+    const head = 'sdfShapes.current().parts.find(p => p.id === "head")';
+    const ear = head + '.parts.find(p => p.id === "ear")';
+    const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const mouse = (type, x, y) => send('Input.dispatchMouseEvent', {
+      type, x, y, button:'left', buttons:type === 'mouseReleased' ? 0 : 1, clickCount:1,
+    });
+    const stamp = async (x,y) => {
+      await mouse('mousePressed',x,y);
+      await mouse('mouseReleased',x,y);
+    };
+    await click('#part-path');
+    await click('[data-part="head"]');
+    await click('[data-part="ear"]');
+    await click('#sculpt-this-part');
+    await wait('document.querySelector("#part-path").textContent.includes("Target · Ear")');
+    await click('#sculpt-add');
+    await pause(250);
+    await stamp(635,315);
+    await wait('document.querySelector("#model-hint").textContent.includes("visible surface")');
+    assert.deepEqual(await evaluate('sdfShapes.current()'), source);
+    await stamp(485,305);
+    await wait(ear + '.sculpt?.length === 1');
+    await click('#sculpt-subtract');
+    await pause(150);
+    await stamp(783,305);
+    await wait(ear + '.sculpt?.length === 2');
+    await capture('-ears');
+    const edits = await evaluate(ear + '.sculpt');
+    assert(edits[0].action.add && edits[1].action.cut);
+    assert(edits.every(e => Math.abs(e.center[0]) < 1.6 && !e.axes));
+    await click('#part-path');
+    await click('[data-part="head"]');
+    await click('#sculpt-grab');
+    await pause(200);
+    await mouse('mousePressed',625,321);
+    await mouse('mouseMoved',605,325);
+    await pause(300);
+    await capture('-held');
+    await mouse('mouseReleased',605,325);
+    await wait(head + '.sculpt?.[0]?.action.grab != null');
+    await click('#mode-model');
+    const numeric = (name, value) => evaluate(`(() => {
+      const field = document.querySelector('input[aria-label="${name}"]');
+      field.value = '${value}';
+      field.dispatchEvent(new Event('change'));
+    })()`);
+    await numeric('Move X', 0.45);
+    await wait(head + '.center[0] === 0.45');
+    await capture('-moved');
+    const moved = await evaluate('sdfShapes.current()');
+    assert.equal(await evaluate('window.__sdfEdits'), 0);
+    await click('#sculpt-undo');
+    await wait(head + '.center[0] === 0');
+    await click('#sculpt-undo');
+    await wait('!' + head + '.sculpt');
+    await click('#sculpt-redo');
+    await wait(head + '.sculpt?.length === 1');
+    await click('#sculpt-redo');
+    await wait(head + '.center[0] === 0.45');
+    assert.deepEqual(await evaluate('sdfShapes.current()'), moved);
+    await click('[data-tool="Rotate"]');
+    await numeric('Rotate Z', 12);
+    await wait(head + '.rotate[2] === 12');
+    const before = await evaluate(head + '.sculpt[0]');
+    await click('[data-tool="Scale"]');
+    await numeric('Scale Factor', 1.1);
+    await wait(head + '.sculpt[0].radius > ' + before.radius);
+    const scaled = await evaluate(head + '.sculpt[0]');
+    const close = (x,y) => assert(Math.abs(x-y) < 1e-10);
+    close(scaled.radius, before.radius * 1.1);
+    for (let i=0; i<3; i++) {
+      close(scaled.center[i], before.center[i] * 1.1);
+      close(scaled.action.grab.delta[i], before.action.grab.delta[i] * 1.1);
+    }
+    const scaledEar = await evaluate(ear + '.sculpt');
+    close(scaledEar[0].radius, edits[0].radius * 1.1);
+    close(scaledEar[1].action.cut.blend, edits[1].action.cut.blend * 1.1);
+    const transformed = await evaluate('sdfShapes.current()');
+    await click('#mode-sculpt');
+    await click('#part-path');
+    await click('[data-sculpt-target="world"]');
+    await click('#sculpt-add');
+    await pause(250);
+    await stamp(640,320);
+    await wait('window.__sdfEdits === 1');
+    assert.deepEqual(await evaluate('sdfShapes.current()'), transformed);
+    await evaluate(`(async () => {
+      const { BrowserProjects, projectFile, unpackModel } = await import('./pkg/project_store.js');
+      const store = new BrowserProjects();
+      for (let i=0; i<200; i++) {
+        const saved = await store.load(${project});
+        const words = await unpackModel(saved);
+        const prefix = 2 + Math.ceil(words[1]/4);
+        if (words[prefix+2] === words[prefix+1]+1) {
+          const files = new DataTransfer();
+          files.items.add(new File([projectFile(saved)], 'layers.sdfworld'));
+          const picker = document.querySelector('#project-import');
+          picker.files = files.files;
+          picker.dispatchEvent(new Event('change'));
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve,200));
+      }
+      throw Error('Mixed layers failed to autosave');
+    })()`);
+    await wait(`!!${project} && ${project} !== '${original}' && !document.querySelector('dialog[open]')`);
+    assert.deepEqual(await evaluate('sdfShapes.current()'), transformed);
+    await evaluate('window.beforeShapeReload = true');
+    await send('Page.reload');
+    await wait('!window.beforeShapeReload && !!window.sdfShapes?.current() && window.__sdfFrames > 3');
+    assert.deepEqual(await evaluate('sdfShapes.current()'), transformed);
+    await click('#mode-sculpt');
+    assert(await evaluate('document.querySelector("#part-path").textContent.includes("Target · World")'));
+    await capture('-reload');
+    assert.deepEqual(exceptions, []);
+    console.log('Part-local ears, Grab, Move, Rotate, Scale, history, World, import and reload passed');
+    return;
+  }
   if (args.has('brush-drag-bench')) {
     assert(example === 'elephant' && !args.has('touch') && await evaluate('!!window.__sdfPerf'),
       'Use --brush-drag-bench with desktop elephant and perf=1');

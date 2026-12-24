@@ -48,6 +48,8 @@ export function geometry(version) {
   }
   return {
     cancel,
+    partBricks: (model, id, spacing) => call('shape_part_bricks', json(model), id, spacing),
+    partWarps: (model, id, spacing) => call('shape_part_warps', json(model), id, spacing),
     selection: (model, id, spacing, reuse = 0) => model instanceof Uint32Array
       ? call('shape_project_selection', model, id, spacing, reuse)
       : call('shape_selection', json(model), id, spacing, reuse),

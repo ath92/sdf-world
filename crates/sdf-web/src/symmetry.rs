@@ -228,6 +228,7 @@ impl Overlay {
         view: SculptView,
         symmetry: Symmetry,
         guides: bool,
+        pose: sdf_core::Mat4,
         bounds: Aabb,
         brush: Option<(Vec3, f64)>,
         subtract: bool,
@@ -263,7 +264,7 @@ impl Overlay {
         let up = right.cross(forward);
         let focal = shown_height / (2.0 * (camera.fov_y * 0.5).tan());
         let project = |p: Vec3| {
-            let offset = p - camera.eye;
+            let offset = pose.transform_point3(p) - camera.eye;
             let depth = offset.dot(forward);
             (depth > 0.01).then(|| {
                 (

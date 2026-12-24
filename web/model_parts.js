@@ -20,6 +20,13 @@ export function scalePart(part, factor, child = false) {
   for (const key of ['a', 'b', 'half', 'radii']) if (part[key]) part[key] = scaled(part[key]);
   if (part.points) part.points = part.points.map(scaled);
   if (part.grid) part.grid.pitch = scaled(part.grid.pitch);
+  for (const edit of part.sculpt ?? []) {
+    edit.center = scaled(edit.center);
+    edit.origin = scaled(edit.origin);
+    edit.radius *= factor;
+    if (edit.action.grab) edit.action.grab.delta = scaled(edit.action.grab.delta);
+    for (const dab of [edit.action.add, edit.action.cut]) if (dab) dab.blend *= factor;
+  }
   for (const nested of part.parts ?? []) scalePart(nested, factor, true);
 }
 

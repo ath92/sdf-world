@@ -572,6 +572,11 @@ impl Input {
         self.sculpt_events.push(event);
     }
 
+    pub fn finish_brush_input(&mut self) -> Vec<SculptEvent> {
+        self.cancel_pointer();
+        std::mem::take(&mut self.sculpt_events)
+    }
+
     pub fn pending_sculpt_input(&self) -> bool {
         !self.sculpt_events.is_empty()
             || self.undo
