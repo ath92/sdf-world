@@ -1,0 +1,72 @@
+/* Canvas-first modeling and persistent selection-aware composer. */
+#model-editor [hidden], #sculpt-ui[data-modeling] .sculpt-dock,
+#sculpt-ui[data-modeling] .sculpt-popover:not(.sculpt-help) { display:none !important; }
+#view:has(~ #sculpt-ui[data-modeling]) { cursor:default !important; }
+#sculpt-ui:has(#agent-preview:not([hidden])) .sculpt-history { pointer-events:none; opacity:.5; }
+#model-editor { --edge:var(--sculpt-edge); --orange:#f38228; }
+#model-editor .me-card, .me-parts, #model-hint { position:absolute; pointer-events:auto; }
+#model-editor .me-card { background:var(--sculpt-cream); border-radius:24px; padding:6px; box-shadow:var(--sculpt-panel-shadow); }
+#model-editor svg:not(#part-gizmo) { width:20px; height:20px; stroke:currentColor; stroke-width:2; fill:none; stroke-linecap:round; stroke-linejoin:round; flex:none; }
+#model-editor button { flex:none; background:none; box-shadow:none; padding:8px 12px; min-height:36px; display:inline-flex; align-items:center; justify-content:center; gap:7px; white-space:nowrap; }
+#model-editor button:hover { background:#e9d8bd90; }
+#model-editor button[aria-pressed=true] { background:linear-gradient(#ffdaa3,#ffc179); box-shadow:inset 0 1px 3px #bb6b2b35; }
+#model-editor .me-modes { display:flex; left:50%; transform:translateX(-50%); top:var(--edge); border-radius:28px; }
+.me-parts { left:var(--edge); top:calc(var(--edge) + 63px); }
+#model-editor #part-path { max-width:min(400px, 85vw); height:43px; padding:0 15px; border-radius:24px; background:var(--sculpt-cream); box-shadow:var(--sculpt-control-shadow); }
+#part-path span { overflow:hidden; text-overflow:ellipsis; }
+#model-editor #part-path svg:last-child { width:15px; }
+#model-editor #part-tree { position:relative; margin-top:8px; width:min(286px,88vw); padding:10px; max-height:calc(100dvh - 240px); overflow:auto; overscroll-behavior:contain; }
+#part-tree div { display:flex; }
+#model-editor #part-tree button:first-child { box-shadow:none; width:28px; padding:0; font-size:21px; }
+#model-editor #part-tree button[data-part] { justify-content:flex-start; flex:1; min-width:0; overflow:hidden; text-align:left; white-space:normal; overflow-wrap:anywhere; padding:6px 9px; border-radius:12px; }
+#model-editor #part-tools { bottom:var(--sculpt-bottom); right:var(--edge); width:302px; padding:8px; }
+.me-tools, #part-values, #part-values label { display:flex; align-items:center; }
+#model-editor .me-tools button, #part-values label { flex:1; min-width:0; }
+#part-values { padding:7px 4px 1px; gap:7px; font-size:13px; font-weight:650; }
+#part-values label { gap:3px; }
+#model-editor #part-values button { padding:3px; min-width:20px; min-height:28px; border-radius:7px; }
+#model-editor #part-values input { width:100%; min-width:0; height:31px; border:1px solid #d5bd99; background:#fffaf0; padding:4px; border-radius:9px; font-variant-numeric:tabular-nums; appearance:textfield; }
+#part-values input::-webkit-inner-spin-button { appearance:none; }
+#model-hint, #part-readout { position:absolute; background:#4d3327ed; color:#fff9ed; border-radius:13px; padding:8px 12px; font-weight:600; pointer-events:none; }
+#model-hint { left:50%; top:calc(var(--edge) + 63px); transform:translateX(-50%); width:max-content; max-width:76vw; text-align:center; }
+#part-gizmo { position:absolute; inset:0; width:100%; height:100%; overflow:hidden; pointer-events:none; touch-action:none; }
+.part-guide { stroke:var(--orange); fill:#fff6e6; stroke-width:2.6; filter:drop-shadow(0 1px 2px #58321860); }
+.part-guide [data-handle] { pointer-events:visiblePainted; cursor:grab; touch-action:none; }
+.part-guide [data-handle]:hover { stroke:#f2690a; fill:#ffdda0; }
+.part-guide text { font:bold 12px var(--sans); text-anchor:middle; stroke:none; fill:#592f15; }
+.part-halo { fill:none; stroke:#ff922b; stroke-dasharray:5 5; stroke-width:2; }
+#model-editor .me-chat { inset-inline:0; margin-inline:auto; bottom:calc(var(--sculpt-bottom) + var(--sculpt-dock-height) + 12px); width:min(358px, 100vw - 2 * var(--edge)); border-radius:27px; padding:7px; z-index:2; }
+#sculpt-ui[data-modeling] .me-chat { bottom:var(--sculpt-bottom); }
+#agent-form { display:flex; gap:5px; align-items:center; border-radius:25px; padding:4px; background:#fffaf3; box-shadow:inset 0 1px 3px #8c664126; }
+#model-editor #chat-toggle,#model-editor #agent-send { width:37px; height:37px; border-radius:100%; padding:0; flex:none; }
+#model-editor #agent-send { background:#503323; color:#fff8e9; box-shadow:inset 0 2px 3px #ffffff42, 0 2px 3px #50332340; }
+#model-editor #chat-toggle.has-update { color:#d75d13; }
+#model-editor #agent-target { display:block; font-size:13px; max-width:34%; text-overflow:ellipsis; overflow:hidden; padding:4px 8px; min-height:30px; background:#ffdfb4; border:1px solid #e8a151; }
+#agent-input { flex:1; min-width:0; padding:5px 0; font:500 15px var(--sans); color:var(--sculpt-ink); background:transparent; border:0; }
+#agent-input::placeholder { color:#896f57; }
+#agent-thread { padding:3px 8px 10px; max-height:calc(100dvh - 280px); overflow:auto; overscroll-behavior:contain; }
+#agent-thread header, #agent-preview > div { display:flex; align-items:center; justify-content:space-between; }
+#agent-thread header { padding-left:6px; }
+#agent-log { max-height:min(28dvh,250px); overflow:auto; overscroll-behavior:contain; }
+#agent-log p { margin:5px 0 6px; line-height:1.45; padding:3px 6px; white-space:pre-wrap; overflow-wrap:anywhere; }
+#agent-log .user { margin-left:auto; width:fit-content; max-width:92%; background:#eddabe; border-radius:15px; padding:8px 12px; }
+#agent-log .note { font-size:13px; color:var(--sculpt-muted); }
+#agent-preview canvas { display:block; margin:4px auto; border-radius:16px; }
+#model-editor #agent-apply { background:var(--sculpt-mint); box-shadow:var(--sculpt-selected-shadow); min-width:100px; }
+/* Stack the two cards when a centered chat would reach the transform controls. */
+@media (max-width:1030px) {
+  #model-editor #part-tools { inset-inline:0; margin-inline:auto; width:min(302px, 100vw - 2 * var(--edge)); }
+  #model-editor #part-tools:not([hidden]) ~ .me-chat { bottom:calc(var(--sculpt-bottom) + 103px); }
+}
+@media (max-width:760px), (any-pointer:coarse) {
+  #model-editor .me-modes { left:auto; right:var(--edge); top:calc(var(--edge) + 57px); transform:none; padding:4px; }
+  #model-editor .me-modes button { padding:7px 10px; font-size:13px; }
+  #model-editor .me-modes svg { display:none; }
+  .me-parts { top:calc(var(--edge) + 57px); }
+  #model-editor #part-path { max-width:calc(100vw - 182px); }
+  #model-editor #part-tree { max-height:calc(100dvh - 315px); }
+  #model-editor .me-chat { bottom:calc(var(--sculpt-bottom) + var(--sculpt-dock-height) + 80px); }
+  #model-hint { top:calc(var(--edge) + 111px); font-size:12px; }
+  #agent-input { font-size:16px; }
+  #agent-thread { max-height:max(135px,calc(100dvh - 350px)); }
+}

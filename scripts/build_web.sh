@@ -49,7 +49,7 @@ fi
 echo "==> wasm-bindgen $artefact -> web/pkg"
 rm -rf web/pkg
 wasm-bindgen --target web --out-dir web/pkg "$artefact"
-cp web/sculpt_ui.js web/projects.js web/project_store.js web/shape_studio.js web/shape_worker.js web/pkg/
+cp web/sculpt_ui.js web/projects.js web/project_store.js web/shape_studio.js web/shape_worker.js web/model_*.js web/pkg/
 # Keep the small previews in the loaded module graph. An open tab can
 # still show Examples after Pages removes its release directory.
 python3 - <<'PY'

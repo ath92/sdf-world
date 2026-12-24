@@ -1,3 +1,4 @@
+import { installModelEditor } from './model_editor.js';
 import { BrowserProjects, packModel, unpackModel, projectFile, readProject } from './project_store.js';
 import exampleThumbnails from './example_thumbnails.js';
 import { installShapeStudio, shapeExample } from './shape_studio.js';
@@ -146,7 +147,8 @@ export async function installProjects(prepared, store = new BrowserProjects()) {
     }
   }
 
-  function identify() {
+  function identify(reopened = false) {
+    editor.open(workspace, current.id, reopened);
     saveError();
     for (const button of triggers) {
       button.textContent = current.name;
@@ -245,7 +247,7 @@ export async function installProjects(prepared, store = new BrowserProjects()) {
     failed = false;
     start.close();
     gallery.close();
-    identify();
+    identify(true);
     await flush();
   }
 
@@ -430,8 +432,9 @@ export async function installProjects(prepared, store = new BrowserProjects()) {
     return current.id;
   }
 
+  const version = new URL(import.meta.url).search;
   const studio = installShapeStudio({
-    version: new URL(import.meta.url).search,
+    version,
     current: () => ({ name: current?.name, source: workspace?.shape_source() }),
     async create(source, name, retain) {
       if (busy) throw new Error('Please wait for the current project operation.');
@@ -441,6 +444,7 @@ export async function installProjects(prepared, store = new BrowserProjects()) {
       } finally { busy = false; }
     },
   });
+  const editor = installModelEditor({ version, busy: () => busy, settled });
   const actions = {
     shapes: () => studio.show(),
     gallery: () => showGallery(), recent: () => showGallery(), examples: () => showGallery('examples'),

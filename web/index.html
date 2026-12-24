@@ -25,6 +25,7 @@
     <title>SDF World</title>
     <link rel="stylesheet" href="./style.css?v=22" />
     <link rel="stylesheet" href="./sculpt.css?v=27" />
+    <link rel="stylesheet" href="./model_editor.css?v=2" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -120,6 +121,48 @@
     </div>
 
     <section id="sculpt-ui" aria-label="Sculpt controls">
+      <div id="model-editor" hidden>
+        <svg id="part-gizmo" aria-label="Transform handles"></svg>
+        <output id="part-readout" hidden></output>
+        <div class="me-card me-modes" role="group" aria-label="Workspace mode">
+          <button id="mode-model"><svg viewBox="0 0 24 24"><path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>Model</button>
+          <button id="mode-sculpt"><svg viewBox="0 0 24 24"><path d="M9 13 18 3a2 2 0 0 1 3 3L11 16M3 21c4-3 0-5 4-8a4 4 0 0 1 5 5c-1 3-5 3-9 3Z"/></svg>Sculpt</button>
+        </div>
+        <div class="me-parts" hidden>
+          <button id="part-path" aria-expanded="false" title="Browse model parts">
+            <svg viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>
+            <span>Parts</span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <section id="part-tree" class="me-card" aria-label="Model parts" hidden></section>
+        </div>
+        <section id="part-tools" class="me-card" aria-label="Transform part" hidden>
+          <div class="me-tools">
+            <button data-tool="Move" title="Move"><svg viewBox="0 0 24 24"><path d="M12 2v20M2 12h20M8 6l4-4 4 4M8 18l4 4 4-4M6 8l-4 4 4 4M18 8l4 4-4 4"/></svg>Move</button>
+            <button data-tool="Rotate" title="Rotate"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 1-3-5.3L20 8M20 2v6h-6"/></svg>Rotate</button>
+            <button data-tool="Scale" title="Scale"><svg viewBox="0 0 24 24"><path d="M4 20 20 4M4 13v7h7M13 4h7v7"/></svg>Scale</button>
+          </div>
+          <div id="part-values"></div>
+        </section>
+        <div id="model-hint" hidden></div>
+        <aside class="me-card me-chat" aria-label="Modeling assistant">
+          <div id="agent-thread" hidden>
+            <header><strong>Codex</strong><button id="chat-collapse" aria-label="Minimize chat">−</button></header>
+            <div id="agent-log" role="log"></div>
+            <div id="agent-preview" hidden>
+              <canvas width="170" height="170" hidden></canvas>
+              <div><button id="agent-discard">Discard</button><button id="agent-apply">Apply</button></div>
+            </div>
+          </div>
+          <form id="agent-form">
+            <button id="chat-toggle" type="button" aria-label="Toggle conversation" title="Chat with Codex">
+              <svg viewBox="0 0 24 24"><path d="M10 5c1 6 2 7 8 8-6 1-7 2-8 8-1-6-2-7-8-8 6-1 7-2 8-8ZM19 2v6M16 5h6"/></svg>
+            </button>
+            <button id="agent-target" type="button" title="Clear selection" hidden></button>
+            <input id="agent-input" aria-label="Ask Codex" placeholder="Ask for a change…" maxlength="3000" autocomplete="off" required>
+            <button id="agent-send" aria-label="Send to Codex" title="Send to Codex"><svg viewBox="0 0 24 24"><path d="M4 12h16M13 5l7 7-7 7"/></svg></button>
+          </form>
+        </aside>
+      </div>
       <div class="sculpt-panel">
         <div class="sculpt-topbar">
           <div class="sculpt-scene">

@@ -9,10 +9,54 @@ pub struct Workspace(pub(super) Rc<RefCell<App>>);
 #[derive(Default)]
 pub(super) struct ProjectState {
     pub model: Option<Model>,
+    pub model_mode: bool,
+    /// Rollback point until the new generated prefix is published.
+    pub pending_base: Option<PendingBase>,
+    /// Latest unrendered pointer sample. Dragging never mutates the document.
+    pub drag: Option<ModelDrag>,
+    pub resolution: preview_pacing::ModelResolution,
+    /// Committed source while the renderer displays an uncommitted proposal.
+    pub preview: Option<Model>,
     pub changes: u32,
     pub model_changes: u32,
     pub background: Option<u32>,
     pub thumbnail: Option<js_sys::Function>,
+}
+
+pub(super) struct PendingBase {
+    number: u64,
+    pub before: Model,
+    pub previous: EditSession,
+    /// If another release overtakes the worker, save its in-flight source.
+    /// The project and history continue to track every accepted gesture.
+    in_flight: Option<(Model, EditSession)>,
+    selection: Option<PendingSelection>,
+}
+
+// Translation and rotation are absolute in the source. Scale is baked into
+// dimensions, so keep its cumulative ratio against each atlas explicitly.
+struct PendingSelection {
+    id: String,
+    queued_scale: f64,
+    latest_scale: f64,
+}
+
+impl PendingSelection {
+    fn pose(&self, model: &Model, factor: f64) -> Option<sdf_core::Mat4> {
+        model.part_pose(&self.id, 0, None, None, self.latest_scale * factor)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ModelDrag {
+    pub pending: Option<(ModelSample, f64)>,
+    // Keep the most recent pose even if the user stops moving while we bake.
+    pub when_ready: Option<(ModelSample, f64)>,
+}
+
+pub(super) enum ModelSample {
+    Source(String),
+    Pose(String, sdf_core::Mat4),
 }
 
 impl ProjectState {
@@ -60,6 +104,254 @@ fn read_view(v: &[f64]) -> Result<(OrbitCamera, symmetry::Settings), String> {
         orientation,
     };
     Ok((camera, symmetry::Settings::restore(&v[11..])?))
+}
+
+impl App {
+    pub(super) fn stop_model_drag(&mut self) {
+        if self.project.drag.take().is_some() {
+            if let Some(renderer) = &mut self.renderer {
+                renderer.clear_sculpt_volume();
+            }
+            self.sculpt_trace = None;
+        }
+    }
+
+    /// Consume at most one sample when the GPU has room for a frame. Both
+    /// poses are relative to the published source, never the prior preview.
+    pub(super) fn render_model_drag(&mut self) {
+        let Some((source, timestamp)) = self.project.drag.as_mut().and_then(|d| d.pending.take())
+        else {
+            return;
+        };
+        let start = self.perf.as_ref().map(Perf::now);
+        let cached = matches!(source, ModelSample::Pose(..));
+        let result = match source {
+            ModelSample::Source(json) => self.try_model_drag(&json),
+            ModelSample::Pose(id, pose) => {
+                if self
+                    .renderer
+                    .as_mut()
+                    .is_some_and(|r| r.set_selection_pose(&id, pose))
+                {
+                    Ok(0)
+                } else {
+                    Err("Selection changed during transform".to_owned())
+                }
+            }
+        };
+        let side = match result {
+            Ok(side) => side,
+            Err(reason) => {
+                self.status = reason;
+                self.stop_model_drag();
+                return;
+            }
+        };
+        self.sculpt_trace = None;
+        if let (Some(perf), Some(start)) = (&self.perf, start) {
+            perf.span(
+                "model-preview",
+                start,
+                perf.now(),
+                &[
+                    ("input", timestamp),
+                    ("gridSide", f64::from(side)),
+                    ("cached", f64::from(cached)),
+                    ("budget", f64::from(self.project.resolution.budget())),
+                    ("frame", (self.frame_count + 1) as f64),
+                ],
+            );
+        }
+    }
+
+    fn try_model_drag(&mut self, source: &str) -> Result<u32, String> {
+        let before = self.project.model.as_ref().ok_or("No model")?;
+        let after = Model::from_json(source)?;
+        let renderer = self.renderer.as_mut().ok_or("No renderer")?;
+        let old = renderer.published_revision().ok_or("No published model")?;
+        let next = sculpt_document::rebase(before, &old.list, &after)?;
+        let mut region = Aabb::empty();
+        if old.list.len() != next.len() {
+            return Err("A transform cannot change the root count".into());
+        }
+        for (a, b) in old
+            .list
+            .edits()
+            .iter()
+            .zip(next.edits())
+            .take(before.part_ids().count())
+        {
+            if a.node != b.node || a.op != b.op {
+                // A moving intersection may expose surfaces anywhere in the prefix.
+                if matches!(a.op, EditOp::Intersect | EditOp::SmoothIntersect { .. }) {
+                    region = old.list.aabb().union(&next.aabb());
+                    break;
+                }
+                region = region.union(&a.aabb).union(&b.aabb);
+            }
+        }
+        if region.is_empty() {
+            renderer.clear_sculpt_volume();
+            return Ok(0);
+        }
+        renderer.preview_model_region(
+            &next,
+            region.expand(next.max_blend_radius()),
+            self.camera.to_camera(),
+            self.project.resolution.budget(),
+        )
+    }
+
+    pub(super) fn replace_shape(&mut self, next: Model) -> Result<Model, String> {
+        self.install_shape(next, self.project.preview.is_none(), None)
+    }
+
+    pub(super) fn sync_model_publication(&mut self) {
+        let Some(pending) = &self.project.pending_base else {
+            return;
+        };
+        if !self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.revision_number() >= pending.number)
+        {
+            return;
+        }
+        let pending = self.project.pending_base.take().unwrap();
+        if let Some((model, session)) = pending.in_flight {
+            // Recompute the delta from the newly published pose directly to
+            // the latest release, skipping intermediate bakes but no history.
+            let latest = self.project.model.replace(model).unwrap();
+            self.session = Some(session);
+            let selection = pending
+                .selection
+                .as_ref()
+                .map(|s| (s.id.as_str(), s.latest_scale / s.queued_scale));
+            if let Err(reason) = self.install_shape(latest, true, selection) {
+                self.status = reason;
+                self.project.model_edited();
+            }
+        } else if let (Some(s), Some(renderer), Some(model)) =
+            (pending.selection, &mut self.renderer, &self.project.model)
+        {
+            // The new object atlas already incorporates any committed scale.
+            if let Some(pose) = model.part_pose(&s.id, 0, None, None, 1.) {
+                renderer.retain_selection_for_refill(&s.id, pose);
+            }
+        }
+    }
+
+    fn install_shape(
+        &mut self,
+        next: Model,
+        stream: bool,
+        selection: Option<(&str, f64)>,
+    ) -> Result<Model, String> {
+        let old = self.project.model.clone().ok_or("No parametric model")?;
+        let session = self.session.as_ref().ok_or("No active session")?;
+        let base = sculpt_document::rebase(&old, session.base_list(), &next)?;
+        let mut staged = session.rebased(base);
+        let revision = staged.freeze();
+        if stream
+            && self.project.pending_base.is_some()
+            && old.part_ids().count() == next.part_ids().count()
+        {
+            let cached = self
+                .project
+                .pending_base
+                .as_ref()
+                .and_then(|p| p.selection.as_ref())
+                .zip(selection)
+                .is_some_and(|(active, (id, factor))| {
+                    active.id == id
+                        && active.pose(&next, factor).is_some_and(|pose| {
+                            self.renderer
+                                .as_mut()
+                                .is_some_and(|r| r.set_selection_pose(id, pose))
+                        })
+                });
+            if !cached {
+                self.try_model_drag(&next.to_json())?;
+                if let Some(renderer) = &mut self.renderer {
+                    renderer.cancel_selection_handoff();
+                }
+            }
+            let previous = self.session.replace(staged).unwrap();
+            let pending = self.project.pending_base.as_mut().unwrap();
+            if cached {
+                pending.selection.as_mut().unwrap().latest_scale *= selection.unwrap().1;
+            } else {
+                pending.selection = None;
+            }
+            pending
+                .in_flight
+                .get_or_insert_with(|| (old.clone(), previous));
+            self.project.model = Some(next);
+            self.sculpt_trace = None;
+            return Ok(old);
+        }
+        // A transform keeps the cache, atlas, pipelines and view. Display the
+        // exact release pose in the temporary volume until publication.
+        if stream
+            && self.sculpt_capture_ready()
+            && self.project.pending_base.is_none()
+            && matches!(revision.changes.as_slice(), [c] if c.kind == sdf_core::ChangeKind::Base)
+        {
+            let change = revision.changes[0];
+            let bounds = change.old_aabb.unwrap().union(&change.new_aabb.unwrap());
+            let renderer = self.renderer.as_mut().ok_or("No renderer")?;
+            let cached = selection.is_some_and(|(id, scale)| {
+                next.part_pose(id, 0, None, None, scale)
+                    .is_some_and(|pose| renderer.set_selection_pose(id, pose))
+            });
+            if (cached
+                || renderer
+                    .preview_model_region(
+                        &revision.list,
+                        bounds,
+                        self.camera.to_camera(),
+                        self.project.resolution.budget(),
+                    )
+                    .is_ok())
+                && renderer.queue_revision(revision.clone())
+            {
+                let previous = self.session.replace(staged).unwrap();
+                let selection = selection.filter(|_| cached).map(|(id, scale)| {
+                    renderer.begin_selection_handoff(revision.clone());
+                    PendingSelection {
+                        id: id.to_owned(),
+                        queued_scale: scale,
+                        latest_scale: scale,
+                    }
+                });
+                self.project.pending_base = Some(PendingBase {
+                    selection,
+                    number: revision.number,
+                    before: old.clone(),
+                    previous,
+                    in_flight: None,
+                });
+                self.scene_field = Some(revision.scene.clone());
+                self.bounds = revision.scene.aabb();
+                self.sculpt_trace = None;
+                self.restart_edit_worker(self.scene, Some(next.to_json()), next.part_ids().count());
+                self.project.model = Some(next);
+                return Ok(old);
+            }
+            renderer.clear_sculpt_volume();
+        }
+        // Structural changes and review transactions use a full rebuild.
+        // Leave the active session untouched if validation or GPU setup fails.
+        self.build_scene(true, None, Some((next, revision)))?;
+        self.session = Some(staged);
+        Ok(old)
+    }
+
+    fn commit_shape(&mut self, before: Model) {
+        self.sculpt_strokes.push(SculptStroke::Model(before));
+        self.sculpt_redo.clear();
+        self.project.model_edited();
+    }
 }
 
 impl Workspace {
@@ -140,6 +432,14 @@ impl Workspace {
             .as_ref()
             .and_then(ClipmapRenderer::published_revision)
             .ok_or("No published sculpt")?;
+        if let (Some(original), Some(shown)) = (&app.project.preview, &app.project.model) {
+            let committed = sculpt_document::rebase(shown, &revision.list, original)?;
+            return Ok(sculpt_document::encode_project(
+                app.scene.label(),
+                &committed,
+                Some(original),
+            )?);
+        }
         Ok(sculpt_document::encode_project(
             app.scene.label(),
             &revision.list,
@@ -151,6 +451,289 @@ impl Workspace {
     /// those edits, without replacing the original project in storage.
     pub fn shape_source(&self) -> Option<String> {
         self.0.borrow().project.model.as_ref().map(Model::to_json)
+    }
+
+    pub fn model_mode(&self, enabled: bool) {
+        let mut app = self.0.borrow_mut();
+        app.stop_model_drag();
+        app.project.model_mode = enabled || app.project.preview.is_some();
+        let brush =
+            !app.project.model_mode && !matches!(app.edit_tool, EditTool::Off | EditTool::CutPipe);
+        app.input.borrow_mut().set_brush_enabled(brush);
+    }
+
+    pub fn pick_part(&self, x: f64, y: f64) -> Option<String> {
+        let app = self.0.borrow();
+        let ray = app.pick_ray(x, y)?;
+        let list = &app.renderer.as_ref()?.published_revision()?.list;
+        let hit =
+            sdf_core::inspection::probe_ray(app.project.model.as_ref()?, list, &ray).ok()??;
+        hit.contributions.into_iter().next().map(|(id, _)| id)
+    }
+
+    pub fn part_bounds(&self, id: &str) -> Result<Vec<f64>, JsValue> {
+        let app = self.0.borrow();
+        let model = app.project.model.as_ref().ok_or("No model")?;
+        let bounds = model.isolate(id)?.compile()?.to_node().aabb();
+        let mut result = bounds.min.to_array().to_vec();
+        result.extend(bounds.max.to_array());
+        Ok(result)
+    }
+
+    /// Camera basis and focal length in CSS pixels, matching pick_ray.
+    pub fn model_camera(&self) -> Vec<f64> {
+        let app = self.0.borrow();
+        let c = app.last_camera;
+        let forward = (c.target - c.eye).normalize();
+        let right = forward.cross(c.up).normalize();
+        let mut result = c.eye.to_array().to_vec();
+        result.extend(right.to_array());
+        result.extend(right.cross(forward).to_array());
+        result.extend(forward.to_array());
+        result.push(app.shown_view_height() * 0.5 / (c.fov_y * 0.5).tan());
+        result
+    }
+
+    /// Zero means a previous edit is still publishing. A negative spacing
+    /// leaves unsupported histories on the general composed-field preview.
+    pub fn selection_spacing(&self) -> f64 {
+        let app = self.0.borrow();
+        if !app.project.model_mode
+            || app.project.pending_base.is_some()
+            || !app.sculpt_capture_ready()
+        {
+            return 0.;
+        }
+        let Some(renderer) = &app.renderer else {
+            return 0.;
+        };
+        let Some(r) = renderer.published_revision() else {
+            return 0.;
+        };
+        if !app
+            .project
+            .model
+            .as_ref()
+            .is_some_and(|m| m.part_ids().count() == r.list.len())
+            || r.list.has_explicit_materials()
+            || r.list.has_deformation()
+        {
+            return -1.;
+        }
+        renderer.level_frame(0).map_or(-1., |(_, brick)| brick / 7.)
+    }
+
+    pub fn clear_selection_cache(&self) {
+        let mut app = self.0.borrow_mut();
+        // Keep showing a committed release until the world catches up, even
+        // when the user has selected something else in the meantime.
+        let pending = app.project.pending_base.as_mut();
+        let publishing = pending.is_some();
+        if let Some(p) = pending {
+            p.selection = None;
+        }
+        if let Some(renderer) = &mut app.renderer {
+            if publishing {
+                renderer.cancel_selection_handoff();
+            } else {
+                renderer.discard_selection();
+            }
+        }
+    }
+
+    pub fn selection_ready(&self, id: &str) -> bool {
+        self.0
+            .borrow()
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.selection_ready(id))
+    }
+
+    /// The authored model may already be several gestures ahead. Prepare
+    /// the footprint for the exact revision about to enter the world atlas.
+    pub fn selection_handoff(&self, id: &str) -> Option<String> {
+        let app = self.0.borrow();
+        let renderer = app.renderer.as_ref()?;
+        let (number, local) = renderer.selection_handoff_request(id)?;
+        let pending = app.project.pending_base.as_ref()?;
+        let selected = pending.selection.as_ref()?;
+        let model = pending
+            .in_flight
+            .as_ref()
+            .map(|p| &p.0)
+            .or(app.project.model.as_ref())?;
+        let spacing = renderer.level_frame(0)?.1 / 7.;
+        let reuse = if selected.queued_scale == 1. {
+            local
+        } else {
+            0
+        };
+        Some(serde_json::json!({"number":number,"source":model.to_json(),"spacing":spacing,"reuse":reuse}).to_string())
+    }
+
+    pub fn stage_selection(&self, id: &str, number: f64, data: &[u32], started: f64) {
+        let mut app = self.0.borrow_mut();
+        let accepted = app
+            .renderer
+            .as_mut()
+            .is_some_and(|r| r.stage_selection(id, number as u64, data));
+        if let Some(perf) = &app.perf {
+            perf.span(
+                "selection-handoff",
+                started,
+                perf.now(),
+                &[
+                    ("revision", number),
+                    ("accepted", f64::from(accepted)),
+                    ("reused", f64::from(data.get(3).copied().unwrap_or(0))),
+                ],
+            );
+        }
+    }
+
+    pub fn prepare_selection(&self, id: String, source: &str, data: &[u32], started: f64) -> bool {
+        if self.selection_spacing() <= 0. || self.shape_source().as_deref() != Some(source) {
+            return false;
+        }
+        let mut app = self.0.borrow_mut();
+        let accepted = app
+            .renderer
+            .as_mut()
+            .is_some_and(|r| r.prepare_selection(id, data));
+        if let Some(perf) = &app.perf {
+            perf.span(
+                "selection-plan",
+                started,
+                perf.now(),
+                &[("bytes", (data.len() * 4) as f64)],
+            );
+        }
+        accepted
+    }
+
+    pub fn preview_selection(
+        &self,
+        id: &str,
+        tool: &str,
+        axis: usize,
+        value: f64,
+        timestamp: f64,
+    ) -> bool {
+        let mut app = self.0.borrow_mut();
+        if !app.project.model_mode {
+            return false;
+        }
+        let base_scale = if let Some(pending) = &app.project.pending_base {
+            let Some(active) = pending.selection.as_ref().filter(|s| s.id == id) else {
+                return false;
+            };
+            active.latest_scale
+        } else if app.sculpt_capture_ready() {
+            1.
+        } else {
+            return false;
+        };
+        let scale = base_scale * if tool == "Scale" { value } else { 1. };
+        let Some(pose) = app.project.model.as_ref().and_then(|model| {
+            model.part_pose(
+                id,
+                axis,
+                (tool == "Move").then_some(value),
+                (tool == "Rotate").then_some(value),
+                scale,
+            )
+        }) else {
+            return false;
+        };
+        let ready = app.renderer.as_ref().is_some_and(|r| r.selection_ready(id));
+        let drag = app.project.drag.get_or_insert_with(ModelDrag::default);
+        let sample = Some((ModelSample::Pose(id.to_owned(), pose), timestamp));
+        if ready {
+            drag.pending = sample;
+            drag.when_ready = None;
+        } else {
+            drag.when_ready = sample;
+        }
+        ready
+    }
+
+    pub fn preview_transform(&self, source: String, timestamp: f64) {
+        let mut app = self.0.borrow_mut();
+        if app.project.model_mode
+            && (app.sculpt_capture_ready() || app.project.pending_base.is_some())
+        {
+            if app.project.drag.is_none() {
+                app.clear_sculpt_volume();
+            }
+            app.project
+                .drag
+                .get_or_insert_with(ModelDrag::default)
+                .pending = Some((ModelSample::Source(source), timestamp));
+        }
+    }
+
+    pub fn cancel_transform(&self) {
+        let mut app = self.0.borrow_mut();
+        app.stop_model_drag();
+        // A second gesture may have temporarily replaced the release preview.
+        if let Some(pending) = &app.project.pending_base {
+            let restore = pending
+                .selection
+                .as_ref()
+                .and_then(|s| Some((s.id.clone(), s.pose(app.project.model.as_ref()?, 1.)?)));
+            if let Some((id, pose)) = restore {
+                if app
+                    .renderer
+                    .as_mut()
+                    .is_some_and(|r| r.set_selection_pose(&id, pose))
+                {
+                    return;
+                }
+            }
+            if let Some(source) = app.project.model.as_ref().map(Model::to_json) {
+                let _ = app.try_model_drag(&source);
+            }
+        }
+    }
+
+    pub fn edit_shape(
+        &self,
+        source: &str,
+        preview: bool,
+        part: Option<String>,
+        scale: Option<f64>,
+    ) -> Result<(), JsValue> {
+        // A subsequent manual gesture can overtake background refinement.
+        if !self.ready() && (preview || self.0.borrow().project.pending_base.is_none()) {
+            return Err("Waiting for the current edit".into());
+        }
+        let mut app = self.0.borrow_mut();
+        if !app.project.model_mode || (!preview && app.project.preview.is_some()) {
+            return Err("Finish the current preview first".into());
+        }
+        let before = app.install_shape(
+            Model::from_json(source)?,
+            !preview,
+            part.as_deref().zip(scale),
+        )?;
+        if preview {
+            app.project.preview.get_or_insert(before);
+        } else {
+            app.commit_shape(before);
+        }
+        Ok(())
+    }
+
+    pub fn finish_preview(&self, apply: bool) -> Result<(), JsValue> {
+        let mut app = self.0.borrow_mut();
+        let before = app.project.preview.clone().ok_or("No proposal")?;
+        if apply {
+            app.commit_shape(before);
+        } else {
+            app.replace_shape(before)?;
+        }
+        app.project.preview = None;
+        Ok(())
     }
 
     pub fn shape_document(&self, source: &str, retain: bool) -> Result<Vec<u32>, JsValue> {
@@ -317,4 +900,15 @@ pub fn shape_fit(
         serde_json::json!({"model": result.model, "before": result.before, "after": result.after})
             .to_string(),
     )
+}
+
+#[wasm_bindgen]
+pub fn shape_selection(
+    source: &str,
+    id: &str,
+    spacing: f64,
+    reuse: u32,
+) -> Result<Vec<u32>, JsValue> {
+    let model = Model::from_json(source)?;
+    Ok(sdf_gpu::plan_selection(&model, id, spacing, reuse)?)
 }

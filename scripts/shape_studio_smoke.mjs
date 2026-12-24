@@ -52,6 +52,129 @@ export async function shapeStudioSmoke({ send, waitFor, width, height, out, args
   assert(source.parts.length > 5);
   await new Promise(resolve => setTimeout(resolve, 750));
   await capture('');
+  assert(await evaluate('!!document.querySelector("#sculpt-ui[data-modeling]")'));
+  if (example === 'microphone') {
+    // Exercise the real Wasm preview and history without spending Codex usage.
+    await click('#part-path');
+    await click('[data-part="gain_control"]');
+    if (await evaluate('document.querySelector("#part-tree").hidden')) await click('#part-path');
+    await click('[data-part="dial"]');
+    assert.match(await evaluate('document.querySelector("#agent-target").textContent'), /Dial/);
+    if (!args.has('touch') && await evaluate('!!window.__sdfPerf')) {
+      if (!await evaluate('document.querySelector("#part-tree").hidden')) await click('#part-path');
+      for (const [part, cancel] of [['perforated_grille', true], ['gain_control', false], ['dial', true], ['dial', false]]) {
+        const selectedAt = await evaluate('performance.now()');
+        await click(`[data-part="${part}"]`);
+        const knob = part === 'gain_control';
+        const handle = `[data-handle="${knob ? 1 : 0}"] circle:last-child`;
+        // Start the grille drag immediately and hold still while it warms.
+        // The knob should already be prepared when we move it up to the grille.
+        if (knob) await wait(`__sdfPerf.snapshot().some(s => s.kind === 'selection-bake' && s.ready && s.start >= ${selectedAt})`);
+        const [x,y] = await evaluate(`(() => {
+          const r = document.querySelector('${handle}').getBoundingClientRect();
+          return [r.x + r.width/2, r.y + r.height/2];
+        })()`);
+        const pointer = (type, moved) => send('Input.dispatchMouseEvent', {
+          type, x:x + (moved && !knob ? 32 : 0), y:y - (moved && knob ? height * 0.22 : 0),
+          button:'left', buttons:type === 'mouseReleased' ? 0 : 1, clickCount:1,
+        });
+        const start = await evaluate('performance.now()');
+        await pointer('mousePressed', false);
+        await pointer('mouseMoved', true);
+        const sample = `__sdfPerf.snapshot().find(s => s.kind === 'model-preview' && s.start >= ${start} && s.cached === ${Number(part !== 'dial')})`;
+        await wait(`!!${sample}`);
+        const { gridSide, budget } = await evaluate(sample);
+        if (part === 'dial') {
+          assert(gridSide >= 36 && gridSide <= 96 && budget > 0);
+        } else {
+          assert.equal(gridSide, 0);
+          if (knob) assert(!await evaluate(`__sdfPerf.snapshot().some(s => s.kind === 'selection-bake' && s.start >= ${start})`));
+          await capture(knob ? '-live-knob' : '-live-grille');
+        }
+        assert.deepEqual(await evaluate('sdfShapes.current()'), source);
+        if (cancel) await send('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape', code:'Escape'});
+        await pointer('mouseReleased', true);
+        if (!cancel) {
+          await wait('window.__sdfStrokes === 1');
+          assert.notDeepEqual(await evaluate('sdfShapes.current()'), source);
+          if (knob) {
+            const released = await evaluate('sdfShapes.current()');
+            // Repeat before the world catches up and after the cache swap.
+            // Require the very first pointer sample to use the local bricks.
+            const repeat = async () => {
+              const [x,y] = await evaluate(`(() => {
+                const r = document.querySelector('[data-handle="0"] circle:last-child').getBoundingClientRect();
+                return [r.x + r.width/2, r.y + r.height/2];
+              })()`);
+              const stamp = await evaluate('performance.now()');
+              const mouse = (type, dx) => send('Input.dispatchMouseEvent', {
+                type, x:x+dx, y, button:'left', buttons:type === 'mouseReleased' ? 0 : 1, clickCount:1,
+              });
+              await mouse('mousePressed', 0);
+              await mouse('mouseMoved', 27);
+              const first = `__sdfPerf.snapshot().find(s => s.kind === 'model-preview' && s.start >= ${stamp})`;
+              await wait(`!!${first}`);
+              assert.equal((await evaluate(first)).cached, 1);
+              await send('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape', code:'Escape'});
+              await mouse('mouseReleased', 27);
+              assert.deepEqual(await evaluate('sdfShapes.current()'), released);
+            };
+            await repeat();
+            await wait(`__sdfPerf.snapshot().some(s => s.kind === 'stream' && s.publishedEdit && s.start >= ${start})`);
+            assert(await evaluate(`__sdfPerf.snapshot().some(s => s.kind === 'selection-handoff' && s.accepted && s.reused > 0 && s.start >= ${start})`));
+            await repeat();
+          }
+          const undo = await evaluate('performance.now()');
+          await click('#sculpt-undo');
+          await wait('window.__sdfStrokes === 0');
+          if (knob) await wait(`__sdfPerf.snapshot().some(s => s.kind === 'stream' && s.publishedEdit && s.start >= ${undo})`);
+        }
+        assert.deepEqual(await evaluate('sdfShapes.current()'), source);
+      }
+    }
+    await evaluate(`(() => {
+      const original = window.fetch;
+      window.fetch = async (url, options) => {
+        if (url !== '/api/propose') return original(url, options);
+        const context = JSON.parse(options.body);
+        if (context.selection !== 'dial') throw Error('Wrong selection');
+        return Response.json({message:'Wider dial', edits:[
+          {action:'set', id:'dial', value:JSON.stringify({radius:0.73})}
+        ]});
+      };
+    })()`);
+    const ask = async () => {
+      await evaluate(`document.querySelector('#agent-input').value='Widen this';
+        document.querySelector('#agent-form').requestSubmit()`);
+      await wait('!document.querySelector("#agent-preview").hidden');
+    };
+    const radius = 'sdfShapes.current().parts.find(p=>p.id==="gain_control").parts.find(p=>p.id==="dial").radius';
+    await ask();
+    assert.equal(await evaluate(radius), 0.73);
+    await click('[data-tool="Scale"]');
+    await evaluate(`(() => {
+      const field = document.querySelector('#part-values input');
+      field.value = '1.1';
+      field.dispatchEvent(new Event('change'));
+    })()`);
+    assert(Math.abs(await evaluate(radius) - 0.803) < 1e-8);
+    await click('#agent-discard');
+    assert.deepEqual(await evaluate('sdfShapes.current()'), source);
+    await ask();
+    await click('#agent-apply');
+    await wait('window.__sdfStrokes === 1');
+    const history = args.has('touch') ? '#sculpt-m-' : '#sculpt-';
+    await click(history + 'undo');
+    await wait('window.__sdfStrokes === 0');
+    assert.deepEqual(await evaluate('sdfShapes.current()'), source);
+    await click(history + 'redo');
+    await wait('window.__sdfStrokes === 1');
+    assert.equal(await evaluate(radius), 0.73);
+    await click(history + 'undo');
+    await wait('window.__sdfStrokes === 0');
+  }
+  await click('#mode-sculpt');
+  assert(await evaluate('document.querySelector("#agent-input").getBoundingClientRect().width > 0'));
   const x = Math.round(width / 2), y = Math.round(height / 2);
   const stroke = async (tool, dx, drag = 0) => {
     await click((args.has('touch') ? '#sculpt-m-' : '#sculpt-') + tool);

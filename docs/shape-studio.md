@@ -1,6 +1,6 @@
 # Shape studio
 
-Shape studio bridges local agent work and the browser sculpting workspace. Codex can author a model from text or reference images, render it, measure errors and revise the source. The browser has no chatbot, model credentials or inference server. Its modeling, inspection and optimization tools run locally.
+Shape studio bridges local agent work and the browser sculpting workspace. Codex can author a model from text or reference images, render it, measure errors and revise the source. The [model editor](model-editor.md) can optionally connect to a signed-in local Codex CLI for chat. Its modeling, inspection and optimization tools run locally.
 
 ## Open a model
 
@@ -11,7 +11,7 @@ Run `./scripts/build_web.sh --serve`. Choose **Shape studio** on the opening scr
 1. Choose clay, silhouette, normals, depth or a central section. All four orthographic views use the same world-space span and origin. This inspection worker samples the authored field independently of WebGPU.
 2. Click a surface in a full projection to read its world position and normal and select the strongest contributing root part. Use **Show** to isolate individual parts, including nested cutters. Select a numeric path and use **Set**, or edit the source and press **Preview**.
 3. For fitting, select a parameter and supply a square, aligned white-on-black silhouette in the chosen view. The browser samples it at 96 × 96. Cyan shows missing volume and orange shows excess. **Search ±** sets the interval around the current value in its own units. **Fit selected value** tries six rounds. Inspect other views for regressions. Use the [CLI](shape-cli.md) or browser API to fit multiple parameters and views together.
-4. **Create sculpture** builds a separate local project. Continue with Add, Subtract, Grab and symmetry. **Save JSON** exports the parametric construction. **Export .sdfworld** also preserves manual work, view and settings. Reopen Shape studio from a parametric project to make another variant. **Keep brush edits** retains dabs and Grab maps at their original world coordinates. Large changes can leave those strokes detached, so inspect the result. The preview always shows the underlying construction.
+4. **Create sculpture** builds a separate local project. Switch to **Sculpt** for Add, Subtract, Grab and symmetry. **Save JSON** exports the parametric construction. **Export .sdfworld** also preserves manual work, view and settings. Reopen Shape studio from a parametric project to make another variant. **Keep brush edits** retains dabs and Grab maps at their original world coordinates. Large changes can leave those strokes detached, so inspect the result. The preview always shows the underlying construction.
 
 ## Authoring recipe for agents
 

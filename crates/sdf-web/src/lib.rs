@@ -406,12 +406,14 @@ struct DeformationStroke {
 
 /// One sculpt undo step: a single sphere dab or a whole deformation gesture.
 enum SculptStroke {
+    Model(sdf_core::model::Model),
     Dab { handle: EditHandle },
     Deformation(DeformationStroke),
 }
 
 /// A dab removed by undo retains its node and material until redo.
 enum SculptRedo {
+    Model(sdf_core::model::Model),
     Dab {
         edit: (EditOp, Node, Option<MaterialId>),
     },
@@ -1548,9 +1550,11 @@ impl App {
     /// A captured volume previews the drag without mutating the scene.
     /// Pause unrelated startup and camera refills until the pointer releases.
     fn live_volume_preview(&self) -> bool {
-        self.sculpt_deformation
-            .as_ref()
-            .is_some_and(|active| active.volume_preview && !active.released)
+        self.project.drag.is_some()
+            || self
+                .sculpt_deformation
+                .as_ref()
+                .is_some_and(|active| active.volume_preview && !active.released)
     }
 
     fn refining_sculpt(&self) -> bool {
@@ -1687,7 +1691,7 @@ impl App {
     /// Draw the brush ring at the pointer, sized by the world brush radius
     /// projected at the surface under it.
     fn update_sculpt_cursor(&mut self, busy: bool) {
-        if !self.is_sculpt() || !self.started || self.pointer_locked {
+        if self.project.model_mode || !self.is_sculpt() || !self.started || self.pointer_locked {
             self.grab_hover = None;
             self.hud.brush_cursor.set_hidden(true);
             self.draw_symmetry(None, false);
@@ -1892,6 +1896,11 @@ impl App {
     }
 
     fn advance_stream(&mut self, between_frames: Option<Duration>) {
+        // The current gesture's pose is expressed in the published atlas.
+        // Do not change that basis on a simultaneous camera movement.
+        if self.project.drag.is_some() && self.project.pending_base.is_some() {
+            return;
+        }
         if between_frames.is_some()
             && self.is_sculpt()
             && (self.live_volume_preview() || !self.gpu.can_present())
@@ -1921,6 +1930,11 @@ impl App {
         let started = Instant::now();
         if let (Some(worker), Some(stream)) = (&mut self.edit_worker, renderer.stream_mut()) {
             worker.poll(stream, self.perf.as_ref(), sculpt_edits);
+            if self.project.pending_base.is_some() {
+                // A single generated operand can contain hundreds of cutters,
+                // regardless of the number of authored brush strokes.
+                stream.set_edit_offload_min_cells(1);
+            }
         }
         let eye = self.camera.eye();
         let forward = self.camera.forward();
@@ -2105,7 +2119,55 @@ impl App {
     }
 
     fn present_scene(&mut self, frame_started: Instant, output: ViewOutput) -> bool {
+        if self.project.model_mode
+            && self.gpu.can_present()
+            && self.stream_fence.as_ref().is_none_or(StreamFence::ready)
+        {
+            let start = self.perf.as_ref().map(Perf::now);
+            if let Some((batch, total, bytes, ready, reused)) = self
+                .renderer
+                .as_mut()
+                .and_then(ClipmapRenderer::bake_selection)
+            {
+                if ready {
+                    if let Some(drag) = &mut self.project.drag {
+                        if let Some(pose) = drag.when_ready.take() {
+                            drag.pending = Some(pose);
+                        }
+                    }
+                }
+                if let Some(fence) = &self.stream_fence {
+                    fence.mark(&self.gpu);
+                }
+                if let (Some(perf), Some(start)) = (&self.perf, start) {
+                    perf.span(
+                        "selection-bake",
+                        start,
+                        perf.now(),
+                        &[
+                            ("bricks", f64::from(batch)),
+                            ("reused", f64::from(reused)),
+                            ("total", f64::from(total)),
+                            ("bytes", bytes as f64),
+                            ("ready", f64::from(ready)),
+                        ],
+                    );
+                }
+            }
+        }
         self.retire_sculpt_volume();
+        if self
+            .project
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.pending.is_some())
+        {
+            let ready = self.gpu.can_present();
+            self.project.resolution.observe(self.interval_ms, ready);
+            if ready {
+                self.render_model_drag();
+            }
+        }
         let Some(renderer) = self.renderer.as_ref() else {
             return true;
         };
@@ -2174,7 +2236,7 @@ impl App {
             && shot_spheres.is_none()
             && actors.is_none()
             && pipe.is_none()
-            && !renderer.sculpt_volume_active())
+            && (self.project.drag.is_some() || !renderer.sculpt_volume_active()))
         .then(|| SculptTrace {
             camera,
             aspect: output.aspect,
@@ -2440,9 +2502,9 @@ impl App {
         }
         self.edit_tool = tool;
         self.prepare_symmetry_preview();
-        self.input
-            .borrow_mut()
-            .set_brush_enabled(!matches!(tool, EditTool::Off | EditTool::CutPipe));
+        self.input.borrow_mut().set_brush_enabled(
+            !self.project.model_mode && !matches!(tool, EditTool::Off | EditTool::CutPipe),
+        );
         self.status = if tool == EditTool::CutPipe {
             "cut pipe active · K turns it off".into()
         } else {
@@ -2614,7 +2676,8 @@ impl App {
     }
 
     fn can_queue_sculpt_edit(&self) -> bool {
-        self.session.is_some()
+        self.project.pending_base.is_none()
+            && self.session.is_some()
             && self
                 .renderer
                 .as_ref()
@@ -3188,6 +3251,9 @@ impl App {
 
     /// Undo one sculpt edit: a sphere dab or a whole deformation gesture.
     fn undo_sculpt_stroke(&mut self) {
+        if self.project.preview.is_some() {
+            return;
+        }
         if !self.can_queue_sculpt_edit() {
             self.status = "undo waiting for the stream queue".into();
             return;
@@ -3203,6 +3269,17 @@ impl App {
             .as_mut()
             .expect("the sculpt session was checked");
         let redo = match stroke {
+            SculptStroke::Model(before) => {
+                match self.replace_shape(before.clone()) {
+                    Ok(after) => {
+                        self.sculpt_strokes.pop();
+                        self.sculpt_redo.push(SculptRedo::Model(after));
+                        self.project.model_edited();
+                    }
+                    Err(e) => self.status = e,
+                }
+                return;
+            }
             SculptStroke::Dab { handle } => {
                 let Some((op, node)) = session.edit(*handle) else {
                     self.status = "undo rejected: the dab is not in the session".into();
@@ -3259,6 +3336,9 @@ impl App {
     }
 
     fn redo_edit(&mut self) {
+        if self.project.preview.is_some() {
+            return;
+        }
         if !self.is_sculpt() {
             return;
         }
@@ -3277,6 +3357,19 @@ impl App {
             .as_mut()
             .expect("the sculpt session was checked");
         let (stroke, rejected) = match entry {
+            SculptRedo::Model(after) => {
+                match self.replace_shape(after.clone()) {
+                    Ok(before) => {
+                        self.sculpt_strokes.push(SculptStroke::Model(before));
+                        self.project.model_edited();
+                    }
+                    Err(e) => {
+                        self.sculpt_redo.push(SculptRedo::Model(after));
+                        self.status = e;
+                    }
+                }
+                return;
+            }
             SculptRedo::Dab { edit } => {
                 let (op, node, material) = edit;
                 let handle = session.add_with_material(op, node, material);
@@ -3844,6 +3937,7 @@ impl App {
 
     /// Rebase the authored session if the stream rejected a queued revision.
     fn sync_edit_failure(&mut self) {
+        self.sync_model_publication();
         let Some(reason) = self
             .renderer
             .as_ref()
@@ -3855,6 +3949,31 @@ impl App {
             .renderer
             .as_ref()
             .and_then(|renderer| renderer.published_revision_ref());
+        if let Some(pending) = self.project.pending_base.take() {
+            // The full rebuild needs no simultaneous old and new atlas slots.
+            // Preserve the accepted edit and history even under slot pressure.
+            if let (Some(target), Some(current)) =
+                (self.project.model.clone(), self.session.as_mut())
+            {
+                let mut staged = current.clone();
+                let revision = staged.freeze();
+                if self
+                    .build_scene(true, None, Some((target, revision)))
+                    .is_ok()
+                {
+                    self.session = Some(staged);
+                    return;
+                }
+            }
+            let model = pending.before;
+            self.restart_edit_worker(self.scene, Some(model.to_json()), model.part_ids().count());
+            self.project.model = Some(model);
+            self.session = Some(pending.previous);
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.clear_sculpt_volume();
+            }
+            self.sculpt_trace = None;
+        }
         let restored = match (published, self.session.as_mut()) {
             (Some(published), Some(session)) => session.restore_from_revision(&published),
             _ => false,
@@ -3869,6 +3988,7 @@ impl App {
         self.sculpt_last_stamp = None;
         self.sculpt_dabs = None;
         self.sculpt_deformation = None;
+        self.stop_model_drag();
         self.clear_sculpt_volume();
         self.set_fine_region_hold(false);
         self.sculpt_events.clear();
@@ -3887,6 +4007,63 @@ impl App {
         };
     }
 
+    fn restart_edit_worker(
+        &mut self,
+        scene: SceneId,
+        source: Option<String>,
+        generated_base_len: usize,
+    ) {
+        let streaming = self.streaming;
+        let sculpt = scene.is_sculpt();
+        if streaming && sculpt {
+            if let (Some(worker), Some(source)) = (&mut self.edit_worker, &source) {
+                if worker.rebind(source, generated_base_len, self.perf.as_ref()) {
+                    return;
+                }
+            }
+        }
+        self.edit_worker = None;
+        if let Some(worker_url) = self.edit_worker_url.as_deref().filter(|_| streaming) {
+            let edit_workers = input::query_param("perf_edit_workers")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or_else(|| {
+                    if !sculpt {
+                        return 1;
+                    }
+                    let cores = web_sys::window()
+                        .map(|window| window.navigator().hardware_concurrency())
+                        .unwrap_or(0.0) as usize;
+                    if cores == 0 {
+                        4
+                    } else {
+                        cores.saturating_sub(2).clamp(2, 8).min(cores)
+                    }
+                });
+            let app = self.self_ref.clone();
+            let on_plan_ready = move || {
+                let Some(app) = app.upgrade() else { return };
+                let Ok(mut app) = app.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(next_frame_at) = app.next_frame_at {
+                    app.run_background_stream(next_frame_at);
+                }
+            };
+
+            match BrowserEditWorker::new(
+                worker_url,
+                source.as_deref().unwrap_or(scene.label()),
+                generated_base_len,
+                edit_workers,
+                self.perf.as_ref(),
+                on_plan_ready,
+            ) {
+                Ok(worker) => self.edit_worker = Some(worker),
+                Err(error) => log::warn!("edit worker could not start: {error:?}"),
+            }
+        }
+    }
+
     fn rebuild(&mut self, preserve_history: bool) -> Result<(), String> {
         self.rebuild_project(preserve_history, None)
     }
@@ -3894,9 +4071,20 @@ impl App {
     fn rebuild_project(
         &mut self,
         preserve_history: bool,
-        mut opening: Option<projects::Opening>,
+        opening: Option<projects::Opening>,
     ) -> Result<(), String> {
-        let preserved_revision = if preserve_history {
+        self.build_scene(preserve_history, opening, None)
+    }
+
+    fn build_scene(
+        &mut self,
+        preserve_history: bool,
+        mut opening: Option<projects::Opening>,
+        replacement: Option<(sdf_core::model::Model, sdf_core::RevisionRef)>,
+    ) -> Result<(), String> {
+        let preserved_revision = if let Some((_, revision)) = &replacement {
+            Some(revision.clone())
+        } else if preserve_history {
             let revision = self
                 .renderer
                 .as_ref()
@@ -3917,6 +4105,7 @@ impl App {
         self.sculpt_last_stamp = None;
         self.sculpt_dabs = None;
         self.sculpt_deformation = None;
+        self.stop_model_drag();
         self.clear_sculpt_volume();
         self.set_fine_region_hold(false);
         self.sculpt_events.clear();
@@ -3945,7 +4134,9 @@ impl App {
             loaded.list.clear_materials();
             loaded.node = loaded.list.to_node();
         }
-        let model = if scene_changed {
+        let model = if let Some((model, _)) = replacement {
+            Some(model)
+        } else if scene_changed {
             opening.as_mut().and_then(|o| o.model.take())
         } else {
             self.project.model.clone()
@@ -4285,6 +4476,10 @@ impl App {
                 self.last_edit_tool = EditTool::SmoothCut;
             }
         }
+        if scene_changed {
+            self.project.preview = None;
+            self.project.model_mode = false;
+        }
         if sculpt && scene_changed {
             self.symmetry = restored_view
                 .map(|(_, settings)| settings)
@@ -4298,9 +4493,10 @@ impl App {
             self.smoothness = 0.5;
         }
         self.input.borrow_mut().set_sculpt_mode(sculpt);
-        self.input
-            .borrow_mut()
-            .set_brush_enabled(!matches!(self.edit_tool, EditTool::Off | EditTool::CutPipe));
+        self.input.borrow_mut().set_brush_enabled(
+            !self.project.model_mode
+                && !matches!(self.edit_tool, EditTool::Off | EditTool::CutPipe),
+        );
         // Rebuilding from the composed list keeps the geometry but folds the
         // authored suffix into the new base, so undo history cannot span it.
         if !preserve_history {
@@ -4347,46 +4543,12 @@ impl App {
         self.streaming = streaming;
         self.camera_work_pending = sculpt && streaming;
         self.refinement_pacing = PreviewPacing::default();
-        self.edit_worker = None;
-        if let Some(worker_url) = self.edit_worker_url.as_deref().filter(|_| streaming) {
-            let edit_workers = input::query_param("perf_edit_workers")
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or_else(|| {
-                    if !sculpt {
-                        return 1;
-                    }
-                    let cores = web_sys::window()
-                        .map(|window| window.navigator().hardware_concurrency())
-                        .unwrap_or(0.0) as usize;
-                    if cores == 0 {
-                        4
-                    } else {
-                        cores.saturating_sub(2).clamp(2, 8).min(cores)
-                    }
-                });
-            let app = self.self_ref.clone();
-            let on_plan_ready = move || {
-                let Some(app) = app.upgrade() else { return };
-                let Ok(mut app) = app.try_borrow_mut() else {
-                    return;
-                };
-                if let Some(next_frame_at) = app.next_frame_at {
-                    app.run_background_stream(next_frame_at);
-                }
-            };
-            let source = model.as_ref().map(|m| m.to_json());
-            match BrowserEditWorker::new(
-                worker_url,
-                source.as_deref().unwrap_or(scene.label()),
-                generated_base_len,
-                edit_workers,
-                self.perf.as_ref(),
-                on_plan_ready,
-            ) {
-                Ok(worker) => self.edit_worker = Some(worker),
-                Err(error) => log::warn!("edit worker could not start: {error:?}"),
-            }
-        }
+        self.restart_edit_worker(
+            scene,
+            model.as_ref().map(|m| m.to_json()),
+            generated_base_len,
+        );
+        self.project.pending_base = None;
         self.project.model = model;
         self.project.background = background;
         self.scene = scene;

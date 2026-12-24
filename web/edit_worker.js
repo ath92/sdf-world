@@ -7,7 +7,8 @@ self.onmessage = async ({ data }) => {
       const versionQuery = self.location.search;
       const { default: init, BrowserPlanner } = await import(`./pkg/sdf_web.js${versionQuery}`);
       const wasm = new URL(`./pkg/sdf_web_bg.wasm${versionQuery}`, import.meta.url);
-      memory = (await init({ module_or_path: wasm })).memory;
+      if (!memory) memory = (await init({ module_or_path: wasm })).memory;
+      planner?.free();
       planner = new BrowserPlanner(data);
       self.postMessage('ready');
       return;

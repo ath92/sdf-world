@@ -55,3 +55,31 @@ fn small_coarse_edits_can_use_workers_after_long_strokes() {
     assert_eq!(edit_offload_min_cells(512), 64);
     assert_eq!(edit_offload_min_cells(usize::MAX), 64);
 }
+
+#[test]
+fn model_preview_backs_off_on_saturation_and_recovers_gradually() {
+    let mut resolution = preview_pacing::ModelResolution::default();
+    let initial = resolution.budget();
+    resolution.observe(30.0, true);
+    assert_eq!(resolution.budget(), initial);
+    resolution.observe(28.0, true);
+    let reduced = resolution.budget();
+    assert!(reduced < initial);
+    for _ in 0..19 {
+        resolution.observe(17.0, true);
+    }
+    assert_eq!(resolution.budget(), reduced);
+    resolution.observe(17.0, true);
+    assert_eq!(resolution.budget(), initial);
+    resolution.observe(17.0, false);
+    assert_eq!(resolution.budget(), reduced);
+    for _ in 0..200 {
+        resolution.observe(50.0, false);
+    }
+    let floor = resolution.budget();
+    assert!(floor > 0 && floor < reduced);
+    for _ in 0..200 {
+        resolution.observe(17.0, true);
+    }
+    assert!(resolution.budget() > initial);
+}

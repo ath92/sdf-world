@@ -170,6 +170,27 @@ impl BrowserEditWorker {
         })
     }
 
+    /// Replace the generated prefix in already initialized Wasm instances.
+    /// No plan from the old prefix may still be in the mailboxes.
+    pub fn rebind(&mut self, source: &str, count: usize, perf: Option<&Perf>) -> bool {
+        if self.disabled || self.pending.is_some() || !self.all_ready {
+            return false;
+        }
+        let message = JsValue::from_str(source);
+        for slot in &self.slots {
+            *slot.mailbox.borrow_mut() = Mailbox::default();
+            if slot.worker.post_message(&message).is_err() {
+                return false;
+            }
+        }
+        self.field_lattices.iter_mut().for_each(HashSet::clear);
+        self.generated_base_len = count;
+        self.all_ready = false;
+        self.launched = Instant::now();
+        self.warmup_start = perf.map(Perf::now);
+        true
+    }
+
     pub fn poll(&mut self, stream: &mut ClipmapStream, perf: Option<&Perf>, sculpt_edits: usize) {
         if self.disabled {
             return;

@@ -66,3 +66,40 @@ impl PreviewPacing {
         (delay.max(MIN_DELAY_MS) + self.extra_delay_ms).min(FRAME_DELAY_MS)
     }
 }
+
+/// Sample budgets include border texels and workgroup padding. Back off
+/// faster than we grow, and ignore isolated misses to keep the grid stable.
+#[derive(Default)]
+pub(crate) struct ModelResolution {
+    level: i8,
+    good: u8,
+    slow: u8,
+}
+
+impl ModelResolution {
+    pub fn budget(&self) -> u32 {
+        [48_000, 60_000, 78_000, 98_000, 122_000][(self.level + 2) as usize]
+    }
+
+    pub fn observe(&mut self, interval_ms: f64, ready: bool) {
+        if !ready || interval_ms > 23.0 {
+            self.good = 0;
+            self.slow += if ready { 1 } else { 2 };
+            if self.slow >= 2 {
+                self.level = (self.level - 1).max(-2);
+                self.slow = 0;
+            }
+        } else {
+            self.slow = 0;
+            if interval_ms < 20.5 {
+                self.good += 1;
+                if self.good >= 20 {
+                    self.level = (self.level + 1).min(2);
+                    self.good = 0;
+                }
+            } else {
+                self.good = 0;
+            }
+        }
+    }
+}

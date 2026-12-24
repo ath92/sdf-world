@@ -48,7 +48,7 @@ jobs:
           release="build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           site="$RUNNER_TEMP/pages-site"
           mkdir -p "$site/$release"
-          cp -R web/pkg web/style.css web/sculpt.css web/edit_worker.js "$site/$release/"
+          cp -R web/pkg web/style.css web/sculpt.css web/model_editor.css web/edit_worker.js "$site/$release/"
           version="$(python3 -c 'import json; print(json.load(open("web/pkg/build.json"))["version"])')"
           # Give the loader, its Wasm binary and the edit worker the same
           # versioned base so intermediary caches cannot mix releases.

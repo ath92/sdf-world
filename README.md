@@ -34,6 +34,7 @@ Edits rebake and publish affected bricks incrementally. Grab provides a live GPU
 - **Desktop and touch sculpting.** A brush shelf, ring cursor, orbit and pan controls, and a compact mobile toolbar.
 - **Incremental field rendering.** GPU-baked distance bricks, fine detail near the visible surface, a shared atlas, and browser edit-planning workers support interactive updates.
 - **Local projects.** Browse saved work, duplicate sculptures, and export or import editable `.sdfworld` files. Choose a background for each sculpture under **⋯ → Scene background**.
+- **[Model editor](docs/model-editor.md).** Pick named parts, transform them on the canvas and review selection-aware changes with the optional local Codex bridge. Switch to Sculpt to keep working with brushes.
 - **[Shape studio](docs/shape-studio.md).** Build editable models from named parts, compare orthographic views, fit a silhouette and continue sculpting. Try the agent-authored elephant and rover from the opening screen. The [local modeling CLI](docs/shape-cli.md) works without API keys.
 - **Four sculpting scenes.** Clay Sphere, Terracotta Portrait, Pip the Rover, and Snow Cone Cottage.
 

@@ -20,7 +20,7 @@ const percent = score => (score * 100).toFixed(1) + '%';
 
 // Requests have independent promises. Closing the studio can cancel expensive
 // renders by terminating its worker without stopping programmatic clients.
-function geometry(version) {
+export function geometry(version) {
   let worker, sequence = 0;
   const pending = new Map();
   function cancel(reason = 'Cancelled') {
@@ -48,6 +48,7 @@ function geometry(version) {
   }
   return {
     cancel,
+    selection: (model, id, spacing, reuse = 0) => call('shape_selection', json(model), id, spacing, reuse),
     layout: async model => JSON.parse(await call('shape_layout', json(model))),
     probe: async (model, view, x, y, span = 12) => JSON.parse(await call('shape_probe', json(model), view, x, y, span)),
     parameters: async model => JSON.parse(await call('shape_parameters', json(model))),

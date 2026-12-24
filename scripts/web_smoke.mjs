@@ -403,6 +403,10 @@ if (defaultEntry && (state.scene !== 'sculpt' || !state.sculpt)) {
   throw new Error(`expected Clay Sphere as the default scene, got ${state.scene}`);
 }
 const sculpt = state.sculpt;
+// Parametric projects open in Model. The brush workload below exercises Sculpt.
+if (sculpt) await send('Runtime.evaluate', {expression:
+  'if(document.querySelector("#sculpt-ui[data-modeling]")) document.querySelector("#mode-sculpt").click()'});
+
 if (sculpt && !await waitFor(`(() => {
   const tool = document.getElementById('${touch ? 'sculpt-m-add' : 'sculpt-add'}');
   return document.getElementById('start').hidden &&
