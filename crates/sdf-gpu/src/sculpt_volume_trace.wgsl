@@ -1,6 +1,7 @@
 @group(1) @binding(0) var<uniform> sculpt_params: SculptVolumeParams;
 @group(1) @binding(1) var sculpt_source: texture_3d<f32>;
 @group(1) @binding(2) var sculpt_sampler: sampler;
+@group(1) @binding(3) var part_displacement: texture_3d<f32>;
 
 fn ordinary_hit_material_enabled() -> bool {
     return sculpt_params.flags.y != 0u;

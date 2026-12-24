@@ -29,11 +29,13 @@ pub use clipmap::{
     ClassifierCompletion, ClassifierSubmission, ClassifyMode, ClipmapCounters,
     ClipmapMaterialSampling, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer,
     ClipmapStats, ClipmapTraceWork, CommittedPreview, LevelBakeStats, MAX_SPHERE_ACTORS,
-    PinnedDetail, PrimaryHit, ShadowSettings, SphereActor, StreamStep, atlas_side_for_limits,
+    ModelPreviewQuality, PinnedDetail, PrimaryHit, ShadowSettings, SphereActor, StreamStep,
+    atlas_side_for_limits,
 };
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
-pub use sculpt_volume::selection::{plan_project_selection, plan_selection};
+pub use sculpt_volume::part_cache::plan_part_warps;
+pub use sculpt_volume::selection::{plan_part_bricks, plan_project_selection, plan_selection};
 
 // WGSL storage arrays cannot be passed to ordinary functions in portable WebGPU.
 fn sampled_field_shader(source: &str, constant_buffers: &[&str]) -> String {

@@ -2,8 +2,10 @@
 //! using the latest analytic inverse warp. No streaming atlas slots change.
 
 pub(crate) mod ordered;
+pub(crate) mod part_cache;
 pub(crate) mod selection;
 pub(crate) mod stroke;
+pub(crate) mod surface;
 use bytemuck::{Pod, Zeroable};
 use sdf_core::{Aabb, Node, Vec3, Warp, WarpKind, revision::RevisionRef};
 
@@ -31,27 +33,20 @@ pub(super) struct Params {
 
 impl Params {
     pub fn new(source: &Capture, focus: Vec3, hit_material_sampling: bool) -> Self {
+        if let Some((area, h)) = source.patch {
+            let mut params = Self::zeroed();
+            params.flags = [0, 0, ordered::MODE, 2];
+            params.regions[0].grid = (area.min - focus).as_vec3().extend(1.).to_array();
+            params.regions[0].disk = (area.max - focus).as_vec3().extend(h as f32).to_array();
+            return params;
+        }
         if let Some(stroke) = &source.stroke {
             return stroke.params(focus, source.revision.lipschitz);
         }
-        let mut regions = [RegionParams::zeroed(); 8];
         if let Some(grid) = &source.model_grid {
-            // A model drag samples the candidate field directly. Reuse the
-            // warmed capture atlas and shader, with a rectangular first tile.
-            regions[0].grid = (grid.min - focus).as_vec3().extend(0.).to_array();
-            regions[0].disk = grid.cells.as_vec3().extend(0.).to_array();
-            regions[0].scale = [grid.spacing as f32, grid.step, 0., 0.];
-            return Self {
-                stroke: stroke::Header::zeroed(),
-                regions,
-                flags: [
-                    u32::from(source.has_materials),
-                    u32::from(source.has_materials && hit_material_sampling),
-                    1,
-                    1,
-                ],
-            };
+            return grid.params(focus, source.has_materials, hit_material_sampling);
         }
+        let mut regions = [RegionParams::zeroed(); 8];
         let lobes: Vec<_> = source.warp.iter().flat_map(Warp::lobes).collect();
         for (index, bounds) in source.bounds.iter().enumerate() {
             let centre = bounds.centre - focus;
@@ -140,6 +135,16 @@ impl ModelGrid {
         })
     }
 
+    fn params(&self, focus: Vec3, materials: bool, sampling: bool) -> Params {
+        let mut params = Params::zeroed();
+        let tile = &mut params.regions[0];
+        tile.grid = (self.min - focus).as_vec3().extend(0.).to_array();
+        tile.disk = self.cells.as_vec3().extend(0.).to_array();
+        tile.scale = [self.spacing as f32, self.step, 0., 0.];
+        params.flags = [u32::from(materials), u32::from(materials && sampling), 1, 1];
+        params
+    }
+
     pub fn side(&self) -> u32 {
         self.cells.max_element() as u32
     }
@@ -193,8 +198,23 @@ impl ModelGrid {
     }
 }
 
+/// Owned by a single release. Replacing the capture automatically cancels
+/// its remaining slices, even when the new gesture uses the same revision.
+pub(super) struct ModelRefinement {
+    grid: ModelGrid,
+    next_z: u32,
+    bindings: wgpu::BindGroup,
+}
+
 pub(super) struct Capture {
+    pub surface_edits: u32,
+    // Keep the accepted candidate itself. Its publication fence may refer
+    // to an older revision while multiple releases are being coalesced.
+    pub part_candidate: Option<(sdf_core::EditList, Aabb)>,
+    pub part_bindings: Option<wgpu::BindGroup>,
+    pub refinement: Option<ModelRefinement>,
     pub model_grid: Option<ModelGrid>,
+    pub patch: Option<(Aabb, f64)>,
     pub stroke: Option<stroke::Stroke>,
     pub revision: RevisionRef,
     /// The one authored revision allowed to display this frozen source
@@ -277,6 +297,7 @@ pub(super) struct SculptVolume {
     bake_pipeline: wgpu::ComputePipeline,
     selection_pipeline: wgpu::ComputePipeline,
     texture: wgpu::Texture,
+    staging: Option<wgpu::Texture>,
     sampler: wgpu::Sampler,
     capacity: u32,
 }
@@ -305,6 +326,7 @@ impl SculptVolume {
             entries: &[
                 uniform_entry(0),
                 sampled_texture_entry_3d(1, true),
+                sampled_texture_entry_3d(3, true),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -359,6 +381,7 @@ impl SculptVolume {
             presentation_pipeline: Default::default(),
             capture: None,
             texture,
+            staging: None,
             sampler,
             capacity: 1,
         }
@@ -382,6 +405,110 @@ impl SculptVolume {
         );
         self.capacity = count;
         bytes
+    }
+
+    fn bake_bindings(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        corpus: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sculpt-volume-capture-bindings"),
+            layout: &self.bake_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: crate::hit_material::BINDING,
+                    resource: corpus.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    fn dispatch(
+        &self,
+        device: &wgpu::Device,
+        bindings: &wgpu::BindGroup,
+        extent: wgpu::Extent3d,
+    ) -> wgpu::CommandEncoder {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("sculpt-volume-capture"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sculpt-volume-capture"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.bake_pipeline);
+            pass.set_bind_group(0, bindings, &[]);
+            pass.dispatch_workgroups(
+                extent.width.div_ceil(4),
+                extent.height.div_ceil(4),
+                extent.depth_or_array_layers.div_ceil(4),
+            );
+        }
+        encoder
+    }
+
+    /// Keep the fast preview intact while filling a single spare 96³ tile.
+    /// The caller accounts for the spare only on its first use.
+    pub fn refine_model(&mut self, device: &wgpu::Device, grid: ModelGrid) -> u64 {
+        let allocated = self.staging.is_none();
+        let view = self
+            .staging
+            .get_or_insert_with(|| source_texture(device, 1))
+            .create_view(&Default::default());
+        let bindings = self.bake_bindings(device, &view, &self.capture.as_ref().unwrap().corpus);
+        self.capture.as_mut().unwrap().refinement = Some(ModelRefinement {
+            grid,
+            next_z: 0,
+            bindings,
+        });
+        if allocated { TEXTURE_BYTES } else { 0 }
+    }
+
+    /// Submit one slab. Queue ordering guarantees all its writes precede
+    /// the final copy and the first trace using the new spacing.
+    pub fn advance_model(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<bool> {
+        let source = self.capture.as_ref()?;
+        let job = source.refinement.as_ref()?;
+        let extent = job.grid.extent();
+        let mut params = job.grid.params(Vec3::ZERO, source.has_materials, false);
+        params.regions[0].disk[3] = job.next_z as f32;
+        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
+        let depth = (extent.depth_or_array_layers - job.next_z).min(4);
+        let mut encoder = self.dispatch(
+            device,
+            &job.bindings,
+            wgpu::Extent3d {
+                depth_or_array_layers: depth,
+                ..extent
+            },
+        );
+        let done = job.next_z + depth == extent.depth_or_array_layers;
+        if done {
+            encoder.copy_texture_to_texture(
+                self.staging.as_ref()?.as_image_copy(),
+                self.texture.as_image_copy(),
+                extent,
+            );
+        }
+        queue.submit(Some(encoder.finish()));
+        let source = self.capture.as_mut().unwrap();
+        if done {
+            source.model_grid = source.refinement.take().map(|job| job.grid);
+        } else {
+            source.refinement.as_mut().unwrap().next_z += depth;
+        }
+        Some(done)
     }
 
     pub fn capture(
@@ -408,48 +535,16 @@ impl SculptVolume {
             0,
             bytemuck::bytes_of(&Params::new(&source, Vec3::ZERO, hit_material_sampling)),
         );
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sculpt-volume-capture-bindings"),
-            layout: &self.bake_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&self.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: crate::hit_material::BINDING,
-                    resource: source.corpus.as_entire_binding(),
-                },
-            ],
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("sculpt-volume-capture"),
-        });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("sculpt-volume-capture"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.bake_pipeline);
-            pass.set_bind_group(0, &bindings, &[]);
-            let extent = if let Some(stroke) = &source.stroke {
-                stroke.extent()
-            } else {
-                source.model_grid.as_ref().map_or_else(
-                    || source_extent(source.bounds.len() as u32),
-                    ModelGrid::extent,
-                )
-            };
-            pass.dispatch_workgroups(
-                extent.width.div_ceil(4),
-                extent.height.div_ceil(4),
-                extent.depth_or_array_layers.div_ceil(4),
-            );
-        }
+        let bindings = self.bake_bindings(device, &self.view, &source.corpus);
+        let extent = if let Some(stroke) = &source.stroke {
+            stroke.extent()
+        } else {
+            source.model_grid.as_ref().map_or_else(
+                || source_extent(source.bounds.len() as u32),
+                ModelGrid::extent,
+            )
+        };
+        let encoder = self.dispatch(device, &bindings, extent);
         queue.submit(Some(encoder.finish()));
         if let Some(stroke) = &mut source.stroke {
             stroke.submitted();
@@ -474,7 +569,10 @@ fn source_texture(device: &wgpu::Device, count: u32) -> wgpu::Texture {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D3,
         format: FORMAT,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
 }
@@ -486,10 +584,25 @@ fn trace_bindings(
     view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
+    trace_with_warp(device, layout, params, view, sampler, view)
+}
+
+fn trace_with_warp(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    params: &wgpu::Buffer,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    warp: &wgpu::TextureView,
+) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sculpt-volume-trace-bindings"),
         layout,
         entries: &[
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(warp),
+            },
             wgpu::BindGroupEntry {
                 binding: 0,
                 resource: params.as_entire_binding(),

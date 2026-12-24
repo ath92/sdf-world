@@ -226,7 +226,7 @@ impl App {
             &next,
             region.expand(next.max_blend_radius()),
             self.camera.to_camera(),
-            self.project.resolution.budget(),
+            sdf_gpu::ModelPreviewQuality::Interactive(self.project.resolution.budget()),
         )
     }
 
@@ -331,7 +331,7 @@ impl App {
                         &revision.list,
                         bounds,
                         self.camera.to_camera(),
-                        self.project.resolution.budget(),
+                        sdf_gpu::ModelPreviewQuality::Interactive(self.project.resolution.budget()),
                     )
                     .is_ok())
                 && renderer.queue_revision(revision.clone())

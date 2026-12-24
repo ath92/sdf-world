@@ -20,10 +20,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (sculpt_params.flags.w != 0u) {
         let grid = sculpt_params.regions[0];
-        if (any(gid >= vec3<u32>(grid.disk.xyz))) { return; }
-        let point = grid.grid.xyz + (vec3<f32>(gid) + 0.5) * grid.scale.x;
+        let cell = gid + vec3<u32>(0u, 0u, u32(grid.disk.w));
+        if (any(cell >= vec3<u32>(grid.disk.xyz))) { return; }
+        let point = grid.grid.xyz + (vec3<f32>(cell) + 0.5) * grid.scale.x;
         let d = evaluate_hit_state(point, grid.scale.x).distance / grid.scale.x;
-        textureStore(sculpt_output, vec3<i32>(gid), vec4<f32>(clamp(d, -96.0, 96.0), 0.0, 0.0, 0.0));
+        textureStore(sculpt_output, vec3<i32>(cell), vec4<f32>(clamp(d, -96.0, 96.0), 0.0, 0.0, 0.0));
         return;
     }
     let extent = textureDimensions(sculpt_output);

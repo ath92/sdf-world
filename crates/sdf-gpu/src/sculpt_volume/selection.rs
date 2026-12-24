@@ -82,6 +82,11 @@ pub(super) fn band_bounds(node: &Node, k: f64) -> Aabb {
         Node::Transform { child, transform } => {
             band_bounds(child, k).transform(&transform.to_mat4())
         }
+        Node::Deform { field, child } => {
+            let base = band_bounds(child, k);
+            base.expand(field.max_displacement())
+                .intersection(&base.union(&field.support()))
+        }
         Node::Mirror { symmetry, child } => symmetry.mirrored_bounds(band_bounds(child, k)),
         Node::Union(children) => children
             .iter()
@@ -136,7 +141,11 @@ pub fn plan_project_selection(
     if list.has_explicit_materials() {
         return Ok(Vec::new());
     }
-    if list.has_deformation() {
+    if list
+        .edits()
+        .iter()
+        .any(|e| matches!(e.node, Node::Deform { .. }))
+    {
         validate_request(spacing, reuse)?;
         // The entire model predates the first stroke. All of its roots
         // must therefore share a single inverse map. Dabs can have later maps.
@@ -176,6 +185,9 @@ fn plan_with_edits(
     edits: &[Edit],
 ) -> Result<Vec<u32>, String> {
     validate_request(spacing, reuse)?;
+    if model.has_local_sculpt() {
+        return Ok(super::ordered::plan(model, id, spacing, edits).unwrap_or_default());
+    }
     // The static path distributes constraints into recursive mask trees.
     // Send complex masks to the iterative spatial compiler before building
     // those trees. Simple additions append to a flat union.
@@ -260,9 +272,9 @@ fn plan_with_edits(
             blend,
             ..Default::default()
         };
-        if plan.field((reuse == 0).then_some(&selection.solid), local, h, 0)?
-            && plan.field(selection.rest.as_ref(), world, h, 1)?
-            && (mask.is_none() || plan.field(mask, mask_bounds.unwrap(), h, 2)?)
+        if plan.field((reuse == 0).then_some(&selection.solid), local, h, 0, None)?
+            && plan.field(selection.rest.as_ref(), world, h, 1, None)?
+            && (mask.is_none() || plan.field(mask, mask_bounds.unwrap(), h, 2, None)?)
         {
             return Ok(plan.finish());
         }
@@ -271,6 +283,63 @@ fn plan_with_edits(
         h *= 1.3;
     }
     Ok(Vec::new())
+}
+
+// A persistent, placement-independent signed field. Analytic local
+// operations are evaluated above this immutable prefix, so changing one
+// brush never invalidates the other bricks. Keep a wide band for CSG.
+pub(crate) const PART_BAND: f64 = 0.62;
+
+// Delay transforming boxes until the leaves. Enclosing a rotated group at
+// each ancestor can waste most of the finite page table on empty space.
+fn local_band(node: &Node, k: f64, frame: Mat4) -> Aabb {
+    match node {
+        Node::Transform { child, transform } => local_band(child, k, frame * transform.to_mat4()),
+        Node::Primitive(sdf_core::Primitive::Sphere { radius }) => {
+            let r = Vec3::from_array(std::array::from_fn(|i| frame.row(i).truncate().length()));
+            Aabb::from_center_half(frame.w_axis.truncate(), r * (*radius + k))
+        }
+        Node::Union(children) => children
+            .iter()
+            .fold(Aabb::empty(), |b, c| b.union(&local_band(c, k, frame))),
+        Node::SmoothUnion { a, b, k: radius } => {
+            let width = k + radius * 0.25;
+            local_band(a, width, frame).union(&local_band(b, width, frame))
+        }
+        Node::Difference { a, .. } | Node::SmoothDifference { a, .. } => local_band(a, k, frame),
+        _ => band_bounds(node, k).transform(&frame),
+    }
+}
+
+pub fn plan_part_bricks(model: &Model, id: &str, spacing: f64) -> Result<Vec<u32>, String> {
+    validate_request(spacing, 0)?;
+    let Some(node) = model.part_brick_source(id) else {
+        return Ok(vec![]);
+    };
+    if node.has_deformation() || node.lipschitz() > 1.00001 || node.primitive_count() < 4 {
+        return Ok(vec![]);
+    }
+    let area = local_band(&node, PART_BAND, Mat4::IDENTITY);
+    if !area.is_finite() || area.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut h = spacing
+        .max(area.size().max_element() / 438.)
+        .max(PART_BAND / 94.);
+    for _ in 0..3 {
+        let mut plan = Plan {
+            mode: INTERSECT,
+            ..Default::default()
+        };
+        if plan.field(Some(&node), area, h, 0, Some(PART_BAND))? {
+            // The one-field bake shares the validated selection layout.
+            plan.grids[1] = plan.grids[0];
+            plan.grids[2] = plan.grids[0];
+            return Ok(plan.finish());
+        }
+        h *= 1.2;
+    }
+    Ok(vec![])
 }
 
 #[derive(Default)]
@@ -292,6 +361,7 @@ impl Plan {
         bounds: Aabb,
         h: f64,
         field: usize,
+        part_band: Option<f64>,
     ) -> Result<bool, String> {
         let size = 7. * h;
         let origin = bounds.min - Vec3::splat(4. * h);
@@ -319,7 +389,9 @@ impl Plan {
         let mut planner = CellPlanner::new(scene, domain).map_err(|e| e.to_string())?;
         let cells = if self.mode != UNION && field != 1 {
             let mut band = self.blend.band(self.mode, field);
-            if self.blend.radius > 0. {
+            if let Some(width) = part_band {
+                band = [-width - 2. * h, width + 2. * h];
+            } else if self.blend.radius > 0. {
                 // Leave room for interpolation, gradient samples and hit tolerance.
                 band[0] -= 2. * h;
                 band[1] += 2. * h;
@@ -344,9 +416,26 @@ impl Plan {
             return Ok(false);
         }
         drop(planner);
-        let mut planner =
-            sdf_core::brickmap::BrickProgram::new(scene, domain).map_err(|e| e.to_string())?;
-        let indices = planner.prune_cells(&cells).map_err(|e| e.to_string())?;
+        // Prune once for a block of 4³ bricks when baking a wide band.
+        // Each tape is exact throughout its block, including shared faces.
+        // Grouping bounds the worker transfer without reducing sample density.
+        let mut grouped = Vec::new();
+        let (program_domain, keys) = if part_band.is_some() {
+            grouped.extend(
+                cells
+                    .iter()
+                    .map(|&c| (c >> 2) & (15 | (15 << 6) | (15 << 12))),
+            );
+            (
+                BrickmapDomain::new(origin, BRICK_GRID, 4. * size).map_err(|e| e.to_string())?,
+                &grouped,
+            )
+        } else {
+            (domain, &cells)
+        };
+        let mut planner = sdf_core::brickmap::BrickProgram::new(scene, program_domain)
+            .map_err(|e| e.to_string())?;
+        let indices = planner.prune_cells(keys).map_err(|e| e.to_string())?;
         let mut ranges = Vec::new();
         for tape in planner.tapes() {
             if tape.register_count() > 128 {
@@ -423,7 +512,7 @@ pub(crate) struct Selection {
     pub count: u32,
     pub local_count: u32,
     pub reused: u32,
-    texture: Option<wgpu::Texture>,
+    pub(super) texture: Option<wgpu::Texture>,
     pub ordered: Option<super::ordered::Program>,
     pub pose: Option<Vec<Mat4>>,
     grids: [RegionParams; 3],
@@ -483,6 +572,31 @@ fn validate_plan(words: &[u32]) -> Option<u32> {
 }
 
 impl Selection {
+    pub fn with_warp(
+        &self,
+        device: &wgpu::Device,
+        volume: &SculptVolume,
+        warp: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let view = self
+            .texture
+            .as_ref()
+            .unwrap()
+            .create_view(&Default::default());
+        super::trace_with_warp(
+            device,
+            &volume.trace_layout,
+            &volume.params,
+            &view,
+            &volume.sampler,
+            warp,
+        )
+    }
+
+    pub fn local_grid(&self) -> [f32; 4] {
+        self.grids[0].grid
+    }
+
     pub fn shares_storage(&self, other: &Self) -> bool {
         self.bindings == other.bindings
             && self.ordered.as_ref().map(|p| &p.buffer) == other.ordered.as_ref().map(|p| &p.buffer)
@@ -703,6 +817,17 @@ impl Selection {
         queue: &wgpu::Queue,
         volume: &SculptVolume,
     ) -> u32 {
+        self.bake_batch(device, queue, volume, BRICKS_PER_SLAB)
+    }
+
+    pub fn bake_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        volume: &SculptVolume,
+        limit: u32,
+    ) -> u32 {
+        debug_assert!(limit > 0 && limit % CHANNELS == 0);
         if self.ordered.is_some() {
             // Uploaded directly. Notify the editor on its usual bake tick.
             self.baked = 1;
@@ -712,7 +837,7 @@ impl Selection {
             return 0;
         };
         // Full batches must end on a channel boundary.
-        let count = (self.count - self.baked).min(BRICKS_PER_SLAB);
+        let count = (self.count - self.baked).min(limit);
         let mut params = Params::zeroed();
         params.regions[..3].copy_from_slice(&self.grids);
         params.flags[0] = self.baked;
@@ -757,6 +882,10 @@ impl Selection {
             }
         }
         if let Some(program) = &self.ordered {
+            if let Some(area) = program.warp_bounds(poses) {
+                params.regions[1].grid = (area.min - focus).as_vec3().extend(1.).to_array();
+                params.regions[1].disk = (area.max - focus).as_vec3().extend(0.).to_array();
+            }
             let bounds = program
                 .original
                 .union(&program.posed_bounds(poses))
@@ -779,6 +908,25 @@ impl Selection {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn head_bricks_fit_one_signed_atlas() {
+        let model = Model::from_json(include_str!("../../../../web/models/elephant.json")).unwrap();
+        let words = plan_part_bricks(&model, "head", 0.125 / 7.).unwrap();
+        let count = validate_plan(&words).unwrap();
+        assert!(count > 0 && words[28] == INTERSECT);
+        assert!(
+            f32::from_bits(words[7]) < 0.04,
+            "spacing {}",
+            f32::from_bits(words[7])
+        );
+        assert!(
+            words[HEADER..HEADER + count as usize * RECORD]
+                .chunks_exact(RECORD)
+                .all(|r| r[0] >> 18 == 0)
+        );
+        eprintln!("{count} bricks at {}", f32::from_bits(words[7]));
+    }
 
     #[test]
     fn sculpted_microphone_keeps_local_pages_and_replans_the_world() {

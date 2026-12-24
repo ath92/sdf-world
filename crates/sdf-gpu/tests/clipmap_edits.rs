@@ -660,6 +660,61 @@ fn gpu_coarse_sphere_edit_preserves_every_brick_against_a_fresh_bake() {
 }
 
 #[test]
+fn gpu_sliced_model_preview_swaps_only_when_complete_and_matches_a_single_dispatch() {
+    use sdf_gpu::ModelPreviewQuality::{Interactive, Progressive};
+    let ctx = context();
+    let base = Node::sphere(0.65);
+    let cam = camera(Vec3::Z * 2.7, Vec3::ZERO);
+    let mut renderer = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &base,
+        plan_for(&base, Vec3::ZERO, 2, 4.),
+        render_config(240, 180, 1.),
+    )
+    .unwrap();
+    let bounds = Aabb::from_center_half(Vec3::ZERO, Vec3::new(1.3, 1.1, 1.05));
+    let candidate = EditList::new(Node::translate(Vec3::X * 0.21, Node::sphere(0.79)));
+    let depth = |r: &ClipmapRenderer| {
+        r.render(&cam, &settings(240, 180), DebugView::Shaded)
+            .unwrap();
+        r.read_frame().unwrap().gbuffer.depth
+    };
+    let full = renderer
+        .preview_model_region(&candidate, bounds, cam, Interactive(96u32.pow(3)))
+        .unwrap();
+    let expected = depth(&renderer);
+    let quick = renderer
+        .preview_model_region(&candidate, bounds, cam, Progressive)
+        .unwrap();
+    assert!(quick < full);
+    let initial = depth(&renderer);
+    assert_ne!(initial, expected);
+    assert_eq!(renderer.advance_model_preview(), Some(false));
+    assert_eq!(depth(&renderer), initial);
+    // Replacing a half-written tile must start the next job at slice zero.
+    let other = EditList::new(Node::sphere(0.8));
+    renderer
+        .preview_model_region(&other, bounds, cam, Progressive)
+        .unwrap();
+    assert_eq!(renderer.advance_model_preview(), Some(false));
+    renderer
+        .preview_model_region(&candidate, bounds, cam, Progressive)
+        .unwrap();
+    let mut slices = 0;
+    while let Some(ready) = renderer.advance_model_preview() {
+        slices += 1;
+        assert!(slices <= 24);
+        if ready {
+            break;
+        }
+    }
+    assert!(slices > 1);
+    assert_eq!(renderer.advance_model_preview(), None);
+    assert_eq!(depth(&renderer), expected);
+}
+
+#[test]
 fn gpu_add_and_undo_match_a_fresh_build_at_the_same_pose() {
     let ctx = context();
     let base = scene();
@@ -1569,4 +1624,257 @@ fn gpu_incremental_bake_preserves_surface_materials_and_history() {
             assert!(checked > 0, "no resident dirty cells on edit {n}");
         }
     }
+}
+
+#[test]
+fn gpu_part_bricks_and_displacement_match_direct_preview_after_a_move() {
+    use sdf_core::{
+        Warp,
+        model::{LocalEdit, Model},
+    };
+    use sdf_gpu::{ModelPreviewQuality::Progressive, plan_part_bricks, plan_part_warps};
+    let model = Model::from_json(r#"{"version":1,"parts":[
+        {"id":"face","shape":"group","center":[0.12,0,0],"rotate":[0,11,0],"parts":[
+            {"id":"base","shape":"sphere","radius":0.65},
+            {"id":"eye","shape":"sphere","center":[0.2,0.2,0.53],"mirror":"x","op":"cut","radius":0.14,"blend":0.04},
+            {"id":"nose","shape":"sphere","center":[0,0,0.58],"radius":0.2,"blend":0.07}
+        ]}
+    ]}"#).unwrap();
+    let p = Vec3::Z * 0.68;
+    let pull = LocalEdit::warp(Warp::grab(p, 0.57, Vec3::X * 0.13).unwrap());
+    let after = model.sculpted("face", &[pull.clone(), pull]).unwrap();
+    let moved = after.patch(&[("face.center.0".into(), -0.12)]).unwrap();
+    assert_ne!(after.to_json(), moved.to_json());
+    assert_eq!(
+        model.part_brick_source("face"),
+        moved.part_brick_source("face")
+    );
+    let candidate = moved.compile().unwrap();
+    let ctx = context();
+    let base = model.compile().unwrap().to_node();
+    let cam = camera(Vec3::Z * 2.7, Vec3::ZERO);
+    let mut r = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &base,
+        plan_for(&base, Vec3::ZERO, 2, 4.),
+        render_config(240, 180, 1.),
+    )
+    .unwrap();
+    let bounds = Aabb::from_center_half(Vec3::ZERO, Vec3::splat(1.05));
+    let render = |r: &mut ClipmapRenderer| {
+        assert_eq!(
+            r.preview_part_region(&candidate, bounds, cam, Progressive)
+                .unwrap(),
+            0
+        );
+        r.render(&cam, &settings(240, 180), DebugView::Shaded)
+            .unwrap();
+        r.read_frame().unwrap().gbuffer
+    };
+    let direct = render(&mut r);
+    let bricks = plan_part_bricks(&model, "face", 0.018).unwrap();
+    assert!(r.prepare_part_bricks(&model, "face", &bricks));
+    assert!(!r.bake_part_bricks().unwrap().2);
+    assert!(!r.part_bricks_active());
+    while r.bake_part_bricks().is_some() {}
+    let warps = plan_part_warps(&after, "face", 0.018);
+    assert!(r.install_part_warps(&after, "face", &warps));
+    let cached = render(&mut r);
+    assert!(r.part_bricks_active());
+    let mut errors = Vec::new();
+    let mut changed = 0;
+    for (i, &hit) in direct.hit.iter().enumerate() {
+        if hit != cached.hit[i] {
+            changed += 1;
+        } else if hit != 0 {
+            errors.push((direct.depth[i] - cached.depth[i]).abs());
+        }
+    }
+    errors.sort_by(|a, b| a.total_cmp(b));
+    assert!(
+        errors.len() > 5000 && changed < 50,
+        "{} hits, {changed} silhouette changes",
+        errors.len()
+    );
+    assert!(errors[errors.len() * 99 / 100] < 0.012);
+    assert!(r.prepare_part_bricks(&moved, "face", &bricks));
+    assert!(r.bake_part_bricks().is_none());
+
+    // A changed descendant must miss even when the target ID is unchanged.
+    // Undo while that replacement is baking still has the previous field.
+    let edited = moved.patch(&[("nose.radius".into(), 0.13)]).unwrap();
+    let next = plan_part_bricks(&edited, "face", 0.018).unwrap();
+    assert!(r.prepare_part_bricks(&edited, "face", &next));
+    assert!(!r.bake_part_bricks().unwrap().2);
+    r.preview_part_region(&edited.compile().unwrap(), bounds, cam, Progressive)
+        .unwrap();
+    assert!(!r.part_bricks_active());
+    assert!(r.prepare_part_bricks(&moved, "face", &bricks));
+    assert!(r.bake_part_bricks().is_none());
+    let restored = render(&mut r);
+    assert!(r.part_bricks_active());
+    assert_eq!(cached.depth, restored.depth);
+}
+
+#[test]
+fn gpu_progressive_part_surface_matches_direct_and_never_exposes_partial_bricks() {
+    use sdf_core::{
+        Symmetry, Warp,
+        model::{LocalEdit, Model},
+    };
+    use sdf_gpu::{ModelPreviewQuality::Progressive, plan_part_bricks};
+    let model=Model::from_json(r#"{"version":1,"parts":[
+        {"id":"face","shape":"group","center":[0.04,0,0],"rotate":[0,11,0],"parts":[
+            {"id":"base","shape":"sphere","radius":0.65},
+            {"id":"eye","shape":"sphere","center":[0.2,0.2,0.53],"mirror":"x","op":"cut","radius":0.14,"blend":0.04},
+            {"id":"nose","shape":"sphere","center":[0,0,0.58],"radius":0.2,"blend":0.07}
+        ]}
+    ]}"#).unwrap();
+    let p = Vec3::Z * 0.68;
+    let pull = LocalEdit::warp(Warp::grab(p, 0.58, Vec3::X * 0.085).unwrap());
+    let mirror = Symmetry::new(1, Vec3::X * 0.03).unwrap();
+    let cut = LocalEdit::dab(
+        p + Vec3::X * 0.14,
+        0.11,
+        EditOp::SmoothSubtract { k: 0.03 },
+        mirror,
+    );
+    let pinch = LocalEdit::warp(Warp::pinch(p, 0.44, Vec3::Z, 0.13).unwrap());
+    let reflected = LocalEdit::warp(
+        Warp::grab(p + Vec3::X * 0.18, 0.36, -Vec3::Y * 0.05)
+            .unwrap()
+            .with_symmetry(mirror)
+            .unwrap(),
+    );
+    let first = model
+        .sculpted("face", &[pull.clone(), cut, pinch, reflected])
+        .unwrap();
+    let second = first.sculpted("face", std::slice::from_ref(&pull)).unwrap();
+    let moved = second.patch(&[("face.center.0".into(), -0.08)]).unwrap();
+    let ctx = context();
+    let base = model.compile().unwrap().to_node();
+    let cam = camera(Vec3::Z * 2.7, Vec3::ZERO);
+    let mut r = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &base,
+        plan_for(&base, Vec3::ZERO, 2, 4.),
+        render_config(240, 180, 1.),
+    )
+    .unwrap();
+    let bounds = Aabb::from_center_half(Vec3::ZERO, Vec3::splat(1.05));
+    let render = |r: &mut ClipmapRenderer, m: &Model| {
+        assert_eq!(
+            r.preview_part_region(&m.compile().unwrap(), bounds, cam, Progressive)
+                .unwrap(),
+            0
+        );
+        r.render(&cam, &settings(240, 180), DebugView::Shaded)
+            .unwrap();
+        r.read_frame().unwrap().gbuffer
+    };
+    let direct = render(&mut r, &moved);
+    let words = plan_part_bricks(&model, "face", 0.018).unwrap();
+    assert!(r.prepare_part_bricks(&model, "face", &words));
+    r.request_part_surface(&first, "face");
+    assert!(r.bake_part_surface().is_none());
+    while r.bake_part_bricks().is_some() {}
+    assert!(!r.bake_part_surface().unwrap().3);
+    render(&mut r, &moved);
+    assert_eq!(r.part_surface_edits(), 0);
+    // New input queues the next prefix without restarting this generation.
+    r.request_part_surface(&second, "face");
+    while !r.bake_part_surface().unwrap().3 {}
+    let live = render(&mut r, &moved);
+    assert_eq!(r.part_surface_edits(), 4);
+    assert!(!r.bake_part_surface().unwrap().3);
+    assert_eq!(render(&mut r, &moved).depth, live.depth);
+    r.request_part_surface(&first, "face");
+    assert!(r.bake_part_surface().is_none());
+    r.request_part_surface(&moved, "face");
+    while r.bake_part_surface().is_some() {}
+    let baked = render(&mut r, &moved);
+    assert_eq!(r.part_surface_edits(), 5);
+    for actual in [live, baked] {
+        let mut errors = Vec::new();
+        let mut norms = Vec::new();
+        let mut changed = 0;
+        for (i, &hit) in direct.hit.iter().enumerate() {
+            if hit != actual.hit[i] {
+                changed += 1;
+            } else if hit != 0 {
+                errors.push((direct.depth[i] - actual.depth[i]).abs());
+                let dot = (0..3)
+                    .map(|j| direct.normal[i][j] * actual.normal[i][j])
+                    .sum::<f32>();
+                norms.push(dot);
+            }
+        }
+        errors.sort_by(|a, b| a.total_cmp(b));
+        norms.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "{} hits, {changed} silhouette changes, depth p99 {}, normal dot p05 {}",
+            errors.len(),
+            errors[errors.len() * 99 / 100],
+            norms[norms.len() / 20]
+        );
+        assert!(errors.len() > 5000 && changed < 50);
+        assert!(errors[errors.len() * 99 / 100] < 0.012 && norms[norms.len() / 20] > 0.97);
+    }
+    let different = moved.patch(&[("nose.radius".into(), 0.15)]).unwrap();
+    render(&mut r, &different);
+    assert_eq!(r.part_surface_edits(), 0);
+    // A cold long layer starts as a temporary grid. Its exact candidate
+    // can upgrade on release without another input event or a new revision.
+    let mut pulls = Vec::new();
+    for i in 0..20 {
+        let sign = if i % 2 == 0 { 1. } else { -1. };
+        let center = p + Vec3::X * (0.075 * sign);
+        pulls.push(LocalEdit::warp(
+            Warp::grab(center, 0.5, Vec3::X * (0.21 * sign)).unwrap(),
+        ));
+    }
+    let long = model.sculpted("face", &pulls).unwrap();
+    let list = long.compile().unwrap();
+    assert!(
+        r.preview_part_region(&list, bounds, cam, Progressive)
+            .unwrap()
+            > 0
+    );
+    r.retain_sculpt_volume_for_commit(r.published_revision_ref().unwrap());
+    r.request_part_surface(&long, "face");
+    assert!(!r.upgrade_part_preview());
+    while r.bake_part_surface().is_some() {}
+    assert!(r.upgrade_part_preview());
+    assert_eq!(r.part_surface_edits(), 20);
+    assert!(r.advance_model_preview().is_none());
+    r.render(&cam, &settings(240, 180), DebugView::Shaded)
+        .unwrap();
+    let result = r.read_frame().unwrap().gbuffer;
+    let mut residuals = Vec::new();
+    for (i, &hit) in result.hit.iter().enumerate() {
+        if hit == 0 {
+            continue;
+        }
+        let ray = cam.ray(
+            ((i % 240) as f64 + 0.5) / 240.,
+            ((i / 240) as f64 + 0.5) / 180.,
+            240. / 180.,
+        );
+        let q = ray.at(result.depth[i] as f64);
+        if q.distance(p) < 0.48 {
+            residuals.push(list.eval(q).abs());
+        }
+    }
+    residuals.sort_by(|a, b| a.total_cmp(b));
+    assert!(residuals.len() > 1000);
+    let p99 = residuals[residuals.len() * 99 / 100];
+    eprintln!(
+        "20 pulls: {} affected hits, field residual p99 {p99}",
+        residuals.len()
+    );
+    assert!(p99 < 0.018);
+    render(&mut r, &model);
+    assert_eq!(r.part_surface_edits(), 0);
 }

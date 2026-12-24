@@ -378,6 +378,16 @@ fn detail_buffers(
     (nodes, maps)
 }
 
+/// Sampling policy for a transient model region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelPreviewQuality {
+    /// Spend at most this many samples, subject to the minimum tile size.
+    Interactive(u32),
+    /// Show a bounded first pass, then call advance_model_preview each
+    /// available frame to finish the screen-space target in a spare tile.
+    Progressive,
+}
+
 /// Render configuration for the clipmap backend.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClipmapRenderConfig {
@@ -829,6 +839,11 @@ pub struct ClipmapRenderer {
     bake_layout: wgpu::BindGroupLayout,
     bake_bind_groups: Vec<wgpu::BindGroup>,
     trace_bind_group: wgpu::BindGroup,
+    surfaces: crate::sculpt_volume::surface::Cache,
+    part_warps: Option<crate::sculpt_volume::part_cache::Warps>,
+    part_texture: Option<crate::sculpt_volume::part_cache::WarpTexture>,
+    part_bricks: Option<crate::sculpt_volume::part_cache::Bricks>,
+    pending_part_bricks: Option<crate::sculpt_volume::part_cache::Bricks>,
     sculpt_volume: Option<crate::sculpt_volume::SculptVolume>,
     selection: Option<Selection>,
     committed_preview: Option<CommittedPreview>,
@@ -1732,6 +1747,11 @@ impl ClipmapRenderer {
             bake_layout: bake_layout.clone(),
             bake_bind_groups,
             trace_bind_group,
+            surfaces: Default::default(),
+            part_warps: None,
+            part_texture: None,
+            part_bricks: None,
+            pending_part_bricks: None,
             sculpt_volume: None,
             selection: None,
             committed_preview: None,
@@ -2360,6 +2380,9 @@ impl ClipmapRenderer {
         if self.sculpt_volume.is_some() {
             return;
         }
+        // Compile with the other sculpt pipelines. A first-use compile
+        // during a stroke can block the browser for several frames.
+        self.surfaces.prepare(&self.device);
         let volume = crate::sculpt_volume::SculptVolume::new(&self.device);
         volume
             .presentation_pipeline
@@ -2475,8 +2498,41 @@ impl ClipmapRenderer {
                 }
             }
         }
+        let mut stroke = Stroke::new(symmetry);
         if !Arc::ptr_eq(&published, base) {
-            return false;
+            // The stroke samples its own immutable press field. It can span
+            // pending Grabs as long as every intermediate atlas belongs to
+            // this exact chain. Never carry it over an unrelated replacement.
+            let Some(stream) = self.stream() else {
+                return false;
+            };
+            let mut latest = &published;
+            for next in stream.unpublished_revisions() {
+                if next.changes.is_empty()
+                    || next
+                        .changes
+                        .iter()
+                        .any(|change| change.kind != sdf_core::ChangeKind::Deform)
+                {
+                    return false;
+                }
+                stroke.pending.push(Arc::downgrade(latest));
+                latest = next;
+            }
+            if !Arc::ptr_eq(latest, base) {
+                return false;
+            }
+        }
+        // Keep the visible Grab covered while the first dab takes over
+        // the shared capture texture, even if the fine refill is unfinished.
+        if let Some(warp) = self
+            .sculpt_volume
+            .as_ref()
+            .and_then(|v| v.capture.as_ref())
+            .filter(|c| c.commit.is_some() && self.sculpt_volume_active())
+            .and_then(|c| c.warp)
+        {
+            stroke.include_warp(warp);
         }
         let Ok(corpus) = EditCorpus::pack(&base.list)
             .and_then(|corpus| hit_material::build_full(&self.device, &base.list, &corpus))
@@ -2488,9 +2544,14 @@ impl ClipmapRenderer {
         let scene_bindings = self.create_trace_bind_group_with(&corpus);
         self.stats.persistent_bytes += corpus.size();
         self.sculpt_volume.as_mut().unwrap().capture = Some(crate::sculpt_volume::Capture {
+            part_candidate: None,
+            surface_edits: 0,
+            part_bindings: None,
+            refinement: None,
             revision: base.clone(),
             model_grid: None,
-            stroke: Some(Stroke::new(symmetry)),
+            patch: None,
+            stroke: Some(stroke),
             commit: None,
             bounds: Vec::new(),
             warp: None,
@@ -2790,6 +2851,294 @@ impl ClipmapRenderer {
         self.displayed_selection().is_some()
     }
 
+    /// The stationary image can stay on screen as hidden bricks publish.
+    /// A sampled grid swap invalidates the image in advance_model_preview.
+    pub fn retained_model_preview(&self) -> bool {
+        self.selection_active()
+            || self
+                .sculpt_volume
+                .as_ref()
+                .and_then(|v| v.capture.as_ref())
+                .is_some_and(|c| {
+                    c.patch.is_some() || (c.model_grid.is_some() && c.commit.is_some())
+                })
+    }
+
+    pub fn prepare_part_bricks(
+        &mut self,
+        model: &sdf_core::model::Model,
+        id: &str,
+        words: &[u32],
+    ) -> bool {
+        let Some(source) = model.part_brick_source(id) else {
+            return false;
+        };
+        if self
+            .pending_part_bricks
+            .as_ref()
+            .is_some_and(|b| *b.source == source)
+        {
+            return true;
+        }
+        if let Some(old) = self.pending_part_bricks.take() {
+            self.stats.persistent_bytes -= old.atlas.bytes;
+        }
+        if self
+            .part_bricks
+            .as_ref()
+            .is_some_and(|b| *b.source == source)
+        {
+            return true;
+        }
+        let Some(revision) = self.published_revision_ref() else {
+            return false;
+        };
+        if words.get(28) != Some(&1)
+            || words.get(3) != Some(&0)
+            || words[1] == crate::sculpt_volume::ordered::MAGIC
+        {
+            return false;
+        }
+        self.prepare_sculpt_volume();
+        let Some(atlas) = Selection::new(
+            &self.device,
+            self.sculpt_volume.as_ref().unwrap(),
+            revision,
+            id.into(),
+            words,
+            None,
+        ) else {
+            return false;
+        };
+        self.stats.persistent_bytes += atlas.bytes;
+        self.pending_part_bricks = Some(crate::sculpt_volume::part_cache::Bricks {
+            source: std::sync::Arc::new(source),
+            atlas,
+        });
+        true
+    }
+
+    pub fn bake_part_bricks(&mut self) -> Option<(u32, u64, bool)> {
+        let cache = &mut self.pending_part_bricks.as_mut()?.atlas;
+        cache.bake_batch(&self.device, &self.queue, self.sculpt_volume.as_ref()?, 512);
+        let result = (cache.count, cache.bytes, cache.ready());
+        if result.2 {
+            if let Some(old) = self.part_bricks.take() {
+                self.stats.persistent_bytes -= old.atlas.bytes;
+            }
+            self.part_bricks = self.pending_part_bricks.take();
+            self.stats.persistent_bytes -= self.surfaces.bytes();
+            self.surfaces
+                .base_changed(self.part_bricks.as_ref().unwrap());
+            self.stats.persistent_bytes += self.surfaces.bytes();
+        }
+        Some(result)
+    }
+
+    pub fn request_part_surface(&mut self, model: &sdf_core::model::Model, id: &str) -> bool {
+        self.stats.persistent_bytes -= self.surfaces.bytes();
+        let covered = self.surfaces.request(model, id);
+        self.stats.persistent_bytes += self.surfaces.bytes();
+        covered
+    }
+
+    pub fn bake_part_surface(&mut self) -> Option<(u32, u32, u64, bool)> {
+        let base = self.part_bricks.as_ref()?;
+        let volume = self.sculpt_volume.as_ref()?;
+        self.stats.persistent_bytes -= self.surfaces.bytes();
+        let info = self
+            .surfaces
+            .advance(base, volume, &self.device, &self.queue);
+        self.stats.persistent_bytes += self.surfaces.bytes();
+        info
+    }
+
+    pub fn part_surface_edits(&self) -> u32 {
+        self.sculpt_volume
+            .as_ref()
+            .and_then(|v| v.capture.as_ref())
+            .map_or(0, |c| c.surface_edits)
+    }
+
+    pub fn part_bricks_active(&self) -> bool {
+        self.sculpt_volume
+            .as_ref()
+            .and_then(|v| v.capture.as_ref())
+            .is_some_and(|c| c.part_bindings.is_some())
+    }
+
+    pub fn install_part_warps(
+        &mut self,
+        model: &sdf_core::model::Model,
+        id: &str,
+        words: &[u32],
+    ) -> bool {
+        let Some(cache) = crate::sculpt_volume::part_cache::Warps::from_plan(model, id, words)
+        else {
+            return false;
+        };
+        if let Some(old) = self.part_texture.take() {
+            self.stats.persistent_bytes -= old.bytes;
+        }
+        self.part_texture = cache.upload(&self.device, &self.queue, words);
+        if let Some(t) = &self.part_texture {
+            self.stats.persistent_bytes += t.bytes;
+        }
+        self.part_warps = Some(cache);
+        true
+    }
+
+    pub fn model_patch_bounds(&self) -> Option<Aabb> {
+        self.sculpt_volume
+            .as_ref()?
+            .capture
+            .as_ref()?
+            .patch
+            .map(|(b, _)| b)
+    }
+
+    /// Include the previous release if its fine bricks are still missing.
+    /// A zero side means an ordered program, which may sample a persistent
+    /// local operand or displacement field. Other values are temporary grids.
+    pub fn preview_part_region(
+        &mut self,
+        list: &EditList,
+        bounds: Aabb,
+        camera: Camera,
+        quality: ModelPreviewQuality,
+    ) -> Result<u32, String> {
+        let mut area = bounds;
+        if let Some(b) = self.committed_bounds() {
+            area = area.union(&b);
+        }
+        // A held brush can already cover a previous release whose fine
+        // bricks are still outstanding. Preserve that coverage on pointer-up.
+        if let Some(b) = self.model_patch_bounds() {
+            area = area.union(&b);
+        }
+        if let Some(words) = self.part_program(list, area) {
+            self.install_part_program(&words, area)?;
+            return Ok(0);
+        }
+        let side = self.preview_model_region(list, area, camera, quality)?;
+        if quality == ModelPreviewQuality::Progressive {
+            if let Some(c) = self.sculpt_volume.as_mut().and_then(|v| v.capture.as_mut()) {
+                c.part_candidate = Some((list.clone(), area));
+            }
+        }
+        Ok(side)
+    }
+
+    /// Upgrade a released grid in place when its matching prefix finishes.
+    /// No new gesture or revision is required. Failed matches leave both
+    /// the visible image and the existing progressive grid job alone.
+    pub fn upgrade_part_preview(&mut self) -> bool {
+        let Some(c) = self.sculpt_volume.as_ref().and_then(|v| v.capture.as_ref()) else {
+            return false;
+        };
+        let Some((list, area)) = &c.part_candidate else {
+            return false;
+        };
+        let Some(commit) = c.commit.clone() else {
+            return false;
+        };
+        let Some(words) = self.part_program(list, *area) else {
+            return false;
+        };
+        if self.install_part_program(&words, *area).is_err() {
+            return false;
+        }
+        self.retain_sculpt_volume_for_commit(commit);
+        true
+    }
+
+    fn part_program(&self, list: &EditList, area: Aabb) -> Option<Vec<u32>> {
+        let surface = self
+            .surfaces
+            .ready
+            .as_ref()
+            .zip(self.part_bricks.as_ref())
+            .and_then(|(surface, base)| {
+                crate::sculpt_volume::ordered::surface_patch(
+                    list,
+                    area,
+                    base.atlas.local_grid(),
+                    surface,
+                )
+            });
+        surface.or_else(|| {
+            let preview = self.part_warps.as_ref().and_then(|w| w.preview(list));
+            let input = preview.as_ref().unwrap_or(list);
+            let cached = self.part_bricks.as_ref().and_then(|b| {
+                crate::sculpt_volume::ordered::patch_with_bricks(
+                    input,
+                    area,
+                    Some((b.source.clone(), b.atlas.local_grid())),
+                    self.part_texture
+                        .as_ref()
+                        .map(|t| (t.field.clone(), t.grid)),
+                )
+            });
+            cached.or_else(|| crate::sculpt_volume::ordered::patch(input, area))
+        })
+    }
+
+    fn install_part_program(&mut self, words: &[u32], area: Aabb) -> Result<(), String> {
+        use wgpu::util::DeviceExt;
+        let surface_edits = if words[6] != 0 {
+            self.surfaces.ready.as_ref().unwrap().count()
+        } else {
+            0
+        };
+        let revision = self.published_revision_ref().ok_or("No published model")?;
+        let spacing = self.level_frame(0).ok_or("Missing fine level")?.1 / 7.;
+        let corpus = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Part preview field"),
+                contents: bytemuck::cast_slice(words),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let scene_bindings = self.create_trace_bind_group_with(&corpus);
+        let part_bindings = self
+            .part_bricks
+            .as_ref()
+            .filter(|_| words[3] != 0)
+            .map(|b| {
+                if surface_edits > 0 {
+                    self.surfaces.ready.as_ref().unwrap().bindings.clone()
+                } else if words[5] != 0 {
+                    b.atlas.with_warp(
+                        &self.device,
+                        self.sculpt_volume.as_ref().unwrap(),
+                        &self.part_texture.as_ref().unwrap().view,
+                    )
+                } else {
+                    b.atlas.bindings.clone()
+                }
+            });
+        self.clear_sculpt_volume();
+        self.prepare_sculpt_volume();
+        self.stats.persistent_bytes += corpus.size();
+        self.sculpt_volume.as_mut().unwrap().capture = Some(crate::sculpt_volume::Capture {
+            part_candidate: None,
+            surface_edits,
+            part_bindings,
+            refinement: None,
+            revision,
+            model_grid: None,
+            patch: Some((area, spacing)),
+            stroke: None,
+            commit: None,
+            bounds: Vec::new(),
+            warp: None,
+            has_materials: false,
+            corpus,
+            scene_bindings,
+        });
+        Ok(())
+    }
+
     /// Keep the published clipmap and its edit worker intact. Only rays in the
     /// changed region see the transient model, including cuts and brush work.
     pub fn preview_model_region(
@@ -2797,14 +3146,19 @@ impl ClipmapRenderer {
         list: &EditList,
         bounds: Aabb,
         camera: Camera,
-        budget: u32,
+        quality: ModelPreviewQuality,
     ) -> Result<u32, String> {
         let revision = self.published_revision_ref().ok_or("No published model")?;
         let mut scene = list.to_node();
         let depth = (bounds.center() - camera.eye).dot((camera.target - camera.eye).normalize());
         let pixel =
             2.0 * depth.max(1e-4) * (camera.fov_y * 0.5).tan() / f64::from(self.height().max(1));
-        let grid = crate::sculpt_volume::ModelGrid::new(bounds, scene.lipschitz(), pixel, budget)
+        let budget = match quality {
+            ModelPreviewQuality::Interactive(samples) => samples,
+            ModelPreviewQuality::Progressive => u32::MAX,
+        };
+        let lipschitz = scene.lipschitz();
+        let grid = crate::sculpt_volume::ModelGrid::new(bounds, lipschitz, pixel, budget)
             .ok_or("Invalid preview bounds")?;
         let pack = |items: &EditList| {
             let corpus = EditCorpus::pack(items)?;
@@ -2825,10 +3179,38 @@ impl ClipmapRenderer {
             Some(buffer) => buffer,
             None => pack(list)?,
         };
-        let side = grid.side();
+        // A released sculpt keeps the same target resolution, but sampling
+        // every voxel of a complex operand at once can monopolize the GPU.
+        let (initial, refine) = if quality == ModelPreviewQuality::Progressive && grid.side() > 44 {
+            let quick =
+                crate::sculpt_volume::ModelGrid::new(bounds, lipschitz, pixel, 44u32.pow(3))
+                    .ok_or("Invalid preview bounds")?;
+            if quick.side() < grid.side() {
+                (quick, Some(grid))
+            } else {
+                (grid, None)
+            }
+        } else {
+            (grid, None)
+        };
+        let side = initial.side();
         self.clear_sculpt_volume();
-        self.capture_volume(revision, Vec::new(), Some(grid), corpus);
+        self.capture_volume(revision, Vec::new(), Some(initial), corpus);
+        if let Some(grid) = refine {
+            self.stats.persistent_bytes += self
+                .sculpt_volume
+                .as_mut()
+                .unwrap()
+                .refine_model(&self.device, grid);
+        }
         Ok(side)
+    }
+
+    /// Returns Some(true) once the sharper release has replaced the preview.
+    pub fn advance_model_preview(&mut self) -> Option<bool> {
+        self.sculpt_volume
+            .as_mut()?
+            .advance_model(&self.device, &self.queue)
     }
 
     fn capture_volume(
@@ -2853,7 +3235,12 @@ impl ClipmapRenderer {
                 &self.device,
                 &self.queue,
                 crate::sculpt_volume::Capture {
+                    part_candidate: None,
+                    surface_edits: 0,
+                    part_bindings: None,
+                    refinement: None,
                     model_grid,
+                    patch: None,
                     stroke: None,
                     has_materials: revision.list.has_explicit_materials(),
                     revision,
@@ -2895,7 +3282,8 @@ impl ClipmapRenderer {
                 .as_ref()
                 .and_then(|volume| volume.capture.as_ref())
                 .is_some_and(|capture| {
-                    (capture.model_grid.is_some()
+                    (capture.patch.is_some()
+                        || capture.model_grid.is_some()
                         || capture.warp.is_some()
                         || capture.stroke.as_ref().is_some_and(|s| s.len() > 0))
                         && self.published_revision().is_some_and(|revision| {
@@ -5464,23 +5852,33 @@ impl ClipmapRenderer {
                 self.committed_preview = None;
             }
         }
-        let dabs_replaced = self
+        let overlay_replaced = self
             .sculpt_volume
             .as_ref()
             .and_then(|v| v.capture.as_ref())
             .is_some_and(|c| {
-                let Some(stroke) = &c.stroke else {
-                    return false;
-                };
                 c.commit
                     .as_ref()
                     .zip(self.published_revision())
                     .is_some_and(|(target, current)| Arc::ptr_eq(target, current))
-                    && !self
-                        .stream()
-                        .is_some_and(|s| s.dab_refill_pending(&stroke.earlier))
+                    && if let Some(stroke) = &c.stroke {
+                        !self
+                            .stream()
+                            .is_some_and(|s| s.dab_refill_pending(&stroke.earlier))
+                    } else {
+                        if let Some((area, _)) = c.patch {
+                            !self
+                                .stream()
+                                .is_some_and(|s| s.model_refill_pending_in(Some(area)))
+                        } else {
+                            c.model_grid.is_some()
+                                && !self
+                                    .stream()
+                                    .is_some_and(ClipmapStream::model_refill_pending)
+                        }
+                    }
             });
-        if dabs_replaced || (published.edited && !self.sculpt_volume_active()) {
+        if overlay_replaced || (published.edited && !self.sculpt_volume_active()) {
             self.clear_sculpt_volume();
         }
         if let Some(hit_materials) = hit_materials.filter(|_| published.edited) {
@@ -7216,7 +7614,11 @@ impl ClipmapRenderer {
                 } else {
                     let capture = volume.capture.as_ref().expect("active sculpt capture");
                     pass.set_bind_group(0, &capture.scene_bindings, &[]);
-                    pass.set_bind_group(1, &volume.bindings, &[]);
+                    pass.set_bind_group(
+                        1,
+                        capture.part_bindings.as_ref().unwrap_or(&volume.bindings),
+                        &[],
+                    );
                 }
             } else {
                 pass.set_pipeline(pipeline);
@@ -7821,6 +8223,10 @@ mod deform_shader_tests {
             ("trace", super::trace_shader_source(false, false)),
             ("sculpt trace", super::trace_shader_source(true, true)),
             ("sculpt capture", crate::sculpt_volume::bake_shader_source()),
+            (
+                "surface",
+                include_str!("sculpt_volume/surface.wgsl").to_owned(),
+            ),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(&source)
                 .unwrap_or_else(|error| panic!("{name} WGSL: {}", error.emit_to_string(&source)));

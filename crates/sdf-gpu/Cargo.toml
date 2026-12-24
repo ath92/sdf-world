@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 sdf-core = { path = "../sdf-core" }
 wgpu = "25"
+half = "2"
 pollster = "0.3"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"

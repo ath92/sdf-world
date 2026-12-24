@@ -20,7 +20,12 @@ const CELLS: usize = SIDE * SIDE * SIDE;
 // model base and 55 bounds ray steps inside the combined deformation support.
 // 19 flags a second local table for cells where smooth dabs widen the
 // input range. 56/60 bound those dabs, 64/68 bound their local reach.
-const HEADER: usize = 72;
+// 27 is the bounded patch side (zero for a movable selection).
+// Bounded patches reuse 3/4/5 for a brickmap flag, distance clamp and
+// displacement-texture flag. These programs never cross the worker boundary.
+// 29 enables the local deformation support at 72/76.
+// 30/31 point to reciprocal stretch bounds for the world/local cells.
+const HEADER: usize = 80;
 const WORLD_BAND: f64 = 0.25;
 const SURFACE_BAND: f64 = 0.025;
 const WIDE: u32 = 8;
@@ -29,12 +34,21 @@ const MAX_WORDS: usize = 4 * 1024 * 1024;
 const MAX_OPS: usize = 1024;
 const BRUSH_BATCH_SIZE: usize = 16;
 const FAR: f64 = 1e6;
-pub(super) const MAGIC: u32 = 0x53444633;
+// Deep chains can exhaust trace_ordered's bounded march before reaching
+// the far side of a patch. Decline the entire program instead of drawing
+// holes. This is a stretch budget, independent of the number of dabs.
+const MAX_LOCAL_STRETCH: f64 = 8.;
+pub(crate) const MAGIC: u32 = 0x53444633;
 pub(super) const MODE: u32 = 5;
 const INSTANCE: u32 = 6;
 const NEGATE: u32 = 7;
 const CONSTANT: u32 = 8;
 const MAP: u32 = 9;
+// A local inverse map acts on the current coordinate. MAP restores an
+// absolute source before a sibling is evaluated.
+const LOCAL_MAP: u32 = 15;
+const BRICK: u32 = 16;
+type PartGrid = (Arc<Node>, [f32; 4]);
 const FIRST_PRIM: u32 = 10;
 const FIRST_GRID: u32 = 20;
 const STRIDE: usize = 20;
@@ -51,7 +65,7 @@ fn xyz(v: Vec3) -> [u32; 3] {
 #[derive(Default)]
 struct Block {
     code: Vec<u32>,
-    field: u32,
+    field: usize,
     wide: bool,
     sources: Vec<Source>,
     work: Vec<Task>,
@@ -73,8 +87,18 @@ struct BrushBatch {
     widening: f64,
 }
 
-struct Source {
+struct Mapping {
+    field: Arc<DeformField>,
     address: u32,
+    // Parent coordinate source, part-to-table transform and matrix record.
+    local: Option<(usize, Mat4, u32)>,
+}
+
+struct Source {
+    stretch: f64,
+    domain: Aabb,
+    parent: usize,
+    instruction: Option<[u32; 2]>,
     center: Vec3,
     radius: f64,
     edge: Option<Aabb>,
@@ -82,10 +106,23 @@ struct Source {
 
 impl Block {
     fn operand(&mut self, source: usize, code: [u32; 2]) {
-        let field = self.sources[source].address;
-        if field != self.field {
-            self.code.extend([MAP, field]);
-            self.field = field;
+        if source != self.field {
+            // Leaf order can return from a warped child to an unwarped
+            // sibling. Reconstruct the surviving chain from the table input.
+            let mut cursor = source;
+            let start = self.code.len();
+            while cursor != 0 {
+                let map = &self.sources[cursor];
+                if let Some([op, arg]) = map.instruction {
+                    self.code.extend([arg, op]);
+                }
+                cursor = map.parent;
+            }
+            if self.field != 0 && self.code[start..].last() != Some(&MAP) {
+                self.code.extend([0, MAP]);
+            }
+            self.code[start..].reverse();
+            self.field = source;
         }
         self.code.extend(code);
     }
@@ -113,9 +150,13 @@ enum Item {
 
 #[derive(Default)]
 struct Tree {
+    bricks: Option<PartGrid>,
+    used_bricks: bool,
+    surface: Option<([f32; 3], f64)>,
+    texture: Option<(Arc<DeformField>, [f32; 4])>,
     items: Vec<Item>,
     leaves: Vec<Leaf>,
-    fields: Vec<(Arc<DeformField>, u32)>,
+    fields: Vec<Mapping>,
     constants: Vec<f32>,
     source: usize,
     model_source: usize,
@@ -128,7 +169,11 @@ impl Tree {
         self.source = match field {
             None => 0,
             Some(field) => {
-                if let Some(i) = self.fields.iter().position(|(f, _)| Arc::ptr_eq(f, field)) {
+                if let Some(i) = self
+                    .fields
+                    .iter()
+                    .position(|m| m.local.is_none() && Arc::ptr_eq(&m.field, field))
+                {
                     i + 1
                 } else {
                     // Check the largest allocation before copying the sparse lattice.
@@ -140,7 +185,11 @@ impl Tree {
                     if self.constants.len() > MAX_WORDS {
                         return None;
                     }
-                    self.fields.push((field.clone(), registers >> 8));
+                    self.fields.push(Mapping {
+                        field: field.clone(),
+                        address: registers >> 8,
+                        local: None,
+                    });
                     self.fields.len()
                 }
             }
@@ -176,6 +225,55 @@ impl Tree {
     }
 
     fn node(&mut self, node: &Node, frame: Mat4, data: &mut Vec<u32>) -> Option<usize> {
+        // A structural match includes child CSG, placement and any other
+        // geometry changes, but leaves outer maps and brush order intact.
+        if let Some((source, grid)) = &self.bricks {
+            if source.as_ref() == node {
+                let start = data.len();
+                let inverse = frame.inverse();
+                for i in 0..3 {
+                    data.extend(inverse.row(i).to_array().map(bits));
+                }
+                data.extend(grid.map(f32::to_bits));
+                data.push(bits(super::selection::PART_BAND));
+                if let Some((origin, _)) = self.surface {
+                    data.extend(origin.map(f32::to_bits));
+                }
+                data.resize(start + STRIDE, 0);
+                let index = self.leaves.len();
+                self.leaves.push(Leaf {
+                    source: self.source,
+                    node: node.clone(),
+                    inverse,
+                    bounds: node.aabb().transform(&frame),
+                    stretch: 1.,
+                    code: [BRICK, start as u32],
+                });
+                self.used_bricks = true;
+                return Some(self.push(Item::Shape(index)));
+            }
+        }
+        // Fold a mirrored sphere as one hard union before applying the
+        // dab's operation, including at a shifted symmetry plane. Blending
+        // each copy separately would change the field where they overlap.
+        if let Node::Mirror { symmetry, child } = node {
+            let Node::Transform { transform, child } = child.as_ref() else {
+                return None;
+            };
+            if !matches!(child.as_ref(), Node::Primitive(Primitive::Sphere { .. }))
+                || *transform != sdf_core::Transform::from_translation(transform.translation)
+                || symmetry.fold_point(transform.translation) != transform.translation
+            {
+                return None;
+            }
+            let copies = Node::union(symmetry.reflections().map(|mask| {
+                Node::translate(
+                    symmetry.reflect_point(transform.translation, mask),
+                    *child.clone(),
+                )
+            }));
+            return self.node(&copies, frame, data);
+        }
         let (a, b, op) = match node {
             Node::Primitive(_) | Node::Repeat { .. } => {
                 let (primitive, grid) = match node {
@@ -264,6 +362,50 @@ impl Tree {
                 });
                 return Some(self.push(Item::Shape(index)));
             }
+            Node::Deform { child, field } => {
+                // Model layers use analytic fields in rigid (possibly
+                // reflected) frames. A transpose maps displacement back.
+                let basis = Mat4::from_cols(
+                    frame.x_axis,
+                    frame.y_axis,
+                    frame.z_axis,
+                    Mat4::IDENTITY.w_axis,
+                );
+                if !(basis.transpose() * basis).abs_diff_eq(Mat4::IDENTITY, 1e-8)
+                    || self.constants.len() + field.bricks().count() * 12288 > MAX_WORDS
+                {
+                    return None;
+                }
+                let parent = self.source;
+                let start = data.len();
+                let inverse = frame.inverse();
+                for i in 0..3 {
+                    data.extend(inverse.row(i).to_array().map(bits));
+                }
+                let address = if let Some((_, grid)) = self
+                    .texture
+                    .as_ref()
+                    .filter(|(candidate, _)| Arc::ptr_eq(field, candidate))
+                {
+                    data.push(u32::MAX);
+                    data.extend(grid.map(f32::to_bits));
+                    u32::MAX
+                } else {
+                    let address = crate::deform::pack(field, &mut self.constants).ok()? >> 8;
+                    data.push(address);
+                    address
+                };
+                data.resize(start + STRIDE, 0);
+                self.fields.push(Mapping {
+                    field: field.clone(),
+                    address,
+                    local: Some((parent, frame, start as u32)),
+                });
+                self.source = self.fields.len();
+                let result = self.node(child, frame, data);
+                self.source = parent;
+                return result;
+            }
             Node::Transform { child, transform } => {
                 if transform.scale.abs().min_element() < 1. - 1e-8 {
                     return None;
@@ -350,6 +492,7 @@ impl Tree {
         for i in items {
             ranges[i] = match self.items[i] {
                 Item::Instance(_) => [-FAR, FAR],
+                Item::Shape(index) if self.leaves[index].code[0] == BRICK => [-FAR, FAR],
                 Item::Shape(index) => {
                     let Leaf {
                         node,
@@ -434,7 +577,16 @@ impl Tree {
                     [INSTANCE, index | if out.wide { WIDE } else { 0 }],
                 ),
                 Item::Shape(index) => {
-                    out.operand(self.leaves[index].source, self.leaves[index].code)
+                    let leaf = &self.leaves[index];
+                    if leaf.code[0] == BRICK
+                        && hi.max(-lo)
+                            > self
+                                .surface
+                                .map_or(super::selection::PART_BAND, |(_, band)| band)
+                    {
+                        return None;
+                    }
+                    out.operand(leaf.source, leaf.code)
                 }
                 Item::Op {
                     left,
@@ -493,58 +645,119 @@ impl Tree {
         offset: usize,
         data: &mut Vec<u32>,
     ) -> Option<()> {
-        if !bounds.is_finite() || bounds.is_empty() || data.len() + CELLS * limits.len() > MAX_WORDS
+        // Fixed-pose patches trace only inside their domain. The smaller
+        // table changes pruning cost, never the precision of the surface.
+        let bounded = data[27] != 0;
+        let side = if bounded { data[27] as usize } else { SIDE };
+        let cells = side.pow(3);
+        if !bounds.is_finite() || bounds.is_empty() || data.len() + cells * limits.len() > MAX_WORDS
         {
             return None;
         }
-        let step = (bounds.size() / SIDE as f64).max(Vec3::splat(1e-4));
+        let step = (bounds.size() / side as f64).max(Vec3::splat(1e-4));
         let table = data.len();
-        data.resize(table + CELLS * limits.len(), 0);
+        data.resize(table + cells * limits.len(), 0);
         data[offset..offset + 3].copy_from_slice(&xyz(bounds.min));
         data[offset + 3] = table as u32;
         data[offset + 4..offset + 7].copy_from_slice(&xyz(step.recip()));
+        let steps = data.len();
+        if !self.fields.is_empty() {
+            if steps + cells > MAX_WORDS {
+                return None;
+            }
+            data[if offset == 12 { 30 } else { 31 }] = steps as u32;
+            data.resize(steps + cells, 0);
+        }
         let mut ranges = vec![[-FAR, FAR]; self.items.len()];
         let mut blocks = HashMap::<Vec<u32>, u32>::new();
         let mut block = Block {
             skip: vec![None; self.items.len()],
             ..Default::default()
         };
-        for cell in 0..CELLS {
+        for cell in 0..cells {
             let v = Vec3::new(
-                (cell % SIDE) as f64,
-                ((cell / SIDE) % SIDE) as f64,
-                (cell / (SIDE * SIDE)) as f64,
+                (cell % side) as f64,
+                ((cell / side) % side) as f64,
+                (cell / (side * side)) as f64,
             );
             let min = bounds.min + v * step;
-            let edge = if v.min_element() == 0. || v.max_element() == (SIDE - 1) as f64 {
-                let mut cell = Aabb::new(min, min + step).expand(0.002);
-                for i in 0..3 {
-                    if v[i] == 0. {
-                        cell.min[i] = f64::NEG_INFINITY;
+            let edge =
+                if !bounded && (v.min_element() == 0. || v.max_element() == (side - 1) as f64) {
+                    let mut cell = Aabb::new(min, min + step).expand(0.002);
+                    for i in 0..3 {
+                        if v[i] == 0. {
+                            cell.min[i] = f64::NEG_INFINITY;
+                        }
+                        if v[i] == (side - 1) as f64 {
+                            cell.max[i] = f64::INFINITY;
+                        }
                     }
-                    if v[i] == (SIDE - 1) as f64 {
-                        cell.max[i] = f64::INFINITY;
-                    }
-                }
-                Some(cell)
-            } else {
-                None
-            };
+                    Some(cell)
+                } else {
+                    None
+                };
             // Prune each group in its own inverse-mapped domain. Edge
             // cells are unbounded and must stay valid for arbitrary poses.
             block.sources.clear();
+            let domain = edge.unwrap_or_else(|| Aabb::new(min, min + step).expand(0.002));
+            let mut max_stretch = 1.0_f64;
             block.sources.push(Source {
-                address: 0,
+                stretch: 1.,
+                domain,
+                parent: 0,
+                instruction: None,
                 center: min + step * 0.5,
                 radius: step.length() * 0.5 + 0.002,
                 edge,
             });
-            let domain = edge.unwrap_or_else(|| Aabb::new(min, min + step).expand(0.002));
-            for (field, address) in &self.fields {
-                let active = field.support().intersects(&domain);
-                let mapped = field.source_bounds(&domain);
+            for map in &self.fields {
+                let field = &map.field;
+                let mut slope = 1.;
+                let (parent, mapped, instruction) = if let Some((parent, frame, matrix)) = map.local
+                {
+                    let input = block.sources[parent].domain;
+                    let support = field.support().transform(&frame);
+                    if support.intersects(&input) && input.is_finite() {
+                        // Map the whole cell, including the identity portion.
+                        // Adding the unmapped box again widens every interior
+                        // cell by the pull distance on each successive Grab.
+                        let local = input.transform(&frame.inverse());
+                        slope = field.lipschitz_in(local);
+                        let displaced = field.source_bounds(&local).transform(&frame);
+                        let padded = input.expand(field.max_displacement());
+                        (
+                            parent,
+                            displaced.intersection(&padded),
+                            Some([LOCAL_MAP, matrix]),
+                        )
+                    } else if support.intersects(&input) {
+                        // Only transform the finite portion inside the support.
+                        // Edge cells extend to infinity and cannot be rotated.
+                        slope = field.lipschitz();
+                        let inside = input.intersection(&support).transform(&frame.inverse());
+                        let displaced = field.source_bounds(&inside).transform(&frame);
+                        (parent, input.union(&displaced), Some([LOCAL_MAP, matrix]))
+                    } else {
+                        (parent, input, None)
+                    }
+                } else {
+                    slope = field.lipschitz_in(domain);
+                    (
+                        0,
+                        field.source_bounds(&domain),
+                        field
+                            .support()
+                            .intersects(&domain)
+                            .then_some([MAP, map.address]),
+                    )
+                };
+                let stretch = slope * block.sources[parent].stretch;
+                max_stretch = max_stretch.max(stretch);
                 block.sources.push(Source {
-                    address: if active { *address } else { 0 },
+                    stretch,
+                    domain: mapped,
+                    parent,
+                    instruction,
                     center: if edge.is_none() {
                         mapped.center()
                     } else {
@@ -553,6 +766,9 @@ impl Tree {
                     radius: mapped.size().length() * 0.5,
                     edge: edge.map(|_| mapped),
                 });
+            }
+            if !self.fields.is_empty() {
+                data[steps + cell] = bits(max_stretch.recip());
             }
             // Work backwards: every retained smooth op can widen the input
             // band of an earlier batch. Bounds already include each dab's k
@@ -585,13 +801,28 @@ impl Tree {
                 block.wide = false;
                 block.code.clear();
                 self.emit(root, -limit, limit, &ranges, &mut block)?;
+                if bounded {
+                    // This in-process plan bypasses worker deserialization.
+                    // Enforce the shader stack limit on each emitted block.
+                    let mut depth = 0;
+                    for op in block.code.chunks_exact(2) {
+                        match op[0] {
+                            0..=5 => depth -= 1,
+                            MAP | LOCAL_MAP | NEGATE => (),
+                            _ => depth += 1,
+                        }
+                        if depth > 32 {
+                            return None;
+                        }
+                    }
+                }
                 let start = *blocks.entry(block.code.clone()).or_insert_with(|| {
                     let base = data.len() as u32;
                     data.push(block.code.len() as u32 / 2);
                     data.extend_from_slice(&block.code);
                     base
                 });
-                data[table + variant * CELLS + cell] = start;
+                data[table + variant * cells + cell] = start;
             }
             if data.len() > MAX_WORDS {
                 return None;
@@ -599,6 +830,139 @@ impl Tree {
         }
         Some(())
     }
+}
+
+/// A fixed-pose brush or cold transform needs no instance calls. Compile
+/// just the ray interval being replaced, including all surrounding CSG.
+/// This stays on the input thread, so bound the interval work separately
+/// from the worker's much larger reusable selection plan.
+pub(crate) fn patch(list: &sdf_core::EditList, bounds: Aabb) -> Option<Vec<u32>> {
+    patch_with_bricks(list, bounds, None, None)
+}
+
+pub(crate) fn patch_with_bricks(
+    list: &sdf_core::EditList,
+    bounds: Aabb,
+    bricks: Option<PartGrid>,
+    texture: Option<(Arc<DeformField>, [f32; 4])>,
+) -> Option<Vec<u32>> {
+    compile_patch(list, bounds, bricks, texture, None)
+}
+
+pub(crate) fn surface_patch(
+    list: &sdf_core::EditList,
+    bounds: Aabb,
+    grid: [f32; 4],
+    surface: &super::surface::Surface,
+) -> Option<Vec<u32>> {
+    compile_patch(
+        list,
+        bounds,
+        Some((surface.prefix(), grid)),
+        None,
+        Some((surface.origin, surface.band())),
+    )
+}
+
+fn compile_patch(
+    list: &sdf_core::EditList,
+    bounds: Aabb,
+    bricks: Option<PartGrid>,
+    texture: Option<(Arc<DeformField>, [f32; 4])>,
+    surface: Option<([f32; 3], f64)>,
+) -> Option<Vec<u32>> {
+    if list.is_empty() || list.has_explicit_materials() || list.len() > 256 {
+        return None;
+    }
+    let mut tree = Tree {
+        surface,
+        bricks,
+        texture,
+        ..Default::default()
+    };
+    let mut words = vec![0; HEADER];
+    let mut root = None;
+    let mut lip = 1.0_f64;
+    let mut support = Aabb::empty();
+    for edit in list.edits() {
+        let (node, field) = match &edit.node {
+            Node::Deform { child, field } => (child.as_ref(), Some(field)),
+            node => (node, None),
+        };
+        tree.bind(field)?;
+        if surface.is_none() {
+            lip = lip.max(edit.node.lipschitz());
+        }
+        if lip > MAX_LOCAL_STRETCH {
+            return None;
+        }
+        let next = tree.node(node, Mat4::IDENTITY, &mut words)?;
+        if tree.items.len() > 2048 || tree.constants.len() > MAX_WORDS {
+            return None;
+        }
+        root = Some(match root {
+            None => next,
+            Some(left) => tree.push(Item::Op {
+                left,
+                right: next,
+                op: edit.op,
+                scales: false,
+            }),
+        });
+    }
+    if surface.is_some() {
+        if !tree.used_bricks {
+            return None;
+        }
+        // The baked operand supplies its own spatial slope bound. Only
+        // live maps can stretch its lookup coordinate. Product chains
+        // restart at each sibling and each World source.
+        let mut slopes = vec![1.];
+        for m in &tree.fields {
+            let parent = m.local.map_or(0, |(index, _, _)| index);
+            let slope = slopes[parent] * m.field.lipschitz();
+            slopes.push(slope);
+            lip = lip.max(slope);
+        }
+        if lip > MAX_LOCAL_STRETCH {
+            return None;
+        }
+        words[6] = 1;
+    }
+    // A broad patch over complex geometry combined with a high stretch
+    // bound can monopolize the GPU for hundreds of ms. Small dabs, simple
+    // parts and the more finely pruned worker plans stay eligible.
+    if !tree.used_bricks && lip > 2.5 && tree.items.len() > 64 && bounds.size().max_element() > 1. {
+        return None;
+    }
+    for m in &tree.fields {
+        let area = m.field.support();
+        support = support.union(&m.local.map_or(area, |(_, frame, _)| area.transform(&frame)));
+    }
+    if !support.is_empty() {
+        let area = support.expand(0.002);
+        words[48..51].copy_from_slice(&xyz(area.min));
+        words[52..55].copy_from_slice(&xyz(area.max));
+    }
+    words[55] = bits(lip.recip());
+    words[27] = if tree.items.len() <= 512 { 7 } else { 4 };
+    // A shorter output band leaves room for ancestor blends in the atlas.
+    if tree.fields.iter().any(|m| m.address == u32::MAX) {
+        if !tree.used_bricks {
+            return None;
+        }
+        words[5] = 1;
+    }
+    words[3] = u32::from(tree.used_bricks);
+    let band = if tree.used_bricks { 0.12 } else { WORLD_BAND };
+    words[4] = bits(band);
+    tree.grid(root?, bounds, &[band], 12, &mut words)?;
+    words[2] = words.len() as u32;
+    if words.len() + tree.constants.len() > MAX_WORDS {
+        return None;
+    }
+    words.extend_from_slice(bytemuck::cast_slice(&tree.constants));
+    Some(words)
 }
 
 pub(super) fn plan(model: &Model, id: &str, h: f64, edits: &[Edit]) -> Option<Vec<u32>> {
@@ -612,7 +976,32 @@ pub(super) fn plan_deformed(
     edits: &[Edit],
     base: Option<&Arc<DeformField>>,
 ) -> Option<Vec<u32>> {
-    let selection = model.ordered_selection(id)?;
+    let mut selection = model.ordered_selection(id)?;
+    let scene = model.compile().ok()?.to_node();
+    let mut scene_lip = scene.lipschitz();
+    if scene.lipschitz() > MAX_LOCAL_STRETCH {
+        let cache = super::part_cache::Warps::from_plan(
+            model,
+            id,
+            &super::part_cache::plan_part_warps(model, id, h),
+        )?;
+        if !cache.apply(&mut selection.solid) {
+            return None;
+        }
+        // Only the selected operand is substituted. Include the analytic
+        // bound of other branches, even with identical brush parameters.
+        fn static_lip(expr: &OrderedExpr) -> f64 {
+            match expr {
+                OrderedExpr::Instance(_) => 1.,
+                OrderedExpr::Static(node, _) => node.lipschitz(),
+                OrderedExpr::Combine { left, right, .. } => static_lip(left).max(static_lip(right)),
+            }
+        }
+        if static_lip(&selection.expression) > MAX_LOCAL_STRETCH {
+            return None;
+        }
+        scene_lip = static_lip(&selection.expression);
+    }
     let mut words = vec![0; HEADER];
     // Word zero disables material lookup in the shared read-only binding.
     words[1] = MAGIC;
@@ -648,29 +1037,7 @@ pub(super) fn plan_deformed(
         if edit.op.blend() > 0. {
             brush = brush.union(&edit.aabb.expand(SURFACE_BAND + 0.002));
         }
-        // Fold a mirrored sphere as one hard union before applying the
-        // dab's operation, including at a shifted symmetry plane. Blending
-        // each copy separately would change the field where they overlap.
-        let right = if let Node::Mirror { symmetry, child } = node {
-            let Node::Transform { transform, child } = child.as_ref() else {
-                return None;
-            };
-            if !matches!(child.as_ref(), Node::Primitive(Primitive::Sphere { .. }))
-                || *transform != sdf_core::Transform::from_translation(transform.translation)
-                || symmetry.fold_point(transform.translation) != transform.translation
-            {
-                return None;
-            }
-            let copies = Node::union(symmetry.reflections().map(|mask| {
-                Node::translate(
-                    symmetry.reflect_point(transform.translation, mask),
-                    *child.clone(),
-                )
-            }));
-            world.node(&copies, Mat4::IDENTITY, &mut words)?
-        } else {
-            world.node(node, Mat4::IDENTITY, &mut words)?
-        };
+        let right = world.node(node, Mat4::IDENTITY, &mut words)?;
         root = world.push(Item::Op {
             left: root,
             right,
@@ -690,7 +1057,10 @@ pub(super) fn plan_deformed(
             return None;
         }
     }
+    // Both tables address one deformation arena.
+    local.constants = std::mem::take(&mut world.constants);
     let shape = local.node(&selection.solid, Mat4::IDENTITY, &mut words)?;
+    world.constants = std::mem::take(&mut local.constants);
     // During a gesture scale is in [0.5,2]. In local units the largest
     // influence occurs when shrinking (the part's own k shrinks with it).
     let support = |index, scale| {
@@ -709,7 +1079,11 @@ pub(super) fn plan_deformed(
     words[32..35].copy_from_slice(&xyz(bounds.min));
     words[36..39].copy_from_slice(&xyz(bounds.max));
     words[28] = MODE;
-    let domain = model.compile().ok()?.to_node().aabb().expand(0.4);
+    let local_lip = scene_lip.max(selection.solid.lipschitz());
+    if local_lip > MAX_LOCAL_STRETCH {
+        return None;
+    }
+    let domain = scene.aabb().expand(0.4);
     world.grid(root, domain, &[WORLD_BAND], 12, &mut words)?;
     // The local program needs both signs, even for subtractive operands.
     let range = |index| world.moving_range(index, -WORLD_BAND, WORLD_BAND, 0.5, false) * 2.;
@@ -737,9 +1111,28 @@ pub(super) fn plan_deformed(
     }
     let mut support = Aabb::empty();
     let mut lipschitz = 1.0_f64;
-    for (field, _) in &world.fields {
-        support = support.union(&field.support());
-        lipschitz = lipschitz.max(field.lipschitz());
+    for map in &world.fields {
+        let bounds = map.field.support();
+        support = support.union(
+            &map.local
+                .map_or(bounds, |(_, frame, _)| bounds.transform(&frame)),
+        );
+        if map.local.is_none() {
+            lipschitz = lipschitz.max(map.field.lipschitz());
+        }
+    }
+    lipschitz *= local_lip;
+    if local_lip > 1. && lipschitz > MAX_LOCAL_STRETCH {
+        return None;
+    }
+    if !local.fields.is_empty() {
+        let mut area = Aabb::empty();
+        for map in &local.fields {
+            area = area.union(&map.field.support().transform(&map.local?.1));
+        }
+        words[29] = 1;
+        words[72..75].copy_from_slice(&xyz(area.min));
+        words[76..79].copy_from_slice(&xyz(area.max));
     }
     if !support.is_empty() {
         let support = support.expand(0.002);
@@ -762,6 +1155,7 @@ struct Footprint {
     local: Aabb,
     small: Aabb,
     brush: Option<(Aabb, Aabb)>,
+    local_warps: Option<Aabb>,
 }
 
 #[derive(Clone)]
@@ -784,6 +1178,8 @@ fn valid(words: &[u32]) -> bool {
         || words[0] != 0
         || words[1] != MAGIC
         || words[28] != MODE
+        || words[27] != 0
+        || words[29] > 1
         || words[19] > 1
         || !(1..=super::selection::MAX_INSTANCES as u32).contains(&words[11])
     {
@@ -829,6 +1225,19 @@ fn valid(words: &[u32]) -> bool {
             return false;
         }
         let mut pc = table + entries;
+        let steps = words[if offset == 12 { 30 } else { 31 }] as usize;
+        if steps != 0 {
+            if steps != pc
+                || end - pc <= CELLS
+                || words[pc..pc + CELLS].iter().any(|v| {
+                    let step = f32::from_bits(*v);
+                    !(step > 0. && step <= 1.)
+                })
+            {
+                return false;
+            }
+            pc += CELLS;
+        }
         let mut starts = vec![false; end - table];
         while pc < end {
             starts[pc - table] = true;
@@ -855,8 +1264,12 @@ fn valid(words: &[u32]) -> bool {
                         instances |= bit;
                         depth += 1;
                     }
-                    MAP if offset == 12 && (arg == 0 || fields.binary_search(&pair[1]).is_ok()) => {
+                    MAP if arg == 0 || (offset == 12 && fields.binary_search(&pair[1]).is_ok()) => {
                     }
+                    LOCAL_MAP
+                        if (HEADER..primitives).contains(&arg)
+                            && (arg - HEADER) % STRIDE == 0
+                            && fields.binary_search(&words[arg + 12]).is_ok() => {}
                     NEGATE if depth > 0 => {}
                     CONSTANT if f32::from_bits(pair[1]).is_finite() => depth += 1,
                     10..=14 | 20 | 22..=24
@@ -903,6 +1316,11 @@ impl Footprint {
         }
         Some(Self {
             displacement,
+            local_warps: if words[29] == 1 {
+                Some(bounds(72)?)
+            } else {
+                None
+            },
             support: bounds(48)?,
             local: bounds(32)?,
             small: bounds(40)?,
@@ -950,6 +1368,16 @@ impl Footprint {
 }
 
 impl Program {
+    pub fn warp_bounds(&self, poses: &[Mat4]) -> Option<Aabb> {
+        let area = self.footprint.local_warps?;
+        Some(
+            poses
+                .iter()
+                .fold(Aabb::empty(), |b, pose| b.union(&area.transform(pose)))
+                .expand(self.footprint.displacement + 0.002),
+        )
+    }
+
     pub fn posed_bounds(&self, poses: &[Mat4]) -> Aabb {
         self.footprint.posed(poses)
     }
@@ -997,8 +1425,9 @@ mod tests {
 
     fn sample_table(w: &[u32], poses: &[Mat4], p: Vec3, base: usize, variant: usize) -> f64 {
         let v = (p - point(w, base)) * point(w, base + 4);
-        let v = v.clamp(Vec3::ZERO, Vec3::splat((SIDE - 1) as f64));
-        let cell = v.x as usize + SIDE * (v.y as usize + SIDE * v.z as usize);
+        let side = if w[27] == 0 { SIDE } else { w[27] as usize };
+        let v = v.clamp(Vec3::ZERO, Vec3::splat((side - 1) as f64));
+        let cell = v.x as usize + side * (v.y as usize + side * v.z as usize);
         let start = w[w[base + 3] as usize + cell + variant * CELLS] as usize;
         let mut stack = Vec::<f64>::new();
         let scale = poses[0].x_axis.truncate().length();
@@ -1008,6 +1437,22 @@ mod tests {
             let i = pair[1] as usize;
             let x = f32::from_bits(pair[1]) as f64;
             let val = match pair[0] {
+                LOCAL_MAP => {
+                    let mut inverse = Mat4::IDENTITY;
+                    for j in 0..3 {
+                        *inverse.col_mut(j) =
+                            point(w, i + 4 * j).extend(f32::from_bits(w[i + 4 * j + 3]) as f64);
+                    }
+                    let inverse = inverse.transpose();
+                    let q = inverse.transform_point3(p);
+                    let mapped = crate::deform::map(
+                        bytemuck::cast_slice(&w[w[2] as usize..]),
+                        w[i + 12] << 8,
+                        q,
+                    );
+                    p += inverse.transpose().transform_vector3(mapped - q);
+                    continue;
+                }
                 MAP => {
                     p = crate::deform::map(
                         bytemuck::cast_slice(&w[w[2] as usize..]),
@@ -1385,6 +1830,102 @@ mod tests {
                     (got - reference).abs() < 2e-5,
                     "{id} {p:?} {got} vs {reference}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn small_dabs_stay_analytic_when_a_large_warp_patch_exceeds_budget() {
+        use sdf_core::{Warp, model::LocalEdit};
+        let model = Model::from_json(include_str!("../../../../web/models/elephant.json")).unwrap();
+        let p = Vec3::new(0.25, 0.35, 1.94);
+        let pull = LocalEdit::warp(Warp::grab(p, 1., Vec3::Y * 0.48).unwrap());
+        let model = model.sculpted("head", &[pull.clone(), pull]).unwrap();
+        let list = model.compile().unwrap();
+        let broad = Aabb::from_center_half(p, Vec3::splat(1.5));
+        assert!(patch(&list, broad).is_none());
+        let source = Arc::new(model.part_brick_source("head").unwrap());
+        let cached =
+            patch_with_bricks(&list, broad, Some((source, [0., 0., 0., 0.03])), None).unwrap();
+        assert_eq!(cached[3], 1);
+        assert!(patch(&list, Aabb::from_center_half(p, Vec3::splat(0.3))).is_some());
+        assert!(valid(&plan(&model, "head", 0.018, &[]).unwrap()));
+    }
+
+    #[test]
+    fn local_patch_and_moving_program_preserve_nested_brush_order() {
+        use sdf_core::{EditSession, Symmetry, Warp, model::LocalEdit, sculpt_document};
+        let model = Model::from_json(r#"{"version":1,"parts":[
+            {"id":"body","shape":"sphere","radius":0.55},
+            {"id":"head","shape":"group","center":[0.5,0,0],"rotate":[0,0,22],"mirror":"x","blend":0.08,
+              "parts":[{"id":"cheek","shape":"sphere","radius":0.4},
+                       {"id":"nose","shape":"sphere","center":[0,0,0.32],"radius":0.18,"blend":0.04}]}
+        ]}"#).unwrap();
+        let mirror = Symmetry::new(1, Vec3::new(0.06, 0., 0.)).unwrap();
+        let p = Vec3::new(0.11, 0.21, 0.22);
+        let grab = Warp::grab(p, 0.43, Vec3::X * 0.14)
+            .unwrap()
+            .with_symmetry(mirror)
+            .unwrap();
+        let pinch = Warp::pinch(p, 0.34, Vec3::Y, 0.26).unwrap();
+        let model = model
+            .sculpted("cheek", &[LocalEdit::warp(grab)])
+            .unwrap()
+            .sculpted(
+                "head",
+                &[
+                    LocalEdit::warp(pinch),
+                    LocalEdit::dab(p, 0.16, EditOp::SmoothSubtract { k: 0.03 }, mirror),
+                    LocalEdit::warp(grab),
+                    LocalEdit::dab(
+                        p + Vec3::Y * 0.15,
+                        0.13,
+                        EditOp::SmoothUnion { k: 0.06 },
+                        mirror,
+                    ),
+                ],
+            )
+            .unwrap();
+        let mut session = EditSession::from_edit_list(model.compile().unwrap());
+        for world in [false, true] {
+            if world {
+                assert!(session.set_deformation(session.deformation().appended(grab)));
+                session.add(
+                    EditOp::SmoothUnion { k: 0.05 },
+                    Node::mirrored_sphere(mirror, Vec3::new(0.56, 0.18, 0.28), 0.12),
+                );
+            }
+            let doc = sculpt_document::SculptDocument {
+                scene: "sculpt",
+                model: Some(model.clone()),
+                list: session.composed_list(),
+            };
+            for id in ["head", "body"] {
+                let plan =
+                    super::super::selection::plan_project_selection(&doc, id, 0.018, 0).unwrap();
+                assert!(valid(&plan));
+                let moved = transformed_part(&model, id, 1.);
+                let poses = moved.part_poses(id, 0, None, None, 1.).unwrap();
+                let oracle = sculpt_document::rebase(&model, &doc.list, &moved).unwrap();
+                let area = Aabb::from_center_half(Vec3::ZERO, Vec3::new(1.6, 0.8, 0.6));
+                let fixed = patch(&oracle, area).unwrap();
+                for i in -32..=32 {
+                    for j in -11..=11 {
+                        let p = Vec3::new(
+                            i as f64 * 0.05,
+                            j as f64 * 0.05,
+                            ((i + 2 * j) % 9) as f64 * 0.055,
+                        );
+                        let reference = oracle.eval(p).clamp(-WORLD_BAND, WORLD_BAND);
+                        for w in [&plan, &fixed] {
+                            let got = sample(w, &poses, p, 12).clamp(-WORLD_BAND, WORLD_BAND);
+                            assert!(
+                                (got - reference).abs() < 2e-5,
+                                "{id} {p:?} {got} vs {reference}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

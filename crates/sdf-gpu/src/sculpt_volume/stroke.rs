@@ -46,6 +46,16 @@ impl Stroke {
         }
     }
 
+    pub fn include_warp(&mut self, warp: sdf_core::Warp) {
+        for lobe in warp.lobes() {
+            self.earlier.push(lobe.support());
+            let center = self.symmetry.fold_point(lobe.center());
+            self.bounds = self
+                .bounds
+                .union(&Aabb::from_center_half(center, Vec3::splat(lobe.radius())));
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.dabs.len()
     }
@@ -179,6 +189,23 @@ mod tests {
         assert!(stroke.extent().width <= SIDE);
         assert!(stroke.origin.x + stroke.h * 2. < -1.);
         assert!(stroke.origin.x + stroke.h * f64::from(SIDE - 2) > 13.);
+    }
+
+    #[test]
+    fn first_dab_keeps_an_unfinished_symmetric_grab_in_the_sampled_field() {
+        let symmetry = Symmetry::new(1, Vec3::ZERO).unwrap();
+        let warp = sdf_core::Warp::grab(Vec3::X * 2., 0.8, Vec3::Y * 0.3)
+            .unwrap()
+            .with_symmetry(symmetry)
+            .unwrap();
+        let mut stroke = Stroke::new(symmetry);
+        stroke.include_warp(warp);
+        assert!(stroke.push(Vec3::new(-2., 1., 0.), 0.15, EditOp::Union));
+        assert_eq!(stroke.earlier, warp.support_regions().collect::<Vec<_>>());
+        assert!(stroke.bounds.contains(Vec3::new(2., -0.8, 0.)));
+        assert!(stroke.bounds.contains(Vec3::new(2., 1.15, 0.)));
+        assert!(stroke.bounds.size().x < 2.);
+        assert_eq!(stroke.len(), 1);
     }
 
     #[test]
